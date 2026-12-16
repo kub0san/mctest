@@ -133,8 +133,10 @@ func (b *EventBus) read(cursor int64, limit int, ownerPrefix string) ([]Event, e
 		FROM events WHERE seq > ?`
 	args := []any{cursor}
 	if ownerPrefix != "" {
-		q += ` AND owner LIKE ?`
-		args = append(args, ownerPrefix+"%")
+		// Literal prefix, never LIKE: agent names may contain % or _, which
+		// must not widen the filter onto other agents' rows.
+		q += ` AND substr(owner, 1, length(?)) = ?`
+		args = append(args, ownerPrefix, ownerPrefix)
 	}
 	q += ` ORDER BY seq`
 	if limit > 0 {

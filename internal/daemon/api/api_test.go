@@ -512,3 +512,46 @@ func TestHealthWithoutPrincipal(t *testing.T) {
 		t.Fatalf("foreign origin health: %d, want 403", rr.Code)
 	}
 }
+
+// TestActivityOwnerFilterIsLiteral: LIKE wildcards in an agent name must not
+// widen the activity filter onto other agents' rows.
+func TestActivityOwnerFilterIsLiteral(t *testing.T) {
+	d := newAPIDaemon(t)
+	cases := []struct{ mine, other string }{
+		{"a_1", "aX1"}, // _ matches any character under LIKE
+		{"p%x", "pZx"}, // % matches anything under LIKE
+	}
+	for _, tc := range cases {
+		t.Run(tc.mine, func(t *testing.T) {
+			mine := d.mintAgent(t, tc.mine, false)
+			sessMine := d.openSession(t, mine)
+			other := d.mintAgent(t, tc.other, false)
+			sessOther := d.openSession(t, other)
+
+			if _, err := d.Events.Publish(ws.Event{Type: "activity", Owner: "agent:agent-" + tc.other + ":" + sessOther, Action: "theirs"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.Events.Publish(ws.Event{Type: "activity", Owner: "agent:agent-" + tc.mine + ":" + sessMine, Action: "mine"}); err != nil {
+				t.Fatal(err)
+			}
+
+			// No session header: the filter is the credential prefix alone.
+			rr := d.request(t, http.MethodGet, "/api/v1/activity", mine, "", nil)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("activity: %d %s", rr.Code, rr.Body)
+			}
+			var page ActivityPage
+			if err := json.Unmarshal(rr.Body.Bytes(), &page); err != nil {
+				t.Fatal(err)
+			}
+			for _, item := range page.Items {
+				if item.Action == "theirs" {
+					t.Fatalf("agent %q saw another agent's row: %+v", tc.mine, item)
+				}
+			}
+			if len(page.Items) != 1 || page.Items[0].Action != "mine" {
+				t.Fatalf("agent %q activity = %+v, want only its own row", tc.mine, page.Items)
+			}
+		})
+	}
+}
