@@ -431,3 +431,130 @@ func TestCleanupIdempotentAcrossRestart(t *testing.T) {
 		t.Fatalf("succeeded destroy operations = %d, want exactly 1", n)
 	}
 }
+
+func lastActivity(t *testing.T, db *sql.DB, id string) time.Time {
+	t.Helper()
+	var s string
+	if err := db.QueryRow(`SELECT COALESCE(last_activity_at,'') FROM instances WHERE id=?`, id).Scan(&s); err != nil {
+		t.Fatal(err)
+	}
+	return parseTS(s)
+}
+
+func TestFailedWithLiveProcessDefersCleanup(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	world := filepath.Join(dir, "server", "world", "level.dat")
+	writeTestFile(t, world, "world")
+	seedInstance(t, db, "inst-1", STOPPED, Temporary, "agent:cred:sess-1", Immediate, dir)
+
+	cfg := LifecycleConfig{}
+	fakeHooks(&cfg)
+	l := testLifecycle(t, db, cfg)
+	ctx := internalCtx()
+	startInstance(t, l, db, "inst-1")
+
+	// A failed stop leaves the instance FAILED with the process handle kept.
+	l.cfg.StopProcess = func(context.Context, Process, time.Duration) error {
+		return errors.New("console stop failed")
+	}
+	op, err := l.Stop(ctx, "inst-1")
+	if err != nil || op.State != OpFailed {
+		t.Fatalf("stop = %+v, %v; want a failed operation", op, err)
+	}
+	if got := instanceState(t, db, "inst-1"); got != FAILED {
+		t.Fatalf("state = %s, want FAILED", got)
+	}
+	if !l.HasProcess("inst-1") {
+		t.Fatal("test needs FAILED with a live process handle")
+	}
+
+	c := NewCleanup(db, l, CleanupConfig{Players: func(string) (int, error) {
+		t.Fatal("player count queried although the process liveness is unconfirmed")
+		return 0, nil
+	}})
+	sess := sessions.Session{ID: "sess-1", Owner: "agent:cred:sess-1"}
+	if err := c.ApplyForSession(ctx, sess); err != nil {
+		t.Fatal(err)
+	}
+	if got := instanceState(t, db, "inst-1"); got == DELETED {
+		t.Fatal("destroyed a FAILED instance whose process may still be running")
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM operations WHERE instance_id='inst-1' AND kind='destroy'`); n != 0 {
+		t.Fatalf("destroy operations = %d, want 0 while the process is unconfirmed", n)
+	}
+	if _, err := os.Stat(world); err != nil {
+		t.Fatalf("world files touched while the process is unconfirmed: %v", err)
+	}
+
+	// The process exits for real: no handle remains, so cleanup proceeds.
+	delete(l.procs, "inst-1")
+	if err := c.ApplyForSession(ctx, sess); err != nil {
+		t.Fatal(err)
+	}
+	if got := instanceState(t, db, "inst-1"); got != DELETED {
+		t.Fatalf("state after confirmed exit = %s, want DELETED", got)
+	}
+}
+
+func TestPlayerPresenceResetsIdle(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "inst-1", READY, Temporary, "agent:cred:sess-1", Timeout, dir)
+	seedExpiry(t, db, "inst-1", time.Time{}, now.Add(-31*time.Minute))
+
+	players := 1
+	c := NewCleanup(db, testLifecycle(t, db, LifecycleConfig{}), CleanupConfig{
+		Clock:   fixedClock(now),
+		Players: func(string) (int, error) { return players, nil },
+	})
+	ctx := context.Background()
+	if err := c.ApplyDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := instanceState(t, db, "inst-1"); got != READY {
+		t.Fatalf("state with a player online = %s, want READY (idle must not fire)", got)
+	}
+	if got := lastActivity(t, db, "inst-1"); !got.Equal(now) {
+		t.Fatalf("last activity = %v, want %v (presence resets idle)", got, now)
+	}
+
+	// The player leaves: idle now counts from the last presence.
+	players = 0
+	c.cfg.Clock = fixedClock(now.Add(31 * time.Minute))
+	if err := c.ApplyDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := instanceState(t, db, "inst-1"); got != DELETED {
+		t.Fatalf("state 31 min after the last presence = %s, want DELETED", got)
+	}
+}
+
+func TestRecordActivityResetsIdleClock(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedCredential(t, db, "agent-1", "agent")
+	seedSession(t, db, "sess-1", "agent-1", "agent:agent-1:sess-1")
+	seedInstance(t, db, "inst-1", READY, Temporary, "agent:agent-1:sess-1", Timeout, dir)
+	seedExpiry(t, db, "inst-1", time.Time{}, time.Now().Add(-time.Hour))
+
+	l := testLifecycle(t, db, LifecycleConfig{})
+	// Console execution (P1.7 handler) calls this; a foreign agent may not.
+	seedInstance(t, db, "inst-other", READY, Temporary, "agent:agent-2:sess-2", Timeout, dir)
+	if err := l.RecordActivity(agentCtx("agent-1", "sess-1"), "inst-other"); err == nil {
+		t.Fatal("an agent recorded console activity on another owner's instance")
+	}
+	if err := l.RecordActivity(agentCtx("agent-1", "sess-1"), "inst-1"); err != nil {
+		t.Fatalf("record activity: %v", err)
+	}
+	if got := lastActivity(t, db, "inst-1"); time.Since(got) > time.Minute {
+		t.Fatalf("last activity = %v, want ~now", got)
+	}
+}

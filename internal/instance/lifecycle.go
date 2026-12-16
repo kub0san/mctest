@@ -217,6 +217,14 @@ func setState(ctx context.Context, q queryer, id string, st State) error {
 	return err
 }
 
+// setLastActivity is the ONLY writer of the idle clock: console execution and
+// player presence. Log reads and session leases never call it.
+func setLastActivity(ctx context.Context, q queryer, id string, at time.Time) error {
+	_, err := q.ExecContext(ctx, `UPDATE instances SET last_activity_at = ?, updated_at = ? WHERE id = ?`,
+		at.UTC().Format(tsLayout), nowTS(), id)
+	return err
+}
+
 func setTerminalIntent(ctx context.Context, q queryer, id, intent string) error {
 	_, err := q.ExecContext(ctx, `UPDATE instances SET terminal_intent = ?, cleanup_requested_at = COALESCE(cleanup_requested_at, ?),
 			updated_at = ? WHERE id = ?`, intent, nowTS(), nowTS(), id)
@@ -600,6 +608,30 @@ func (l *Lifecycle) List(ctx context.Context) ([]Instance, error) {
 		out = append(out, inst)
 	}
 	return out, nil
+}
+
+// HasProcess reports whether a supervised process handle is still tracked.
+// A tracked handle means the process may still be running even when the state
+// says otherwise (a failed stop keeps the handle and marks the instance FAILED).
+func (l *Lifecycle) HasProcess(instanceID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, ok := l.procs[instanceID]
+	return ok
+}
+
+// RecordActivity resets the instance's idle clock. Console command execution
+// calls it; player presence calls it from the cleanup sweeper. Log reads and
+// session-lease activity never do.
+func (l *Lifecycle) RecordActivity(ctx context.Context, instanceID string) error {
+	inst, _, err := l.authorizeInstance(ctx, instanceID)
+	if err != nil {
+		return err
+	}
+	if inst.State == DELETED {
+		return auth.Coded("INVALID_STATE", "instance %s is deleted", instanceID)
+	}
+	return setLastActivity(ctx, l.db, instanceID, time.Now())
 }
 
 // ---------------------------------------------------------------------------

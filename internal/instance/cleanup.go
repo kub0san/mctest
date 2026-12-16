@@ -148,9 +148,9 @@ func (c *Cleanup) ApplyForSession(ctx context.Context, sess sessions.Session) er
 	return nil
 }
 
-// ApplyDue applies TTL/idle policies and resumes interrupted cleanups. Idle is
-// only ever reset by console execution or player presence: log reads and
-// session leases do not touch last_activity_at.
+// ApplyDue applies TTL/idle policies and resumes interrupted cleanups. The
+// idle clock is the time since the last console execution or player presence:
+// log reads and session leases never touch last_activity_at.
 func (c *Cleanup) ApplyDue(ctx context.Context) error {
 	ids, err := c.temporaryIDs(ctx)
 	if err != nil {
@@ -198,13 +198,18 @@ func (c *Cleanup) ApplyDue(ctx context.Context) error {
 
 // ObservePlayers returns the connected player count, or an error when it
 // cannot be determined (destruction must then defer, never assume zero).
-// A server that is not running has no players.
+// A server that is not running has no players - unless a process handle is
+// still tracked (a failed stop leaves FAILED with a live process), in which
+// case liveness is unconfirmed and presence is unknown.
 func (c *Cleanup) ObservePlayers(ctx context.Context, instanceID string) (int, error) {
 	inst, err := loadInstance(ctx, c.db, instanceID)
 	if err != nil {
 		return 0, err
 	}
 	if !running(inst.State) {
+		if c.lc != nil && c.lc.HasProcess(instanceID) {
+			return 0, fmt.Errorf("player count unknown: instance %s is %s with a live process", instanceID, inst.State)
+		}
 		return 0, nil
 	}
 	if c.cfg.Players != nil {
@@ -256,8 +261,9 @@ func (c *Cleanup) destroy(ctx context.Context, inst Instance) error {
 }
 
 // timeoutDue reports whether a timeout instance reached its TTL or its idle
-// window. Presence resets idle, so idle only expires while the server is empty;
-// an unknown count defers.
+// window. The idle clock is the time since the last console execution or
+// player presence, so presence observed here resets it; an unknown count
+// defers.
 func (c *Cleanup) timeoutDue(ctx context.Context, inst Instance) (bool, error) {
 	if c.ttlDue(inst) {
 		return true, nil
@@ -266,7 +272,14 @@ func (c *Cleanup) timeoutDue(ctx context.Context, inst Instance) (bool, error) {
 		return false, nil
 	}
 	n, err := c.ObservePlayers(ctx, inst.ID)
-	if err != nil || n > 0 {
+	if err != nil {
+		return false, nil
+	}
+	if n > 0 {
+		// Presence resets idle, measured on the cleanup clock.
+		if err := setLastActivity(ctx, c.db, inst.ID, c.now()); err != nil {
+			return false, err
+		}
 		return false, nil
 	}
 	return true, nil
