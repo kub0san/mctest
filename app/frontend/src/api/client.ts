@@ -32,6 +32,8 @@ export class ApiError extends Error {
 export interface PollOptions {
   intervalMs?: number;
   signal?: AbortSignal;
+  /** onProgress sees every polled snapshot, including the terminal one. */
+  onProgress?: (op: T.Operation) => void;
 }
 
 const CODE_BY_STATUS: Record<number, string> = {
@@ -135,6 +137,7 @@ export function createClient(baseURL: string, token: string) {
     const intervalMs = opts.intervalMs ?? 500;
     for (;;) {
       const op = await getOperation(id);
+      opts.onProgress?.(op);
       if (isTerminalOperation(op)) return op;
       await delay(intervalMs, opts.signal);
     }
