@@ -50,6 +50,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runAuth(args[1:], stdout)
 	case "eula":
 		return runEula(args[1:], stdout)
+	case "java":
+		return runJavaCLI(args[1:], stdout)
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "mctest %s (%s)\n", buildinfo.Version, buildinfo.Commit)
 		return nil
