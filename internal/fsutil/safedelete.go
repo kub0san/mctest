@@ -1,5 +1,3 @@
-//go:build windows
-
 // Package fsutil holds filesystem helpers with Windows-safe semantics.
 package fsutil
 
@@ -90,10 +88,9 @@ func canonical(path string) (string, error) {
 	var rest []string
 	for {
 		if _, err := os.Lstat(p); err == nil {
-			// EvalSymlinks can still fail on Windows for paths through
-			// junctions, so only accept a successful resolution; otherwise
-			// keep walking up to a resolvable ancestor.
-			if real, err := filepath.EvalSymlinks(p); err == nil {
+			// Resolution can still fail mid-chain; only accept success,
+			// otherwise keep walking up to a resolvable ancestor.
+			if real, err := resolveExisting(p); err == nil {
 				return filepath.Join(append([]string{real}, rest...)...), nil
 			}
 		}
