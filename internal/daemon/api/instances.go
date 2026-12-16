@@ -11,6 +11,9 @@ import (
 // InstancesAPI serves instance listing, creation, inspection and destruction.
 type InstancesAPI struct {
 	Lifecycle *instance.Lifecycle
+	// Provisioner drives create to READY. Nil keeps the reservation-only
+	// behaviour of earlier phases.
+	Provisioner *instance.Provisioner
 }
 
 // RegisterRoutes mounts the instance endpoints on mux.
@@ -34,6 +37,15 @@ func (h *InstancesAPI) create(w http.ResponseWriter, r *http.Request) {
 	var req instance.CreateRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "INVALID_REQUEST: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if h.Provisioner != nil {
+		op, err := h.Provisioner.Start(r.Context(), req)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, op)
 		return
 	}
 	op, err := h.Lifecycle.Create(r.Context(), req)

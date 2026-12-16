@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -24,6 +25,8 @@ import (
 	"mctest/internal/daemon/eula"
 	"mctest/internal/daemon/ws"
 	"mctest/internal/instance"
+	"mctest/internal/instance/winproc"
+	"mctest/internal/provision"
 )
 
 func runDaemon(args []string, stdout io.Writer) error {
@@ -75,6 +78,50 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		}
 	}
 	eu := eula.New(filepath.Join(dataRoot, "eula-acceptance.json"), eula.Text)
+
+	// Provisioning services: one Fill deployment per software, one Java
+	// manager over the configured JDK roots, and the supervised launcher.
+	jarCacheDir := filepath.Join(dataRoot, "cache")
+	ua := "mctest/0.1"
+	if cfg.UserAgentContact != "" {
+		ua += " (contact: " + cfg.UserAgentContact + ")"
+	}
+	httpClient := &http.Client{Timeout: 2 * time.Minute}
+	paperFill := provision.NewFillV3(cfg.FillPaperBaseURL, "paper", ua, httpClient, filepath.Join(jarCacheDir, "server"))
+	leafFill := provision.NewFillV3(cfg.FillLeafBaseURL, "leaf", ua, httpClient, filepath.Join(jarCacheDir, "server"))
+	javaMgr := provision.NewJavaMgr(cfg.JavaSearchPaths, filepath.Join(jarCacheDir, "java"))
+	sup := instance.NewSupervisor()
+
+	startProcess := func(ctx context.Context, inst instance.Instance) (instance.Process, error) {
+		rt, err := javaMgr.Resolve(21)
+		if err != nil {
+			return nil, err
+		}
+		xms := inst.HeapMB
+		if xms > 512 {
+			xms = 512
+		}
+		args := []string{
+			fmt.Sprintf("-Xms%dm", xms),
+			fmt.Sprintf("-Xmx%dm", inst.HeapMB),
+			"-XX:MaxMetaspaceSize=512m",
+			"-Doshi.util.wmi.timeout=30000",
+			"-jar", "server.jar", "nogui",
+		}
+		return sup.Start(ctx, instance.SuperviseRequest{
+			Exe:  filepath.Join(rt.Path, "bin", "java.exe"),
+			Args: args,
+			Dir:  inst.WorkingDir(dataRoot),
+		})
+	}
+	stopProcess := func(ctx context.Context, proc instance.Process, timeout time.Duration) error {
+		if wp, ok := proc.(*winproc.Proc); ok {
+			return sup.StopGraceful(ctx, wp, timeout)
+		}
+		_ = proc.WaitExit(timeout)
+		return proc.KillJob()
+	}
+
 	rec, err := daemon.NewRecovery(daemon.RecoveryConfig{
 		DataRoot:     dataRoot,
 		PortPoolSize: cfg.PortPoolSize,
@@ -84,6 +131,8 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 			DefaultHeapMB:          cfg.DefaultHeapMB,
 			MinHeapMB:              cfg.MinHeapMB,
 			TempTTLHours:           cfg.TempTTLHours,
+			StartProcess:           startProcess,
+			StopProcess:            stopProcess,
 			EulaGate: func() error {
 				ok, err := eu.Accepted()
 				if err != nil {
@@ -94,8 +143,6 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 				}
 				return nil
 			},
-			// StartProcess stays nil in P1.7: provisioning/readiness (P2.5)
-			// installs the real Java launcher.
 		},
 		CleanupConfig: instance.CleanupConfig{
 			TempTTL:        time.Duration(cfg.TempTTLHours) * time.Hour,
@@ -120,11 +167,57 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 	events := ws.NewEventBus(st.DB())
 	events.Retention = cfg.EventRetention
 	lc := rec.Lifecycle()
+
+	pluginCache := filepath.Join(jarCacheDir, "plugins")
+	catalog := provision.OpenCatalog(st.DB(), pluginCache, func(ctx context.Context, rawURL, sha string) (string, error) {
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			return "", err
+		}
+		return provision.DownloadFile(ctx, provision.DownloadOpts{
+			URL:           rawURL,
+			DestDir:       pluginCache,
+			AllowedHosts:  []string{u.Hostname()},
+			Headers:       map[string]string{"User-Agent": ua},
+			MaxBytes:      256 << 20,
+			Timeout:       2 * time.Minute,
+			HeaderTimeout: 30 * time.Second,
+			MaxRetries:    2,
+			ExpectedSHA256: sha,
+			Client:         httpClient,
+		})
+	})
+	prov := instance.NewProvisioner(lc, instance.ProvisionConfig{
+		DataRoot: dataRoot,
+		Providers: map[string]instance.SoftwareSource{
+			"paper": paperFill,
+			"leaf":  leafFill,
+		},
+		Java:            javaMgr,
+		JavaMinMajor:    21,
+		Catalog:         catalog,
+		Profile:         instance.DefaultProfile(),
+		Eula:            eu.Status,
+		StartProcess:    startProcess,
+		JarCacheDir:     jarCacheDir,
+		ApprovedRoots:   cfg.ApprovedRoots,
+		CraftwireHubURL: "http://127.0.0.1:7777",
+		Readiness: instance.ReadinessConfig{
+			StartupTimeout: time.Duration(cfg.StartupTimeoutSeconds) * time.Second,
+			Stabilization:  time.Duration(cfg.StabilizationSeconds) * time.Second,
+			PollInterval:   500 * time.Millisecond,
+			ProbeTimeout:   5 * time.Second,
+		},
+	})
+
 	srv := &api.Server{
-		Auth:       a,
-		Sessions:   rec.Sessions(),
-		Lifecycle:  lc,
-		Recovery:   rec,
+		Auth:        a,
+		Sessions:    rec.Sessions(),
+		Lifecycle:   lc,
+		Provisioner: prov,
+		Plugins:     &instance.PluginSource{Lifecycle: lc, DataRoot: dataRoot},
+		Players:     &instance.PlayerSource{Lifecycle: lc, DataRoot: dataRoot},
+		Recovery:    rec,
 		Tickets:    ws.NewTicketIssuer(),
 		Events:     events,
 		ConfigPath: cfgPath,

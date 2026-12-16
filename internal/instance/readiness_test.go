@@ -1,0 +1,357 @@
+package instance
+
+import (
+	"context"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const testDoneLine = `[12:00:00] [Server thread/INFO]: Done (3.456s)! For help, type "help"`
+
+// readinessInstance makes an instance root with a server\logs directory and
+// returns the instance and the latest.log path.
+func readinessInstance(t *testing.T) (Instance, string) {
+	t.Helper()
+	root := t.TempDir()
+	logDir := filepath.Join(root, "server", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return Instance{ID: "inst-ready", Dir: root}, filepath.Join(logDir, "latest.log")
+}
+
+func appendLog(t *testing.T, path, text string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(text); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustMark(t *testing.T, path string) LogMark {
+	t.Helper()
+	m, err := markLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func newTestReadiness(cfg ReadinessConfig) *Readiness {
+	if cfg.PollInterval == 0 {
+		cfg.PollInterval = 10 * time.Millisecond
+	}
+	if cfg.StartupTimeout == 0 {
+		cfg.StartupTimeout = 2 * time.Second
+	}
+	if cfg.ProbeTimeout == 0 {
+		cfg.ProbeTimeout = 200 * time.Millisecond
+	}
+	r := NewReadiness(cfg)
+	r.Alive = func() bool { return true }
+	return r
+}
+
+func findOutcome(out []Outcome, check string) (Outcome, bool) {
+	for _, o := range out {
+		if o.Check == check {
+			return o, true
+		}
+	}
+	return Outcome{}, false
+}
+
+func TestStaleDoneNeverCounts(t *testing.T) {
+	inst, logPath := readinessInstance(t)
+	appendLog(t, logPath, testDoneLine+"\n")
+	mark := mustMark(t, logPath)
+
+	r := newTestReadiness(ReadinessConfig{StartupTimeout: 150 * time.Millisecond, Stabilization: 0})
+	out, err := r.Assess(context.Background(), inst, mark)
+	if err == nil || Ready(out) {
+		t.Fatalf("a Done before the spawn offset must be ignored: ready=%v err=%v", Ready(out), err)
+	}
+	if o, ok := findOutcome(out, "booted"); !ok || o.Status != StatusFail {
+		t.Fatalf("booted outcome = %+v, want fail", o)
+	}
+
+	appendLog(t, logPath, testDoneLine+"\n")
+	r2 := newTestReadiness(ReadinessConfig{StartupTimeout: 2 * time.Second, Stabilization: 0})
+	out, err = r2.Assess(context.Background(), inst, mark)
+	if err != nil || !Ready(out) {
+		t.Fatalf("a fresh Done past the offset must count: ready=%v err=%v outcomes=%+v", Ready(out), err, out)
+	}
+}
+
+func TestStartupDeadline(t *testing.T) {
+	inst, logPath := readinessInstance(t)
+	mark := mustMark(t, logPath)
+	appendLog(t, logPath, "[12:00:00] [Server thread/INFO]: Starting minecraft server version 1.21.11\n")
+
+	r := newTestReadiness(ReadinessConfig{StartupTimeout: 120 * time.Millisecond})
+	out, err := r.Assess(context.Background(), inst, mark)
+	if err == nil {
+		t.Fatal("no Done within startup_timeout must be an error")
+	}
+	if Ready(out) {
+		t.Fatal("timeout must never be READY")
+	}
+	o, ok := findOutcome(out, "booted")
+	if !ok || o.Status != StatusFail || !strings.Contains(o.Detail, "timeout") {
+		t.Fatalf("booted outcome = %+v, want fail with timeout detail", o)
+	}
+	if !strings.Contains(err.Error(), "Starting minecraft server") {
+		t.Fatalf("timeout diagnostics must carry the log tail, got %v", err)
+	}
+}
+
+func TestEnableThenDisableIsNotReady(t *testing.T) {
+	inst, logPath := readinessInstance(t)
+	appendLog(t, logPath, testDoneLine+"\n")
+	appendLog(t, logPath, "[12:00:01] [Server thread/INFO]: [Essentials] Enabling Essentials v2.19.0\n")
+	appendLog(t, logPath, "[12:00:02] [Server thread/INFO]: [Essentials] Disabling Essentials v2.19.0\n")
+	mark := mustMark(t, logPath)
+
+	r := newTestReadiness(ReadinessConfig{
+		Stabilization: 20 * time.Millisecond,
+		Plugins:       []PluginSpec{{Name: "Essentials", Category: Required}},
+	})
+	out, err := r.Assess(context.Background(), inst, mark)
+	if err == nil || Ready(out) {
+		t.Fatalf("enabled-then-disabled plugin must not be READY: ready=%v err=%v", Ready(out), err)
+	}
+	o, ok := findOutcome(out, "plugin:essentials")
+	if !ok || o.Status != StatusFail {
+		t.Fatalf("plugin outcome = %+v, want fail", o)
+	}
+}
+
+func TestRotatedTruncatedMalformedLogs(t *testing.T) {
+	inst, logPath := readinessInstance(t)
+	appendLog(t, logPath, testDoneLine+"\n")
+	appendLog(t, logPath, "junk with no newline at the end")
+	mark := mustMark(t, logPath)
+
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		// Rotation: latest.log becomes .1 and a fresh file starts empty.
+		_ = os.Rename(logPath, logPath+".1")
+		appendLog(t, logPath, "malformed line without structure\n")
+		appendLog(t, logPath, "[12:00:03] [Server thread/INFO]: [Essentials] Enabling Essentials v2.19.0\n")
+		// A truncated line: no trailing newline yet, continued later.
+		appendLog(t, logPath, "[12:00:04] [Server thread/INFO]: partial ")
+		time.Sleep(20 * time.Millisecond)
+		appendLog(t, logPath, "line continued\n")
+		appendLog(t, logPath, testDoneLine+"\n")
+	}()
+
+	r := newTestReadiness(ReadinessConfig{
+		Stabilization: 20 * time.Millisecond,
+		Plugins:       []PluginSpec{{Name: "Essentials", Category: Optional}},
+	})
+	out, err := r.Assess(context.Background(), inst, mark)
+	if err != nil || !Ready(out) {
+		t.Fatalf("rotation-aware readiness must recover: ready=%v err=%v outcomes=%+v", Ready(out), err, out)
+	}
+}
+
+func TestPluginNameNormalization(t *testing.T) {
+	inst, logPath := readinessInstance(t)
+	mark := mustMark(t, logPath)
+	appendLog(t, logPath, testDoneLine+"\n")
+	appendLog(t, logPath, "[12:00:01] [Server thread/INFO]: [Essentials] Enabling Essentials v2.19.0\n")
+	appendLog(t, logPath, "[12:00:02] [Server thread/INFO]: Enabling essentials-2.19\n")
+	appendLog(t, logPath, "[12:00:03] [Server thread/ERROR]: java.lang.NullPointerException: unattributed\n")
+
+	r := newTestReadiness(ReadinessConfig{
+		Stabilization: 20 * time.Millisecond,
+		Plugins:       []PluginSpec{{Name: "Essentials", Category: Optional}},
+	})
+	out, err := r.Assess(context.Background(), inst, mark)
+	if err != nil || !Ready(out) {
+		t.Fatalf("optional plugin must not block READY: ready=%v err=%v outcomes=%+v", Ready(out), err, out)
+	}
+	count := 0
+	for _, o := range out {
+		if strings.HasPrefix(o.Check, "plugin:") {
+			count++
+			if o.Check != "plugin:essentials" {
+				t.Fatalf("unexpected plugin outcome %+v: all three spellings must attribute to one plugin", o)
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("got %d plugin outcomes, want exactly 1: %+v", count, out)
+	}
+	diag, ok := findOutcome(out, "diagnostics")
+	if !ok || !strings.Contains(diag.Detail, "NullPointerException") {
+		t.Fatalf("unattributed SEVERE must go to diagnostics, got %+v", diag)
+	}
+}
+
+func TestDependVsSoftdepend(t *testing.T) {
+	enable := func(name, version string) string {
+		return "[12:00:0" + version + "] [Server thread/INFO]: [" + name + "] Enabling " + name + " v" + version + ".0\n"
+	}
+	cases := []struct {
+		name    string
+		plugins []PluginSpec
+		lines   []string
+		want    bool
+	}{
+		{
+			name: "required depend enabled first",
+			plugins: []PluginSpec{
+				{Name: "Alpha", Category: Required, Depends: []string{"Bravo"}},
+				{Name: "Bravo", Category: Required},
+			},
+			lines: []string{enable("Bravo", "1"), enable("Alpha", "1")},
+			want:  true,
+		},
+		{
+			name: "required depend enabled after",
+			plugins: []PluginSpec{
+				{Name: "Alpha", Category: Required, Depends: []string{"Bravo"}},
+				{Name: "Bravo", Category: Required},
+			},
+			lines: []string{enable("Alpha", "1"), enable("Bravo", "1")},
+			want:  false,
+		},
+		{
+			name: "missing softdepend does not block",
+			plugins: []PluginSpec{
+				{Name: "Alpha", Category: Required, SoftDepends: []string{"Charlie"}},
+			},
+			lines: []string{enable("Alpha", "1")},
+			want:  true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inst, logPath := readinessInstance(t)
+			mark := mustMark(t, logPath)
+			appendLog(t, logPath, testDoneLine+"\n")
+			for _, l := range tc.lines {
+				appendLog(t, logPath, l)
+			}
+			r := newTestReadiness(ReadinessConfig{
+				StartupTimeout: time.Second,
+				Stabilization:  20 * time.Millisecond,
+				Plugins:        tc.plugins,
+			})
+			out, err := r.Assess(context.Background(), inst, mark)
+			if got := err == nil && Ready(out); got != tc.want {
+				t.Fatalf("ready = %v, want %v (err %v, outcomes %+v)", got, tc.want, err, out)
+			}
+		})
+	}
+}
+
+func TestBridgeHealthRequiresProtocol(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	held := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			held <- c // accept but never respond
+		}
+	}()
+	defer func() {
+		for {
+			select {
+			case c := <-held:
+				c.Close()
+			default:
+				return
+			}
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	inst, logPath := readinessInstance(t)
+	appendLog(t, logPath, testDoneLine+"\n")
+	mark := mustMark(t, logPath)
+
+	r := newTestReadiness(ReadinessConfig{
+		Stabilization: 0,
+		ProbeTimeout:  100 * time.Millisecond,
+		Bridges: []BridgeSpec{
+			{Name: "DeveloperMCP", Category: Required, Enabled: true, Port: port, Kind: "http"},
+		},
+	})
+	out, err := r.Assess(context.Background(), inst, mark)
+	if err == nil || Ready(out) {
+		t.Fatalf("a TCP listener that never speaks HTTP is not a healthy bridge: ready=%v err=%v", Ready(out), err)
+	}
+	o, ok := findOutcome(out, "bridge:DeveloperMCP")
+	if !ok || o.Status != StatusFail {
+		t.Fatalf("bridge outcome = %+v, want fail", o)
+	}
+}
+
+func TestCraftwireUnsupportedIsWarning(t *testing.T) {
+	inst, logPath := readinessInstance(t)
+	mark := mustMark(t, logPath)
+	appendLog(t, logPath, testDoneLine+"\n")
+
+	r := newTestReadiness(ReadinessConfig{
+		Stabilization: 0,
+		Craftwire:     CraftwireSpec{Enabled: false},
+	})
+	out, err := r.Assess(context.Background(), inst, mark)
+	if err != nil || !Ready(out) {
+		t.Fatalf("a disabled hub must not block READY: ready=%v err=%v outcomes=%+v", Ready(out), err, out)
+	}
+	o, ok := findOutcome(out, "craftwire")
+	if !ok || o.Category != Integration || o.Status != StatusWarn {
+		t.Fatalf("craftwire outcome = %+v, want integration warning", o)
+	}
+}
+
+func TestExitDuringReadiness(t *testing.T) {
+	inst, logPath := readinessInstance(t)
+	mark := mustMark(t, logPath)
+	appendLog(t, logPath, "[12:00:00] [Server thread/ERROR]: Could not load plugin 'Essentials'\n")
+
+	r := newTestReadiness(ReadinessConfig{})
+	r.Alive = func() bool { return false }
+	r.ExitCode = func() (int, bool) { return 1, true }
+	out, err := r.Assess(context.Background(), inst, mark)
+	if err == nil || Ready(out) {
+		t.Fatalf("an exited process must never be READY: ready=%v err=%v", Ready(out), err)
+	}
+	if !strings.Contains(err.Error(), "exit code 1") {
+		t.Fatalf("error must name the exit code, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "Could not load plugin") {
+		t.Fatalf("error must carry the log tail, got %v", err)
+	}
+}
+
+func TestAmbiguityIsConservative(t *testing.T) {
+	inst, logPath := readinessInstance(t)
+	// A bare "Done (" without the duration/bang is not proof of a completed boot.
+	appendLog(t, logPath, "[12:00:00] [Server thread/INFO]: Done (\n")
+	mark := mustMark(t, logPath)
+
+	r := newTestReadiness(ReadinessConfig{StartupTimeout: 100 * time.Millisecond})
+	out, err := r.Assess(context.Background(), inst, mark)
+	if err == nil || Ready(out) {
+		t.Fatalf("ambiguous boot evidence must not be READY: ready=%v err=%v", Ready(out), err)
+	}
+}

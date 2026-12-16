@@ -61,6 +61,19 @@ func (p *Proc) WaitExit(timeout time.Duration) error {
 // KillJob terminates every process in the job.
 func (p *Proc) KillJob() error { return windows.TerminateJobObject(p.job, 1) }
 
+// ExitCode reports the process exit code once it has exited. The boolean is
+// false while the process is still running (or when the code is unreadable).
+func (p *Proc) ExitCode() (int, bool) {
+	var code uint32
+	if err := windows.GetExitCodeProcess(p.process, &code); err != nil {
+		return 0, false
+	}
+	if code == 259 { // STILL_ACTIVE
+		return 0, false
+	}
+	return int(code), true
+}
+
 // JobPIDs lists the processes currently contained by the job.
 func (p *Proc) JobPIDs() ([]uint32, error) { return jobPIDs(p.job) }
 

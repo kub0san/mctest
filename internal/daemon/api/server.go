@@ -35,6 +35,9 @@ type Server struct {
 	Auth       *auth.Authenticator
 	Sessions   *sessions.SessionManager
 	Lifecycle  *instance.Lifecycle
+	Provisioner *instance.Provisioner
+	Plugins    *instance.PluginSource
+	Players    *instance.PlayerSource
 	Recovery   *daemon.Recovery
 	Eula       *eula.Eula
 	Tickets    *ws.TicketIssuer

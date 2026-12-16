@@ -1,0 +1,433 @@
+package instance
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"mctest/internal/daemon/eula"
+	"mctest/internal/provision"
+)
+
+// classJar builds a minimal valid jar with one class file of the given major.
+func classJar(t *testing.T, major int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("demo/Demo.class")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte{0xCA, 0xFE, 0xBA, 0xBE, 0, 0, byte(major >> 8), byte(major)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// fakeFillHost serves the Fill v3 shapes for one project over TLS.
+type fakeFillHost struct {
+	project  string
+	version  string
+	jar      []byte
+	server   *httptest.Server
+	mu       sync.Mutex
+	requests []string
+}
+
+func newFakeFillHost(t *testing.T, project, version string, jar []byte) *fakeFillHost {
+	t.Helper()
+	f := &fakeFillHost{project: project, version: version, jar: jar}
+	f.server = httptest.NewTLSServer(http.HandlerFunc(f.handle))
+	t.Cleanup(f.server.Close)
+	return f
+}
+
+func (f *fakeFillHost) url() string { return f.server.URL }
+
+func (f *fakeFillHost) client() *http.Client { return f.server.Client() }
+
+func (f *fakeFillHost) handle(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.requests = append(f.requests, r.URL.Path)
+	f.mu.Unlock()
+	sum := sha256.Sum256(f.jar)
+	switch r.URL.Path {
+	case "/projects/" + f.project:
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"project":  map[string]any{"id": f.project},
+			"versions": map[string][]string{f.version: {f.version}},
+		})
+	case "/projects/" + f.project + "/versions/" + f.version + "/builds":
+		_ = json.NewEncoder(w).Encode([]map[string]any{{
+			"id": 1, "channel": "STABLE",
+			"downloads": map[string]any{"server:default": map[string]any{
+				"name": f.project + "-" + f.version + "-1.jar",
+				"url":  f.server.URL + "/jar/1", "size": len(f.jar),
+				"checksums": map[string]string{"sha256": hex.EncodeToString(sum[:])},
+			}},
+		}})
+	case "/jar/1":
+		_, _ = w.Write(f.jar)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+// jdkFixture writes a fake JDK 21 directory and returns the Java search path.
+func jdkFixture(t *testing.T, root string) string {
+	t.Helper()
+	dir := filepath.Join(root, "jdk-21")
+	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bin", "java.exe"), []byte("fake java"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	release := "JAVA_VERSION=\"21.0.5\"\nIMPLEMENTOR=\"Eclipse Adoptium\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "release"), []byte(release), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// fakeServerProcess is a live process until exit is set; it speaks console.
+type fakeServerProcess struct {
+	mu      sync.Mutex
+	dir     string
+	exit    bool
+	code    int
+	console func(string)
+}
+
+func (p *fakeServerProcess) PID() uint32 { return 4242 }
+func (p *fakeServerProcess) WaitExit(time.Duration) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.exit {
+		return nil
+	}
+	return errors.New("still running")
+}
+func (p *fakeServerProcess) KillJob() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.exit = true
+	return nil
+}
+func (p *fakeServerProcess) Close() {}
+func (p *fakeServerProcess) ExitCode() (int, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.code, p.exit
+}
+func (p *fakeServerProcess) ConsoleWrite(cmd string) error {
+	if p.console != nil {
+		p.console(cmd)
+	}
+	return nil
+}
+
+type testProvEnv struct {
+	db       *sql.DB
+	dataRoot string
+	lc       *Lifecycle
+	prov     *Provisioner
+	paper    *fakeFillHost
+	leaf     *fakeFillHost
+	startDirs []string
+}
+
+// newProvisionEnv wires a Provisioner over a real store, a fake Fill host, a
+// fake JDK and a fake process whose log reaches READY.
+func newProvisionEnv(t *testing.T, pluginLines []string) *testProvEnv {
+	t.Helper()
+	db, root := newTestDB(t)
+	dataRoot := filepath.Join(root, "data")
+	jdkRoot := jdkFixture(t, root)
+	javaMgr := provision.NewJavaMgr([]string{jdkRoot}, "")
+
+	env := &testProvEnv{db: db, dataRoot: dataRoot}
+	env.paper = newFakeFillHost(t, "paper", "26.3", classJar(t, 65))
+	env.leaf = newFakeFillHost(t, "leaf", "1.21.11", classJar(t, 65))
+
+	lc := testLifecycle(t, db, LifecycleConfig{
+		DataRoot: dataRoot,
+		StartProcess: func(context.Context, Instance) (Process, error) {
+			return &fakeServerProcess{}, nil
+		},
+	})
+	env.lc = lc
+
+	cacheDir := filepath.Join(root, "cache")
+	catalog := provision.OpenCatalog(db, cacheDir, func(ctx context.Context, url, sha string) (string, error) {
+		p := filepath.Join(cacheDir, "plugin.jar")
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			return "", err
+		}
+		return p, os.WriteFile(p, classJar(t, 65), 0o644)
+	})
+
+	start := func(_ context.Context, inst Instance) (Process, error) {
+		dir := inst.WorkingDir(dataRoot)
+		env.startDirs = append(env.startDirs, dir)
+		logDir := filepath.Join(dir, "logs")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			return nil, err
+		}
+		var b strings.Builder
+		b.WriteString(testDoneLine + "\n")
+		for _, l := range pluginLines {
+			b.WriteString(l + "\n")
+		}
+		logPath := filepath.Join(logDir, "latest.log")
+		if err := os.WriteFile(logPath, []byte(b.String()), 0o644); err != nil {
+			return nil, err
+		}
+		proc := &fakeServerProcess{dir: dir}
+		proc.console = func(cmd string) {
+			if cmd != "list" {
+				return
+			}
+			f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o644)
+			if err != nil {
+				return
+			}
+			defer f.Close()
+			fmt.Fprintln(f, `[12:00:05] [Server thread/INFO]: There are 0 of a max of 20 players online:`)
+		}
+		return proc, nil
+	}
+
+	acc := eula.Acceptance{AcceptedAt: time.Now().UTC(), AcceptedBy: "admin-1", EulaTextSHA256: "x"}
+	ua := "mctest-test/0.1 (contact: test@localhost)"
+	env.prov = NewProvisioner(lc, ProvisionConfig{
+		DataRoot: dataRoot,
+		Providers: map[string]SoftwareSource{
+			"paper": provision.NewFillV3(env.paper.url(), "paper", ua, env.paper.client(), cacheDir),
+			"leaf":  provision.NewFillV3(env.leaf.url(), "leaf", ua, env.leaf.client(), cacheDir),
+		},
+		Java:         javaMgr,
+		JavaMinMajor: 21,
+		Catalog:      catalog,
+		Profile:      DefaultProfile(),
+		Eula:         func() (eula.Status, error) { return eula.Status{Accepted: true, Acceptance: &acc}, nil },
+		StartProcess: start,
+		Readiness: ReadinessConfig{
+			StartupTimeout: 2 * time.Second,
+			Stabilization:  10 * time.Millisecond,
+			PollInterval:   5 * time.Millisecond,
+			ProbeTimeout:   100 * time.Millisecond,
+		},
+	})
+	return env
+}
+
+func (env *testProvEnv) instance(t *testing.T, id string) Instance {
+	t.Helper()
+	inst, err := loadInstance(context.Background(), env.db, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return inst
+}
+
+func TestCreatePaperLayout(t *testing.T) {
+	env := newProvisionEnv(t, nil)
+	op, err := env.prov.Create(internalCtx(), CreateRequest{
+		Software: "paper", Version: "26.3", HeapMB: 1024, Autostart: true, Category: Temporary,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if op.State != OpSucceeded {
+		t.Fatalf("operation state = %s, want succeeded (error %+v)", op.State, op.Error)
+	}
+	inst := env.instance(t, op.InstanceID)
+	if inst.State != READY {
+		t.Fatalf("instance state = %s, want READY", inst.State)
+	}
+
+	root := filepath.Join(env.dataRoot, "instances", inst.ID)
+	server := filepath.Join(root, "server")
+	for _, rel := range []string{"server.jar", "server.properties", "eula.txt", "plugins", "world", "logs"} {
+		if _, err := os.Stat(filepath.Join(server, rel)); err != nil {
+			t.Errorf("missing %s under server\\: %v", rel, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, MirrorName)); err != nil {
+		t.Errorf("instance.json must live at the instance root: %v", err)
+	}
+	props, err := os.ReadFile(filepath.Join(server, "server.properties"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("server-port=%d", inst.Slot.Game); !strings.Contains(string(props), want) {
+		t.Errorf("server.properties missing %q:\n%s", want, props)
+	}
+	eulaTxt, err := os.ReadFile(filepath.Join(server, "eula.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(eulaTxt), "eula=true") {
+		t.Errorf("eula.txt = %q, want eula=true from the acceptance", eulaTxt)
+	}
+	if len(env.startDirs) != 1 || env.startDirs[0] != server {
+		t.Fatalf("process cwd recorded as %v, want %s", env.startDirs, server)
+	}
+}
+
+func TestCreateUsesReservationAndAutostartFalse(t *testing.T) {
+	env := newProvisionEnv(t, nil)
+	ctx := internalCtx()
+	op, err := env.prov.Create(ctx, CreateRequest{
+		Software: "paper", Version: "26.3", HeapMB: 1024, Autostart: false, Category: Temporary,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if op.State != OpSucceeded {
+		t.Fatalf("operation state = %s, want succeeded", op.State)
+	}
+	inst := env.instance(t, op.InstanceID)
+	if inst.State != STOPPED {
+		t.Fatalf("autostart=false must leave STOPPED, got %s", inst.State)
+	}
+	var countsRAM int
+	if err := env.db.QueryRow(`SELECT counts_ram FROM reservations WHERE instance_id = ? AND released_at IS NULL`, inst.ID).
+		Scan(&countsRAM); err != nil {
+		t.Fatal(err)
+	}
+	if countsRAM != 0 {
+		t.Fatalf("autostart=false must not count running RAM, counts_ram = %d", countsRAM)
+	}
+	if n := countRows(t, env.db, `SELECT COUNT(*) FROM ports WHERE instance_id = ?`, inst.ID); n != 1 {
+		t.Fatalf("slot reservation = %d rows, want 1", n)
+	}
+	if _, err := os.Stat(filepath.Join(env.dataRoot, "instances", inst.ID, "server")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("autostart=false must not provision files, server dir err = %v", err)
+	}
+
+	if _, err := env.lc.Start(ctx, inst.ID); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if err := env.db.QueryRow(`SELECT counts_ram FROM reservations WHERE instance_id = ? AND released_at IS NULL`, inst.ID).
+		Scan(&countsRAM); err != nil {
+		t.Fatal(err)
+	}
+	if countsRAM != 1 {
+		t.Fatalf("start must re-check and count RAM, counts_ram = %d", countsRAM)
+	}
+	if st := instanceState(t, env.db, inst.ID); st != READY {
+		t.Fatalf("state after start = %s, want READY", st)
+	}
+}
+
+func TestCreateLeafEndToEnd(t *testing.T) {
+	env := newProvisionEnv(t, []string{"[12:00:02] [Server thread/INFO]: [Essentials] Enabling Essentials v2.19.0"})
+	ctx := internalCtx()
+
+	if err := env.prov.cfg.Catalog.PutEntry(ctx, provision.Entry{
+		Name: "Essentials", Version: "2.19", SourceURL: "https://example.invalid/essentials.jar",
+		SHA256: "deadbeef", PluginSet: "testing",
+		Compatibility: map[string]string{"1.21.11": provision.CompatVerified},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	op, err := env.prov.Create(ctx, CreateRequest{
+		Software: "leaf", Version: "1.21.11", HeapMB: 1024, Autostart: true, Category: Temporary,
+		ExplicitPlugins: []string{"Essentials"},
+	})
+	if err != nil {
+		t.Fatalf("leaf create: %v", err)
+	}
+	if op.State != OpSucceeded {
+		t.Fatalf("operation state = %s, want succeeded (error %+v)", op.State, op.Error)
+	}
+	inst := env.instance(t, op.InstanceID)
+	if inst.State != READY {
+		t.Fatalf("leaf instance state = %s, want READY", inst.State)
+	}
+	if _, err := os.Stat(filepath.Join(inst.WorkingDir(env.dataRoot), "plugins", "Essentials-2.19.jar")); err != nil {
+		t.Fatalf("plugin jar not installed: %v", err)
+	}
+	env.paper.mu.Lock()
+	paperHits := len(env.paper.requests)
+	env.paper.mu.Unlock()
+	if paperHits != 0 {
+		t.Fatalf("leaf create must never query the Paper host (%d requests)", paperHits)
+	}
+
+	plugins := &PluginSource{Lifecycle: env.lc, DataRoot: env.dataRoot}
+	list, err := plugins.List(ctx, inst.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var essentials *PluginStatus
+	for i := range list {
+		if list[i].Name == "essentials" {
+			essentials = &list[i]
+		}
+	}
+	if essentials == nil || !essentials.Configured || !essentials.Enabled {
+		t.Fatalf("plugin readiness record = %+v, want configured+enabled Essentials", list)
+	}
+}
+
+func TestPlayerSourceListParsesConsole(t *testing.T) {
+	env := newProvisionEnv(t, nil)
+	ctx := internalCtx()
+	root := filepath.Join(env.dataRoot, "instances", "inst-1")
+	seedInstance(t, env.db, "inst-1", READY, Temporary, "user", PreserveManual, root)
+	seedOperation(t, env.db, "op-1", "create", "inst-1", OpSucceeded, "none")
+	if _, err := env.db.Exec(`INSERT INTO ports(instance_id, slot, game, devmcp, paperws) VALUES ('inst-1', 1, 25567, 25375, 25576)`); err != nil {
+		t.Fatal(err)
+	}
+
+	logPath := filepath.Join(root, "server", "logs", "latest.log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	proc := &fakeServerProcess{console: func(cmd string) {
+		if cmd == "list" {
+			appendLog(t, logPath, "[12:00:05] [Server thread/INFO]: There are 2 of a max of 20 players online: Alice, Bob\n")
+		}
+	}}
+	env.lc.procs["inst-1"] = proc
+
+	src := &PlayerSource{Lifecycle: env.lc, DataRoot: env.dataRoot, MaxAge: time.Minute, QueryTimeout: time.Second}
+	players, err := src.List(ctx, "inst-1")
+	if err != nil {
+		t.Fatalf("list players: %v", err)
+	}
+	if len(players) != 2 || players[0].Name != "Alice" || players[1].Name != "Bob" {
+		t.Fatalf("players = %+v, want Alice, Bob", players)
+	}
+
+	if _, err := env.db.Exec(`UPDATE instances SET state = 'STOPPED' WHERE id = 'inst-1'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.List(ctx, "inst-1"); err == nil || !strings.Contains(err.Error(), "INVALID_STATE") {
+		t.Fatalf("stopped instance: %v, want INVALID_STATE", err)
+	}
+}

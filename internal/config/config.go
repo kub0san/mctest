@@ -43,6 +43,12 @@ type Config struct {
 	// IdlePlayerPollSeconds is the console `list` cadence while idle is
 	// evaluated (default 60).
 	IdlePlayerPollSeconds int `toml:"idle_player_poll_seconds"`
+	// StartupTimeoutSeconds bounds STARTING until readiness decides or fails
+	// (default 180).
+	StartupTimeoutSeconds int `toml:"startup_timeout_seconds"`
+	// StabilizationSeconds is how long boot/plugin evidence must stay
+	// consistent after Done ( before READY (default 10).
+	StabilizationSeconds int `toml:"stabilization_seconds"`
 }
 
 // Default returns the §17 defaults.
@@ -72,6 +78,8 @@ func Default() Config {
 
 		CleanupPlayerRecheckSeconds: 30,
 		IdlePlayerPollSeconds:       60,
+		StartupTimeoutSeconds:       180,
+		StabilizationSeconds:        10,
 	}
 }
 
@@ -107,6 +115,12 @@ func (c Config) Validate() error {
 	}
 	if c.IdlePlayerPollSeconds < 1 {
 		return fmt.Errorf("idle_player_poll_seconds must be >= 1")
+	}
+	if c.StartupTimeoutSeconds < 1 {
+		return fmt.Errorf("startup_timeout_seconds must be >= 1")
+	}
+	if c.StabilizationSeconds < 0 {
+		return fmt.Errorf("stabilization_seconds must be >= 0")
 	}
 	return nil
 }

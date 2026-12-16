@@ -1,0 +1,671 @@
+package instance
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"mctest/internal/daemon/auth"
+	"mctest/internal/daemon/eula"
+	"mctest/internal/provision"
+)
+
+// SoftwareSource is the subset of a Fill v3 provider the create flow needs.
+// *provision.FillV3 satisfies it.
+type SoftwareSource interface {
+	SelectBuild(ctx context.Context, version, want string) (provision.Build, string, error)
+	Download(ctx context.Context, b provision.Build) (string, error)
+}
+
+// JavaResolver picks a runtime for the bytecode floor. *provision.JavaMgr
+// satisfies it.
+type JavaResolver interface {
+	Resolve(minMajor int) (provision.JavaRuntime, error)
+}
+
+// ProvisionConfig wires the create flow's services and policy. Every seam is
+// injectable so tests drive the real flow without network, JDK or processes.
+type ProvisionConfig struct {
+	DataRoot string
+	// Providers maps a software id ("paper", "leaf") to its Fill deployment.
+	Providers map[string]SoftwareSource
+	Java      JavaResolver
+	// JavaMinMajor is the server's required Java major (default 21).
+	JavaMinMajor int
+	Catalog      *provision.Catalog
+	Profile      Profile
+	// Ops lists identities kept in the generated ops.json.
+	Ops []string
+	// Eula reports the recorded acceptance; eula.txt is generated only from it.
+	Eula func() (eula.Status, error)
+	// StartProcess launches the server. Nil falls back to the lifecycle's.
+	StartProcess func(ctx context.Context, inst Instance) (Process, error)
+	// JarCacheDir and ApprovedRoots bound where a custom jar may come from.
+	JarCacheDir   string
+	ApprovedRoots []string
+	// CraftwireHubURL is probed as an Integration check when the resolved
+	// plugin set contains a Craftwire plugin.
+	CraftwireHubURL string
+	Readiness       ReadinessConfig
+}
+
+// Provisioner drives a create from reservation to READY (or STOPPED for
+// autostart=false): validate, download, lay out, configure, install plugins,
+// launch and assess readiness.
+type Provisioner struct {
+	Lifecycle *Lifecycle
+	cfg       ProvisionConfig
+}
+
+// NewProvisioner builds a provisioner over the lifecycle and cfg.
+func NewProvisioner(l *Lifecycle, cfg ProvisionConfig) *Provisioner {
+	if cfg.JavaMinMajor == 0 {
+		cfg.JavaMinMajor = 21
+	}
+	return &Provisioner{Lifecycle: l, cfg: cfg}
+}
+
+// Create reserves and provisions synchronously, returning the finished
+// operation. Tests and the CLI use it; the HTTP API uses Start.
+func (p *Provisioner) Create(ctx context.Context, req CreateRequest) (Operation, error) {
+	op, err := p.Lifecycle.Create(ctx, req)
+	if err != nil {
+		return op, err
+	}
+	if op.State != OpRunning {
+		return op, nil // autostart=false already provisioned to STOPPED
+	}
+	return p.provision(ctx, op, req)
+}
+
+// Start reserves, then provisions in the background: the caller gets the
+// running operation immediately and polls it.
+func (p *Provisioner) Start(ctx context.Context, req CreateRequest) (Operation, error) {
+	op, err := p.Lifecycle.Create(ctx, req)
+	if err != nil {
+		return op, err
+	}
+	if op.State != OpRunning {
+		return op, nil
+	}
+	bg := context.WithoutCancel(ctx)
+	go func() { _, _ = p.provision(bg, op, req) }()
+	return op, nil
+}
+
+// provisionRun is the per-create readiness material.
+type provisionRun struct {
+	plugins     []PluginSpec
+	bridges     []BridgeSpec
+	craftwire   CraftwireSpec
+	instanceDir string
+}
+
+func (p *Provisioner) provision(ctx context.Context, op Operation, req CreateRequest) (Operation, error) {
+	l := p.Lifecycle
+	inst, err := loadInstance(ctx, l.db, op.InstanceID)
+	if err != nil {
+		return Operation{}, err
+	}
+	run, err := p.provisionFiles(ctx, inst, req)
+	if err != nil {
+		p.failProvision(ctx, inst, op, err)
+		return l.loadOp(ctx, op.ID)
+	}
+	inst, err = loadInstance(ctx, l.db, inst.ID)
+	if err != nil {
+		return Operation{}, err
+	}
+	return p.launch(ctx, inst, op, run)
+}
+
+func (p *Provisioner) failProvision(ctx context.Context, inst Instance, op Operation, cause error) {
+	l := p.Lifecycle
+	if cur, err := loadInstance(ctx, l.db, inst.ID); err == nil {
+		inst = cur // never drive the transition from a stale state
+	}
+	code := auth.CodeOf(cause)
+	if code == "" {
+		code = "PROVISIONING_FAILED"
+	}
+	switch inst.State {
+	case PROVISIONING:
+		_ = l.transitionLocked(ctx, inst.ID, PROVISIONING, EvExit)
+	case STARTING:
+		_ = l.transitionLocked(ctx, inst.ID, STARTING, EvExit)
+	}
+	oe := &OpError{Code: code, Message: cause.Error(), Diagnostics: cause.Error()}
+	_ = setOpState(ctx, l.db, op.ID, OpFailed, oe)
+	l.writeMirror(ctx, inst.ID)
+}
+
+// provisionFiles does the PROVISIONING work: validation, download, layout,
+// configs, secrets and plugins.
+func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req CreateRequest) (provisionRun, error) {
+	var run provisionRun
+	l := p.Lifecycle
+
+	if p.cfg.Eula == nil {
+		return run, auth.Coded("EULA_NOT_ACCEPTED", "no EULA acceptance source configured")
+	}
+	eu, err := p.cfg.Eula()
+	if err != nil {
+		return run, err
+	}
+	if !eu.Accepted || eu.Acceptance == nil {
+		return run, auth.Coded("EULA_NOT_ACCEPTED", "accept the Minecraft EULA first (mctest eula accept)")
+	}
+
+	if req.WorldSource.Kind != "" && req.WorldSource.Kind != "fresh" {
+		return run, auth.Coded("INVALID_REQUEST", "world source %q is not supported yet (fresh only)", req.WorldSource.Kind)
+	}
+
+	// Resolve the plugin set against the target MC version before downloading.
+	var rs provision.ResolvedSet
+	if p.cfg.Catalog != nil {
+		rs, err = p.cfg.Catalog.ResolveSet(ctx, req.Version, req.PluginSets, req.ExplicitPlugins, req.ExcludePlugins)
+		if err != nil {
+			return run, err
+		}
+	} else if len(req.PluginSets)+len(req.ExplicitPlugins) > 0 {
+		return run, auth.Coded("INVALID_REQUEST", "plugin catalog not available")
+	}
+
+	// The server jar: Fill for Paper/Leaf, an approved cached jar for Custom.
+	var serverJar string
+	custom := strings.EqualFold(req.Software, "custom")
+	if custom {
+		serverJar, err = p.approvedJar(req.CustomJarPath)
+		if err != nil {
+			return run, err
+		}
+	} else {
+		if req.Version == "" {
+			return run, auth.Coded("INVALID_REQUEST", "version is required for %s", req.Software)
+		}
+		provider := p.cfg.Providers[strings.ToLower(req.Software)]
+		if provider == nil {
+			return run, auth.Coded("INVALID_REQUEST", "unknown software %q", req.Software)
+		}
+		build, warn, err := provider.SelectBuild(ctx, req.Version, req.Build)
+		if err != nil {
+			return run, err
+		}
+		if warn != "" {
+			rs.Warnings = append(rs.Warnings, warn)
+		}
+		serverJar, err = provider.Download(ctx, build)
+		if err != nil {
+			return run, err
+		}
+	}
+
+	if p.cfg.Java == nil {
+		return run, auth.Coded("JAVA_MISSING", "no Java manager configured")
+	}
+	rt, err := p.cfg.Java.Resolve(p.cfg.JavaMinMajor)
+	if err != nil {
+		return run, err
+	}
+
+	// Install catalog plugins into the cache so the bytecode floor can be
+	// checked against the selected runtime before anything is copied.
+	type installed struct {
+		entry provision.Entry
+		path  string
+	}
+	var jars []installed
+	if p.cfg.Catalog != nil {
+		for _, e := range rs.Included {
+			path, err := p.cfg.Catalog.Install(ctx, e.Name)
+			if err != nil {
+				return run, err
+			}
+			if err := checkBytecode(path, rt.Major); err != nil {
+				return run, err
+			}
+			jars = append(jars, installed{entry: e, path: path})
+		}
+	}
+	if custom {
+		if err := checkBytecode(serverJar, rt.Major); err != nil {
+			return run, err
+		}
+	}
+
+	// Layout: instance root holds instance.json; everything the server sees
+	// lives under server\.
+	root := InstanceRoot(p.cfg.DataRoot, inst.ID, "")
+	serverDir := filepath.Join(root, "server")
+	for _, d := range []string{
+		serverDir,
+		filepath.Join(serverDir, "plugins"),
+		filepath.Join(serverDir, "world"),
+		filepath.Join(serverDir, "logs"),
+		filepath.Join(serverDir, "config"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return run, err
+		}
+	}
+	if err := copyFile(serverJar, filepath.Join(serverDir, "server.jar")); err != nil {
+		return run, err
+	}
+
+	profile := p.cfg.Profile
+	profile.ServerPort = inst.Slot.Game
+	if err := os.WriteFile(filepath.Join(serverDir, "server.properties"), []byte(GenerateServerProperties(profile)), 0o644); err != nil {
+		return run, err
+	}
+	ops, err := GenerateOpsJSON(p.cfg.Ops, nil)
+	if err != nil {
+		return run, err
+	}
+	if err := os.WriteFile(filepath.Join(serverDir, "ops.json"), ops, 0o644); err != nil {
+		return run, err
+	}
+	if err := os.WriteFile(filepath.Join(serverDir, "eula.txt"), []byte(eula.GenerateEulaTxt(*eu.Acceptance)), 0o644); err != nil {
+		return run, err
+	}
+
+	// Secrets and the generated Craftwire instance name (<slot>-<shortid>),
+	// never derived from a folder name.
+	short := inst.ID
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	run.craftwire = CraftwireSpec{InstanceName: fmt.Sprintf("%d-%s", inst.Slot.Index, short)}
+	token, err := randomToken()
+	if err != nil {
+		return run, err
+	}
+	secrets := fmt.Sprintf("instance: %s\ncraftwire_instance: %s\ndevmcp_port: %d\ndevmcp_token: %s\n",
+		inst.ID, run.craftwire.InstanceName, inst.Slot.DevMCP, token)
+	if err := os.WriteFile(filepath.Join(serverDir, "config", "mctest.yml"), []byte(secrets), 0o600); err != nil {
+		return run, err
+	}
+
+	for _, j := range jars {
+		dst := filepath.Join(serverDir, "plugins", fmt.Sprintf("%s-%s.jar", j.entry.Name, j.entry.Version))
+		if err := copyFile(j.path, dst); err != nil {
+			return run, err
+		}
+		run.plugins = append(run.plugins, PluginSpec{
+			Name: j.entry.Name, Category: pluginCategory(j.entry),
+			Depends: j.entry.Depends, SoftDepends: j.entry.SoftDepends,
+		})
+		switch NormalizePluginName(j.entry.Name) {
+		case "developermcp":
+			run.bridges = append(run.bridges, BridgeSpec{Name: "DeveloperMCP", Category: Required, Enabled: true, Port: inst.Slot.DevMCP, Kind: "http"})
+		case "minecraft-mcp-paper":
+			run.bridges = append(run.bridges, BridgeSpec{Name: "PaperWS", Category: Required, Enabled: true, Port: inst.Slot.PaperWS, Kind: "websocket"})
+		case "craftwire":
+			run.craftwire.Enabled = true
+			run.craftwire.HubURL = p.cfg.CraftwireHubURL
+		}
+	}
+
+	if _, err := l.db.ExecContext(ctx, `UPDATE instances SET dir = ?, updated_at = ? WHERE id = ?`,
+		root, nowTS(), inst.ID); err != nil {
+		return run, err
+	}
+	inst.Dir = root
+	l.writeMirror(ctx, inst.ID)
+	run.instanceDir = root
+	return run, nil
+}
+
+// pluginCategory maps a catalog set to its readiness severity: bridges and
+// deployed project jars are Required, utility plugins Optional.
+func pluginCategory(e provision.Entry) CheckCategory {
+	switch strings.ToLower(e.PluginSet) {
+	case "bridges":
+		return Required
+	case "utility":
+		return Optional
+	}
+	return Required
+}
+
+func checkBytecode(jar string, runtimeMajor int) error {
+	max, err := provision.EffectiveMaxClassMajor(jar, runtimeMajor)
+	if err != nil {
+		return auth.Coded("BYTECODE_INCOMPATIBLE", "%s: %v", filepath.Base(jar), err)
+	}
+	if !provision.Compatible(max, runtimeMajor) {
+		return auth.Coded("BYTECODE_INCOMPATIBLE",
+			"%s needs class major %d but Java %d only supports %d", filepath.Base(jar), max, runtimeMajor, runtimeMajor+44)
+	}
+	return nil
+}
+
+func (p *Provisioner) approvedJar(path string) (string, error) {
+	if path == "" {
+		return "", auth.Coded("INVALID_REQUEST", "custom_jar_path is required for custom software")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	roots := append([]string{}, p.cfg.ApprovedRoots...)
+	if p.cfg.JarCacheDir != "" {
+		roots = append(roots, p.cfg.JarCacheDir)
+	}
+	for _, root := range roots {
+		ra, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(ra, abs)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			if _, err := os.Stat(abs); err != nil {
+				return "", err
+			}
+			return abs, nil
+		}
+	}
+	return "", auth.Coded("PATH_ESCAPE", "jar %s is outside the cache and approved roots", path)
+}
+
+func randomToken() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp := dst + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+// launch occupies the ports, spawns the server and runs readiness. A failed
+// launch leaves the instance FAILED with the log tail as diagnostics.
+func (p *Provisioner) launch(ctx context.Context, inst Instance, op Operation, run provisionRun) (Operation, error) {
+	l := p.Lifecycle
+	if err := l.ports.OccupyStart(ctx, inst.ID); err != nil {
+		p.failProvision(ctx, inst, op, auth.Coded("PORT_UNAVAILABLE", "%v", err))
+		return l.loadOp(ctx, op.ID)
+	}
+	mark, err := markLog(logPathFor(inst))
+	if err != nil {
+		return Operation{}, err
+	}
+	if err := setState(ctx, l.db, inst.ID, STARTING); err != nil {
+		return Operation{}, err
+	}
+	inst.State = STARTING
+	_ = setLastActivity(ctx, l.db, inst.ID, time.Now())
+
+	start := p.cfg.StartProcess
+	if start == nil {
+		start = l.cfg.StartProcess
+	}
+	if start == nil {
+		p.failProvision(ctx, inst, op, auth.Coded("START_FAILED", "no launcher configured in this build"))
+		return l.loadOp(ctx, op.ID)
+	}
+	proc, err := start(ctx, inst)
+	if err != nil {
+		p.failProvision(ctx, inst, op, err)
+		return l.loadOp(ctx, op.ID)
+	}
+	l.mu.Lock()
+	l.procs[inst.ID] = proc
+	l.mu.Unlock()
+
+	cfg := p.cfg.Readiness
+	cfg.Plugins = run.plugins
+	cfg.Bridges = run.bridges
+	cfg.Craftwire = run.craftwire
+	r := NewReadiness(cfg)
+	r.Alive = func() bool { return proc.WaitExit(0) != nil }
+	if ex, ok := proc.(interface{ ExitCode() (int, bool) }); ok {
+		r.ExitCode = ex.ExitCode
+	}
+	if cw, ok := proc.(interface{ ConsoleWrite(string) error }); ok {
+		r.Console = cw.ConsoleWrite
+	}
+
+	outcomes, assessErr := r.Assess(ctx, inst, mark)
+	state := "FAILED"
+	if assessErr == nil && Ready(outcomes) {
+		state = "READY"
+	}
+	_ = WriteReadinessRecord(run.instanceDir, ReadinessRecord{At: time.Now().UTC(), State: state, Outcomes: outcomes})
+	if assessErr != nil || !Ready(outcomes) {
+		if assessErr == nil {
+			assessErr = auth.Coded("READINESS_FAILED", "required readiness checks failed")
+		}
+		p.failProvision(ctx, inst, op, assessErr)
+		return l.loadOp(ctx, op.ID)
+	}
+	if err := l.transitionLocked(ctx, inst.ID, STARTING, EvReadinessOK); err != nil {
+		return Operation{}, err
+	}
+	if err := setOpState(ctx, l.db, op.ID, OpSucceeded, nil); err != nil {
+		return Operation{}, err
+	}
+	l.writeMirror(ctx, inst.ID)
+	return l.loadOp(ctx, op.ID)
+}
+
+// ---------------------------------------------------------------------------
+// Readiness record + read sources
+
+// ReadinessRecord is the last assessment persisted beside instance.json so
+// plugin and player endpoints report configured-vs-enabled without replaying logs.
+type ReadinessRecord struct {
+	At       time.Time `json:"at"`
+	State    string    `json:"state"`
+	Outcomes []Outcome `json:"outcomes"`
+}
+
+// ReadinessRecordName is the file under the instance root.
+const ReadinessRecordName = "readiness.json"
+
+// WriteReadinessRecord persists rec under instanceRoot.
+func WriteReadinessRecord(instanceRoot string, rec ReadinessRecord) error {
+	if instanceRoot == "" {
+		return nil
+	}
+	b, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(instanceRoot, ReadinessRecordName), b, 0o644)
+}
+
+// ReadReadinessRecord reads the last assessment, if any.
+func ReadReadinessRecord(instanceRoot string) (ReadinessRecord, error) {
+	b, err := os.ReadFile(filepath.Join(instanceRoot, ReadinessRecordName))
+	if err != nil {
+		return ReadinessRecord{}, err
+	}
+	var rec ReadinessRecord
+	if err := json.Unmarshal(b, &rec); err != nil {
+		return ReadinessRecord{}, err
+	}
+	return rec, nil
+}
+
+// PluginStatus is one plugin's configured and enabled view.
+type PluginStatus struct {
+	Name       string        `json:"name"`
+	Configured bool          `json:"configured"`
+	Enabled    bool          `json:"enabled"`
+	Category   CheckCategory `json:"category,omitempty"`
+	Detail     string        `json:"detail,omitempty"`
+}
+
+// PluginSource answers GET /instances/{id}/plugins from the installed jars and
+// the last readiness record.
+type PluginSource struct {
+	Lifecycle *Lifecycle
+	DataRoot  string
+}
+
+// List reports every installed plugin with its readiness evidence.
+func (p *PluginSource) List(ctx context.Context, instanceID string) ([]PluginStatus, error) {
+	inst, err := p.Lifecycle.Get(ctx, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	root := InstanceRoot(p.DataRoot, inst.ID, inst.Dir)
+	byName := map[string]*PluginStatus{}
+	entries, err := os.ReadDir(filepath.Join(inst.WorkingDir(p.DataRoot), "plugins"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".jar") {
+			continue
+		}
+		n := NormalizePluginName(strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())))
+		byName[n] = &PluginStatus{Name: n, Configured: true}
+	}
+	if rec, err := ReadReadinessRecord(root); err == nil {
+		for _, o := range rec.Outcomes {
+			n := strings.TrimPrefix(o.Check, "plugin:")
+			if n == o.Check {
+				continue
+			}
+			st, ok := byName[n]
+			if !ok {
+				st = &PluginStatus{Name: n}
+				byName[n] = st
+			}
+			st.Enabled = o.Status == StatusPass
+			st.Category = o.Category
+			st.Detail = o.Detail
+		}
+	}
+	out := make([]PluginStatus, 0, len(byName))
+	for _, st := range byName {
+		out = append(out, *st)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// Player is one online player.
+type Player struct {
+	Name string `json:"name"`
+}
+
+type playerCache struct {
+	players []Player
+	at      time.Time
+}
+
+// PlayerSource answers GET /instances/{id}/players by issuing the console
+// `list` command and parsing its response, cached for MaxAge.
+type PlayerSource struct {
+	Lifecycle    *Lifecycle
+	DataRoot     string
+	MaxAge       time.Duration // default 5s
+	QueryTimeout time.Duration // default 3s
+
+	mu    sync.Mutex
+	cache map[string]playerCache
+}
+
+// List returns the players online. It is INVALID_STATE unless the instance is
+// READY with a live, console-capable process.
+func (p *PlayerSource) List(ctx context.Context, instanceID string) ([]Player, error) {
+	inst, err := p.Lifecycle.Get(ctx, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	if inst.State != READY {
+		return nil, auth.Coded("INVALID_STATE", "instance is not running (state %s)", inst.State)
+	}
+	proc, ok := p.Lifecycle.Process(instanceID)
+	if !ok {
+		return nil, auth.Coded("INVALID_STATE", "instance has no running process")
+	}
+	console, ok := proc.(interface{ ConsoleWrite(string) error })
+	if !ok {
+		return nil, auth.Coded("INVALID_STATE", "console is not available")
+	}
+	maxAge, timeout := p.MaxAge, p.QueryTimeout
+	if maxAge <= 0 {
+		maxAge = 5 * time.Second
+	}
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if c, ok := p.cache[instanceID]; ok && time.Since(c.at) < maxAge {
+		return append([]Player(nil), c.players...), nil
+	}
+
+	logPath := logPathFor(inst)
+	mark, err := markLog(logPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := console.ConsoleWrite("list"); err != nil {
+		return nil, auth.Coded("INVALID_STATE", "console write failed: %v", err)
+	}
+	tail := newLogTail(logPath, mark)
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		lines, _ := tail.poll()
+		for _, line := range lines {
+			m := listResponseRe.FindStringSubmatch(line)
+			if m == nil {
+				continue
+			}
+			var players []Player
+			for _, name := range strings.Split(m[3], ",") {
+				name = strings.TrimSpace(name)
+				if name != "" {
+					players = append(players, Player{Name: name})
+				}
+			}
+			if p.cache == nil {
+				p.cache = map[string]playerCache{}
+			}
+			p.cache[instanceID] = playerCache{players: players, at: time.Now()}
+			return players, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	return nil, auth.Coded("TIMEOUT", "no console list response within %s", timeout)
+}

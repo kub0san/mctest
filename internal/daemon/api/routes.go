@@ -21,7 +21,7 @@ func (s *Server) routes() http.Handler {
 	(&SystemAPI{S: s}).RegisterRoutes(authed)
 	(&AuthAPI{Auth: s.Auth}).RegisterRoutes(authed)
 	(&SessionsAPI{Sessions: s.Sessions}).RegisterRoutes(authed)
-	(&InstancesAPI{Lifecycle: s.Lifecycle}).RegisterRoutes(authed)
+	(&InstancesAPI{Lifecycle: s.Lifecycle, Provisioner: s.Provisioner}).RegisterRoutes(authed)
 	(&LifecycleAPI{Lifecycle: s.Lifecycle}).RegisterRoutes(authed)
 	(&OperationsAPI{Lifecycle: s.Lifecycle}).RegisterRoutes(authed)
 	(&ConsoleAPI{S: s}).RegisterRoutes(authed)
@@ -29,6 +29,9 @@ func (s *Server) routes() http.Handler {
 	(&FilesAPI{S: s}).RegisterRoutes(authed)
 	(&ActivityAPI{S: s}).RegisterRoutes(authed)
 	(&SettingsAPI{S: s}).RegisterRoutes(authed)
+	if s.Plugins != nil || s.Players != nil {
+		(&ProvisioningAPI{Plugins: s.Plugins, Players: s.Players}).RegisterRoutes(authed)
+	}
 	if s.Eula != nil {
 		(&EulaAPI{Eula: s.Eula}).RegisterRoutes(authed)
 	}
