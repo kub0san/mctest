@@ -1,0 +1,68 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func TestConfigDefaults(t *testing.T) {
+	c := Default()
+	if c.DaemonPort != 24817 {
+		t.Errorf("DaemonPort = %d, want 24817", c.DaemonPort)
+	}
+	if c.MaxConcurrentInstances != 3 {
+		t.Errorf("MaxConcurrentInstances = %d, want 3", c.MaxConcurrentInstances)
+	}
+	if c.DiskBudgetGB != 20 {
+		t.Errorf("DiskBudgetGB = %d, want 20", c.DiskBudgetGB)
+	}
+	if c.DefaultHeapMB != 1024 || c.MinHeapMB != 512 {
+		t.Errorf("heap defaults = %d/%d, want 1024/512", c.DefaultHeapMB, c.MinHeapMB)
+	}
+	if c.DBBackupRetention != 10 {
+		t.Errorf("DBBackupRetention = %d, want 10", c.DBBackupRetention)
+	}
+}
+
+func TestLoadRejectsUnknownKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("daemon_port = 24817\nnot_a_real_key = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "not_a_real_key") {
+		t.Fatalf("unknown key was not rejected: %v", err)
+	}
+}
+
+func TestPatchIsAtomicUnderConcurrentWriters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := Save(path, Default()); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := Patch(path, func(c *Config) error {
+				c.MaxConcurrentInstances++
+				return nil
+			}); err != nil {
+				t.Errorf("patch: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("file not parseable after concurrent patches: %v", err)
+	}
+	if c.MaxConcurrentInstances != 5 {
+		t.Fatalf("lost update: MaxConcurrentInstances = %d, want 5", c.MaxConcurrentInstances)
+	}
+}

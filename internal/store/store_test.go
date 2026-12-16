@@ -1,0 +1,75 @@
+package store
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestDSNEscapesWindowsPaths(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "data root #1", "db %x.sqlite")
+	if err := os.MkdirAll(filepath.Dir(db), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(db)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	dsn := SQLiteDSN(db)
+	if strings.Contains(dsn, "#1") || strings.Contains(dsn, "%x.sqlite") {
+		t.Fatalf("unescaped DSN %q", dsn)
+	}
+	if !strings.Contains(dsn, "%231") || !strings.Contains(dsn, "%25x") {
+		t.Fatalf("expected %%23/%%25 escaping in %q", dsn)
+	}
+	if !strings.HasPrefix(dsn, "file:") || !strings.Contains(dsn, "_pragma=journal_mode(WAL)") {
+		t.Fatalf("dsn %q", dsn)
+	}
+}
+
+func TestWALAndMigrations(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "db.sqlite")
+	s, err := Open(db)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	var mode string
+	if err := s.DB().QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if strings.ToLower(mode) != "wal" {
+		t.Errorf("journal_mode = %q, want wal", mode)
+	}
+	var max int
+	if err := s.DB().QueryRow("SELECT COALESCE(MAX(version),0) FROM schema_migrations").Scan(&max); err != nil {
+		t.Fatal(err)
+	}
+	if max != 1 {
+		t.Errorf("schema version = %d, want 1", max)
+	}
+}
+
+func TestMissingExistingDBRequiresRecovery(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "db.sqlite")
+	s, err := Open(db)
+	if err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	s.Close()
+	if _, err := os.Stat(filepath.Join(dir, "db.initialized")); err != nil {
+		t.Fatalf("marker missing after first Open: %v", err)
+	}
+	if err := os.Remove(db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(db); err == nil {
+		t.Fatal("Open silently recreated a missing, previously initialized DB")
+	} else if !strings.Contains(err.Error(), "recovery") {
+		t.Fatalf("expected a recovery error, got %v", err)
+	}
+}

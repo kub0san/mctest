@@ -1,0 +1,238 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// BackupInfo describes one verified backup.
+type BackupInfo struct {
+	Filename    string
+	Path        string
+	SHA256      string
+	Timestamp   time.Time
+	IntegrityOK bool
+}
+
+// RecoveryReport records how a damaged database was recovered.
+type RecoveryReport struct {
+	RestoredFrom string
+	UsedMirrors  bool
+}
+
+// ConfigureBackups overrides where backups go and how many are kept.
+func (s *Store) ConfigureBackups(destDir string, retention int) {
+	s.backupDir = destDir
+	s.backupRetention = retention
+}
+
+// Backup writes a verified point-in-time copy of the database into destDir:
+// VACUUM INTO a unique .tmp name, PRAGMA integrity_check on the copy, a
+// .sha256 sidecar, then an atomic rename. Old backups beyond the retention
+// count are pruned. On any failure no partial file is left behind.
+func (s *Store) Backup(destDir string) (BackupInfo, error) {
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return BackupInfo{}, err
+	}
+	ts := time.Now().UTC()
+	var suffix [3]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return BackupInfo{}, err
+	}
+	name := fmt.Sprintf("db-%s-%s.sqlite", ts.Format("20060102T150405"), hex.EncodeToString(suffix[:]))
+	final := filepath.Join(destDir, name)
+	tmp := final + ".tmp"
+
+	cleanup := func() {
+		os.Remove(tmp)
+		os.Remove(tmp + ".sha256")
+	}
+
+	// VACUUM INTO takes an expression; the path is a literal with quotes doubled.
+	lit := "'" + strings.ReplaceAll(filepath.ToSlash(tmp), "'", "''") + "'"
+	if _, err := s.db.Exec("VACUUM INTO " + lit); err != nil {
+		cleanup()
+		return BackupInfo{}, fmt.Errorf("vacuum into backup: %w", err)
+	}
+
+	if err := verifySQLiteFile(tmp); err != nil {
+		cleanup()
+		return BackupInfo{}, err
+	}
+
+	sum, err := fileSHA256(tmp)
+	if err != nil {
+		cleanup()
+		return BackupInfo{}, err
+	}
+	if err := os.WriteFile(tmp+".sha256", []byte(sum+"\n"), 0o644); err != nil {
+		cleanup()
+		return BackupInfo{}, err
+	}
+	if err := os.Rename(tmp, final); err != nil {
+		cleanup()
+		return BackupInfo{}, err
+	}
+	if err := os.Rename(tmp+".sha256", final+".sha256"); err != nil {
+		return BackupInfo{}, err
+	}
+
+	if err := s.pruneBackups(destDir); err != nil {
+		return BackupInfo{}, err
+	}
+	return BackupInfo{Filename: name, Path: final, SHA256: sum, Timestamp: ts, IntegrityOK: true}, nil
+}
+
+// StartBackupTimer runs a real periodic backup until ctx is cancelled.
+// The hook receives every successful backup (tests and diagnostics).
+func (s *Store) StartBackupTimer(ctx context.Context, interval time.Duration, hook func(BackupInfo)) {
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if info, err := s.Backup(s.backupDir); err == nil && hook != nil {
+					hook(info)
+				}
+			}
+		}
+	}()
+}
+
+// Restore replaces the database file with a verified backup. Quiesce contract:
+// the store MUST be closed first (it refuses otherwise), and the caller reopens
+// afterwards. Stale -wal/-shm sidecars are removed so SQLite cannot replay
+// them over the restored file.
+func (s *Store) Restore(backupPath string) error {
+	if s.db != nil {
+		return errors.New("store must be closed before restore")
+	}
+	if err := verifySQLiteFile(backupPath); err != nil {
+		return fmt.Errorf("backup not usable: %w", err)
+	}
+	for _, f := range []string{s.path, s.path + "-wal", s.path + "-shm"} {
+		if err := os.Remove(f); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return copyFileAtomic(backupPath, s.path)
+}
+
+// Recover restores the newest verified backup when the database is missing or
+// corrupt. Mirror salvage is layered on top in a later task.
+func (s *Store) Recover() (RecoveryReport, error) {
+	if s.db != nil {
+		s.db.Close()
+		s.db = nil
+	}
+	backups, _ := filepath.Glob(filepath.Join(s.backupDir, "db-*.sqlite"))
+	sort.Slice(backups, func(i, j int) bool { return backups[i] > backups[j] }) // timestamped names: newest last
+	for i := len(backups) - 1; i >= 0; i-- {
+		if verifySQLiteFile(backups[i]) != nil {
+			continue
+		}
+		if err := s.Restore(backups[i]); err != nil {
+			continue
+		}
+		reopened, err := Open(s.path)
+		if err != nil {
+			return RecoveryReport{}, err
+		}
+		s.db = reopened.db
+		return RecoveryReport{RestoredFrom: backups[i]}, nil
+	}
+	return RecoveryReport{}, errors.New("no verified backup available for recovery")
+}
+
+func (s *Store) pruneBackups(destDir string) error {
+	backups, _ := filepath.Glob(filepath.Join(destDir, "db-*.sqlite"))
+	type entry struct {
+		path string
+		mod  time.Time
+	}
+	entries := make([]entry, 0, len(backups))
+	for _, b := range backups {
+		st, err := os.Stat(b)
+		if err != nil {
+			continue
+		}
+		entries = append(entries, entry{b, st.ModTime()})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].mod.After(entries[j].mod) }) // newest first
+	for i := s.backupRetention; i < len(entries); i++ {
+		os.Remove(entries[i].path)
+		os.Remove(entries[i].path + ".sha256")
+	}
+	return nil
+}
+
+func verifySQLiteFile(path string) error {
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?mode=ro")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var res string
+	if err := db.QueryRow("PRAGMA integrity_check").Scan(&res); err != nil {
+		return fmt.Errorf("integrity check %s: %w", path, err)
+	}
+	if !strings.EqualFold(res, "ok") {
+		return fmt.Errorf("integrity check %s: %s", path, res)
+	}
+	return nil
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func copyFileAtomic(src, dst string) error {
+	tmp := dst + ".restore.tmp"
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, dst)
+}

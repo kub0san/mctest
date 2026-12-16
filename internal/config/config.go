@@ -1,0 +1,166 @@
+// Package config loads, validates and atomically rewrites config.toml, the
+// daemon's SOLE settings source (there is no settings table in SQLite).
+package config
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+)
+
+// Config mirrors the §17 settings table. Field order is the on-disk order.
+type Config struct {
+	DataRoot               string   `toml:"data_root"`
+	DaemonPort             int      `toml:"daemon_port"`
+	MaxConcurrentInstances int      `toml:"max_concurrent_instances"`
+	MaxConcurrentBuilds    int      `toml:"max_concurrent_builds"`
+	DiskBudgetGB           int      `toml:"disk_budget_gb"`
+	TempTTLHours           int      `toml:"temp_ttl_hours"`
+	IdleTimeoutMinutes     int      `toml:"idle_timeout_minutes"`
+	DefaultHeapMB          int      `toml:"default_heap_mb"`
+	MinHeapMB              int      `toml:"min_heap_mb"`
+	RetentionMaxBaselines  int      `toml:"retention_max_baselines"`
+	AllowedPlayerIdentities []string `toml:"allowed_player_identities"`
+	ApprovedRoots          []string `toml:"approved_roots"`
+	ProjectRegistry        []string `toml:"project_registry"`
+	FillPaperBaseURL       string   `toml:"fill_paper_base_url"`
+	FillLeafBaseURL        string   `toml:"fill_leaf_base_url"`
+	UserAgentContact       string   `toml:"user_agent_contact"`
+	JavaSearchPaths        []string `toml:"java_search_paths"`
+	DBBackupIntervalHours  int      `toml:"db_backup_interval_hours"`
+	DBBackupRetention      int      `toml:"db_backup_retention"`
+}
+
+// Default returns the §17 defaults.
+func Default() Config {
+	return Config{
+		DataRoot:               "",
+		DaemonPort:             24817,
+		MaxConcurrentInstances: 3,
+		MaxConcurrentBuilds:    1,
+		DiskBudgetGB:           20,
+		TempTTLHours:           8,
+		IdleTimeoutMinutes:     30,
+		DefaultHeapMB:          1024,
+		MinHeapMB:              512,
+		RetentionMaxBaselines:  12,
+		AllowedPlayerIdentities: []string{"AgentView", "qcart"},
+		ApprovedRoots:          []string{`C:\Projects`},
+		ProjectRegistry:        []string{`C:\Projects\pvp-core`, `C:\Projects\login-core`, `C:\Projects\battlegrounds-core`},
+		FillPaperBaseURL:       "https://fill.papermc.io/v3",
+		FillLeafBaseURL:        "https://dl.leafmc.one/v3",
+		UserAgentContact:       "",
+		JavaSearchPaths:        []string{`C:\Tools\Java`},
+		DBBackupIntervalHours:  6,
+		DBBackupRetention:      10,
+	}
+}
+
+// Validate rejects values the daemon cannot run with.
+func (c Config) Validate() error {
+	if c.DaemonPort < 1 || c.DaemonPort > 65535 {
+		return fmt.Errorf("daemon_port %d out of range", c.DaemonPort)
+	}
+	if c.MaxConcurrentInstances < 1 {
+		return fmt.Errorf("max_concurrent_instances must be >= 1")
+	}
+	if c.DiskBudgetGB < 1 {
+		return fmt.Errorf("disk_budget_gb must be >= 1")
+	}
+	if c.MinHeapMB < 512 {
+		return fmt.Errorf("min_heap_mb must be >= 512 (2 GB heaps OOM'd historically; do not go below 512)")
+	}
+	if c.DefaultHeapMB < c.MinHeapMB {
+		return fmt.Errorf("default_heap_mb (%d) below min_heap_mb (%d)", c.DefaultHeapMB, c.MinHeapMB)
+	}
+	if c.DBBackupRetention < 1 {
+		return fmt.Errorf("db_backup_retention must be >= 1")
+	}
+	return nil
+}
+
+// Load reads config.toml, merging over defaults. A missing file yields the
+// defaults (the daemon writes it on first run). Unknown keys are rejected.
+func Load(path string) (Config, error) {
+	c := Default()
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return c, nil
+	}
+	if err != nil {
+		return Config{}, err
+	}
+	md, err := toml.Decode(string(data), &c)
+	if err != nil {
+		return Config{}, fmt.Errorf("config %s: %w", path, err)
+	}
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, len(undecoded))
+		for i, k := range undecoded {
+			keys[i] = k.String()
+		}
+		return Config{}, fmt.Errorf("config %s: unknown keys: %s", path, strings.Join(keys, ", "))
+	}
+	if err := c.Validate(); err != nil {
+		return Config{}, fmt.Errorf("config %s: %w", path, err)
+	}
+	return c, nil
+}
+
+// Save validates, then writes atomically: temp file in the same directory,
+// fsync, rename.
+func Save(path string, c Config) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(c); err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { tmp.Close(); os.Remove(tmpName) }
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// Patch read-modify-writes config.toml under an exclusive file lock, so
+// concurrent writers never lose an update and readers never see a torn file.
+func Patch(path string, mutate func(*Config) error) error {
+	unlock, err := lockFile(path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	c, err := Load(path)
+	if err != nil {
+		return err
+	}
+	if err := mutate(&c); err != nil {
+		return err
+	}
+	return Save(path, c)
+}
