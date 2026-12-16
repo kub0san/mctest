@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -240,5 +241,48 @@ func TestTicketOverAuthenticatedHTTP(t *testing.T) {
 	}
 	if auth != "Bearer secret-ui-token" {
 		t.Errorf("Authorization = %q, want the ui bearer token", auth)
+	}
+}
+
+// TestConcurrentEnsureDaemonStartsOnce is the StrictMode double-effect case: two
+// EnsureDaemon calls race while the daemon is down, and exactly one
+// `daemon start` may run - a second child would overwrite the real pid file.
+func TestConcurrentEnsureDaemonStartsOnce(t *testing.T) {
+	var down atomic.Bool
+	var version atomic.Value
+	version.Store("test")
+	down.Store(true)
+	srv := fakeDaemon(&down, &version)
+	defer srv.Close()
+
+	b := testBootstrapper(t, srv.URL)
+	var starts atomic.Int32
+	b.StartDaemon = func(context.Context, string, string) error {
+		starts.Add(1)
+		// Keep the daemon down long enough that a second caller's health check
+		// also fails before this start flips it.
+		time.Sleep(20 * time.Millisecond)
+		down.Store(false)
+		return nil
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- b.EnsureDaemon(context.Background())
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("EnsureDaemon: %v", err)
+		}
+	}
+	if got := starts.Load(); got != 1 {
+		t.Fatalf("daemon start ran %d times across concurrent EnsureDaemon calls, want exactly 1", got)
 	}
 }

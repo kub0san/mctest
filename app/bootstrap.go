@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"mctest/internal/buildinfo"
@@ -130,6 +131,10 @@ type Bootstrapper struct {
 	RetryAttempts int
 	RetryInterval time.Duration
 
+	// mu serialises the bootstrap methods: concurrent callers (React
+	// StrictMode runs the connect effect twice) must never both start a
+	// daemon, and token state is shared.
+	mu    sync.Mutex
 	token string
 	cred  auth.Credential
 }
@@ -223,6 +228,8 @@ func (b *Bootstrapper) ensureToken() error {
 
 // Credential returns the UI identity implied by ui.token.
 func (b *Bootstrapper) Credential() (auth.Credential, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if err := b.ensureToken(); err != nil {
 		return auth.Credential{}, err
 	}
@@ -230,8 +237,15 @@ func (b *Bootstrapper) Credential() (auth.Credential, error) {
 }
 
 // EnsureDaemon attaches to a healthy daemon, or starts it exactly once and
-// waits (bounded) for /health, then reads the UI credential.
+// waits (bounded) for /health, then reads the UI credential. It is safe for
+// concurrent callers: one start per bootstrap, never two.
 func (b *Bootstrapper) EnsureDaemon(ctx context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.ensureDaemon(ctx)
+}
+
+func (b *Bootstrapper) ensureDaemon(ctx context.Context) error {
 	if h, err := b.health(ctx); err == nil {
 		if err := b.checkVersion(h); err != nil {
 			return err
@@ -269,6 +283,8 @@ func (b *Bootstrapper) EnsureDaemon(ctx context.Context) error {
 // RestartDaemon is the stale-daemon prompt's action: stop the old process, then
 // ensure (start + wait) the expected one.
 func (b *Bootstrapper) RestartDaemon(ctx context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	exe, err := b.locateDaemon()
 	if err != nil {
 		return err
@@ -276,7 +292,7 @@ func (b *Bootstrapper) RestartDaemon(ctx context.Context) error {
 	if err := b.stopDaemon(ctx, exe); err != nil {
 		return err
 	}
-	return b.EnsureDaemon(ctx)
+	return b.ensureDaemon(ctx)
 }
 
 func (b *Bootstrapper) locateDaemon() (string, error) {
@@ -323,6 +339,8 @@ func runDaemonCommand(ctx context.Context, exe, dataRoot, sub string) error {
 // Ticket mints a one-time WS ticket over authenticated HTTP. The ticket, not
 // the bearer token, is what the WebView2 socket presents in its first frame.
 func (b *Bootstrapper) Ticket(ctx context.Context, scope string) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if err := b.ensureToken(); err != nil {
 		return "", err
 	}
