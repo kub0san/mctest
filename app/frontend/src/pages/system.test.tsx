@@ -116,12 +116,14 @@ describe("System", () => {
     await waitFor(() => expect(m.patchSettings).toHaveBeenCalledWith({ DaemonPort: 24999 }));
   });
 
-  it("renders a 400 as a per-field error next to the field", async () => {
+  it("maps the daemon's snake_case validation error onto the named field", async () => {
     const m = setup();
+    // The real 400 body is "VALIDATION: daemon_port 70000 out of range"; the
+    // client strips the code, so the UI sees the toml key message.
     m.patchSettings.mockRejectedValueOnce(
       new ApiError({
         code: "VALIDATION",
-        message: "VALIDATION: setting DaemonPort: daemon_port 70000 out of range",
+        message: "daemon_port 70000 out of range",
         status: 400,
       }),
     );
@@ -133,6 +135,32 @@ describe("System", () => {
 
     const field = await screen.findByTestId("setting-field-DaemonPort");
     expect(within(field).getByRole("alert").textContent).toContain("out of range");
+  });
+
+  it("falls back to a form-level alert when a 400 names no field", async () => {
+    const m = setup();
+    m.patchSettings.mockRejectedValueOnce(
+      new ApiError({ code: "VALIDATION", message: "config is not writable", status: 400 }),
+    );
+    render(<System client={m.client} credentialClass="admin" />);
+    openTab("Settings");
+
+    fireEvent.change(await screen.findByLabelText("DaemonPort"), { target: { value: "24999" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+
+    expect(await screen.findByText("config is not writable")).toBeTruthy();
+    expect(within(screen.getByTestId("setting-field-DaemonPort")).queryByRole("alert")).toBeNull();
+  });
+
+  it("treats a server-redacted value as write-only", async () => {
+    const m = setup({ settings: { DaemonPort: 24817, HubToken: "REDACTED" } });
+    render(<System client={m.client} credentialClass="admin" />);
+    openTab("Settings");
+
+    const secret = (await screen.findByLabelText("HubToken")) as HTMLInputElement;
+    expect(secret.value).toBe("");
+    expect(secret.placeholder).toMatch(/write-only/);
+    expect(screen.queryByDisplayValue("REDACTED")).toBeNull();
   });
 
   it("re-renders the server's saved values after a successful patch", async () => {

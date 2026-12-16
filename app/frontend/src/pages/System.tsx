@@ -246,6 +246,17 @@ function draftOf(data: Settings): Record<string, string> {
   return text;
 }
 
+/**
+ * fieldsNamed maps a daemon 400 message to the form fields it names. The
+ * daemon reports config fields as toml keys ("daemon_port 70000 out of
+ * range"), so compare ignoring case and underscores; an unparsable message
+ * matches nothing and stays form-level.
+ */
+function fieldsNamed(message: string, keys: string[]): string[] {
+  const normalized = message.toLowerCase().replace(/_/g, "");
+  return keys.filter((key) => normalized.includes(key.toLowerCase().replace(/_/g, "")));
+}
+
 function SettingsTab({
   client,
   isAdmin,
@@ -305,12 +316,12 @@ function SettingsTab({
       apply(await client.settings.patch(changes));
     } catch (err) {
       if (err instanceof ApiError && err.status === 400) {
-        const errors: Record<string, string> = {};
-        for (const key of Object.keys(draft)) {
-          if (err.message.includes(key)) errors[key] = err.message;
+        const named = fieldsNamed(err.message, Object.keys(draft));
+        if (named.length > 0) {
+          setFieldErrors(Object.fromEntries(named.map((key) => [key, err.message])));
+        } else {
+          setPatchError(err.message);
         }
-        if (Object.keys(errors).length > 0) setFieldErrors(errors);
-        else setPatchError(err.message);
       } else {
         const view = classifyError(err);
         const message = "message" in view ? view.message : String(err);

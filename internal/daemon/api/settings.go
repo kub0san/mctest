@@ -5,14 +5,15 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"regexp"
 
 	"mctest/internal/config"
 	"mctest/internal/daemon/ws"
 )
 
 // SettingsAPI serves config.toml, the sole settings source. Reads and writes
-// are admin-only; secrets (none exist in the current schema) would be
-// write-only and never echoed.
+// are admin-only; secret-named values are redacted on the way out and are
+// write-only in the UI.
 type SettingsAPI struct{ S *Server }
 
 // RegisterRoutes mounts the settings endpoints.
@@ -30,7 +31,12 @@ func (h *SettingsAPI) get(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, cfg)
+	body, err := redactedJSON(cfg)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 // patch applies a partial JSON object keyed by the same field names GET
@@ -61,7 +67,54 @@ func (h *SettingsAPI) patch(w http.ResponseWriter, r *http.Request) {
 			Type: "activity", Owner: p.CredentialID, Action: "settings.patch", Result: "ok",
 		})
 	}
-	writeJSON(w, http.StatusOK, updated)
+	body, err := redactedJSON(updated)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
+// secretKey marks config keys whose values are write-only. Over-matching is
+// safe (a setting is merely unreadable); under-matching leaks, so the pattern
+// is deliberately broad: token, password, secret, credential or key anywhere
+// in the name, in any case.
+var secretKey = regexp.MustCompile(`(?i)(secret|token|password|passwd|credential|key)`)
+
+// redactedJSON marshals v to its JSON shape, then replaces every secret-named
+// value with "REDACTED".
+func redactedJSON(v any) (any, error) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var body any
+	if err := json.Unmarshal(data, &body); err != nil {
+		return nil, err
+	}
+	return redactSecrets(body), nil
+}
+
+// redactSecrets walks objects and arrays, so a nested secret is redacted too.
+func redactSecrets(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		for key, inner := range x {
+			if secretKey.MatchString(key) {
+				x[key] = "REDACTED"
+				continue
+			}
+			x[key] = redactSecrets(inner)
+		}
+		return x
+	case []any:
+		for i, inner := range x {
+			x[i] = redactSecrets(inner)
+		}
+		return x
+	default:
+		return v
+	}
 }
 
 // applySettings copies only the keys present in raw onto c. Unknown keys are
