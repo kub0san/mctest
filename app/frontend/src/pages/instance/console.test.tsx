@@ -78,6 +78,11 @@ type LogsFn = (
   opts?: { cursor?: number; limit?: number },
 ) => Promise<{ lines: string[]; cursor: number }>;
 
+/** page builds count consecutive log lines starting at start. */
+function page(start: number, count: number): string[] {
+  return Array.from({ length: count }, (_, i) => `L${start + i}`);
+}
+
 function makeClient(logs: LogsFn): Client {
   return {
     wsTicket: vi.fn(async (scope: string) => ({ ticket: "t-1", scope, expires_at: "x" })),
@@ -181,5 +186,63 @@ describe("Console", () => {
 
     expect(terminal.written).toHaveLength(5001);
     expect(screen.getByTestId("console-buffered").textContent).toBe("5000");
+  });
+
+  it("renders a multi-page backfill exactly once", async () => {
+    const logs = vi.fn<LogsFn>(async (_id, opts) => {
+      const cursor = opts?.cursor ?? 0;
+      if (cursor === 0) return { lines: page(0, 2000), cursor: 2000 };
+      if (cursor === 2000) return { lines: page(2000, 5), cursor: 2005 };
+      return { lines: [], cursor };
+    });
+    const terminal = renderConsole(makeClient(logs));
+
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+
+    expect(terminal.written).toHaveLength(2005);
+    expect(new Set(terminal.written).size).toBe(2005);
+    expect(FakeWebSocket.instances[0].url).toContain("cursor=2005");
+  });
+
+  it("does not commit a partly-synced backfill: a page-2 failure retries without a gap or duplicate", async () => {
+    let page2Attempts = 0;
+    const logs = vi.fn<LogsFn>(async (_id, opts) => {
+      const cursor = opts?.cursor ?? 0;
+      if (cursor === 0) return { lines: page(0, 2000), cursor: 2000 };
+      if (cursor === 2000) return { lines: ["A", "B"], cursor: 2002 };
+      if (cursor === 2002) return { lines: ["C", ...page(10000, 1999)], cursor: 6002 };
+      if (cursor === 6002) {
+        page2Attempts++;
+        if (page2Attempts === 1) throw new TypeError("fetch failed");
+        return { lines: ["E"], cursor: 6003 };
+      }
+      return { lines: [], cursor };
+    });
+    const terminal = renderConsole(makeClient(logs));
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    expect(terminal.written).toHaveLength(2002);
+
+    const first = FakeWebSocket.instances[0];
+    act(() => {
+      first.open();
+      first.message({ type: "line", line: "C" });
+    });
+    act(() => first.close());
+
+    // The reconnect backfill fails on its second page: nothing may be
+    // rendered or committed from the partial sync.
+    await waitFor(() => expect(logs).toHaveBeenCalledTimes(4), { timeout: 3000 });
+    expect(terminal.written).toHaveLength(2003);
+
+    // The retry re-reads from the last committed cursor and completes.
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2), { timeout: 3000 });
+    expect(FakeWebSocket.instances[1].url).toContain("cursor=6003");
+
+    const counts = new Map<string, number>();
+    for (const line of terminal.written) counts.set(line, (counts.get(line) ?? 0) + 1);
+    expect(terminal.written).toHaveLength(4003);
+    expect(counts.get("C")).toBe(1);
+    expect(counts.get("E")).toBe(1);
+    expect([...counts.values()].every((n) => n === 1)).toBe(true);
   });
 });

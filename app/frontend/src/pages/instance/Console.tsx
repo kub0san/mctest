@@ -136,27 +136,31 @@ export function Console({ client, instanceId, createTerminal }: ConsoleProps) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let generation = 0;
 
-    // syncLogs pages the logs API from the last cursor to the tail. Lines the
-    // socket already rendered are skipped on the first page after a drop.
+    // syncLogs pages the logs API from the last committed cursor to the tail.
+    // Lines the socket already rendered are skipped on the first page after a
+    // drop. Cursor and skip stay local: nothing is rendered or committed until
+    // every page arrived, so a failed sync retries from the same point without
+    // a gap or a duplicate.
     const syncLogs = async () => {
+      let cursor = cursorRef.current;
       let skip = pendingRef.current;
+      const lines: string[] = [];
       for (;;) {
-        const chunk = await client.logs(instanceId, {
-          cursor: cursorRef.current,
-          limit: LOG_PAGE_LIMIT,
-        });
-        let lines = chunk.lines;
+        const chunk = await client.logs(instanceId, { cursor, limit: LOG_PAGE_LIMIT });
+        let page = chunk.lines;
         if (skip > 0) {
-          const drop = Math.min(skip, lines.length);
-          lines = lines.slice(drop);
+          const drop = Math.min(skip, page.length);
+          page = page.slice(drop);
           skip -= drop;
         }
-        lines.forEach(appendLine);
-        const advanced = chunk.cursor > cursorRef.current || chunk.lines.length > 0;
-        cursorRef.current = Math.max(cursorRef.current, chunk.cursor);
+        lines.push(...page);
+        const advanced = chunk.cursor > cursor || chunk.lines.length > 0;
+        cursor = Math.max(cursor, chunk.cursor);
         if (!advanced || chunk.lines.length < LOG_PAGE_LIMIT) break;
         if (closed) return;
       }
+      lines.forEach(appendLine);
+      cursorRef.current = cursor;
       pendingRef.current = 0;
     };
 
@@ -201,7 +205,9 @@ export function Console({ client, instanceId, createTerminal }: ConsoleProps) {
           try {
             await syncLogs();
           } catch {
-            // Keep the old cursor: the next attempt retries the same backfill.
+            // Never connect at a partly-synced cursor: retry the backfill.
+            void reconnect();
+            return;
           }
           await connect();
         })();
@@ -212,7 +218,8 @@ export function Console({ client, instanceId, createTerminal }: ConsoleProps) {
       try {
         await syncLogs();
       } catch {
-        // The stream can still start; it reads from the same cursor.
+        // Nothing was rendered or committed: the stream starts at cursor 0
+        // and replays the log, so connecting is still gap- and duplicate-free.
       }
       await connect();
     })();
