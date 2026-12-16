@@ -1,0 +1,99 @@
+package auth
+
+import (
+	"bytes"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"mctest/internal/store"
+)
+
+// testDaemon is the minimal slice of a daemon the auth tests need: a real
+// SQLite store (WAL) plus an authenticator rooted in the same data dir.
+type testDaemon struct {
+	DB   *sql.DB
+	Auth *Authenticator
+	dir  string
+}
+
+func newTestDaemon(t *testing.T) *testDaemon {
+	t.Helper()
+	dir := t.TempDir()
+	s, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	a, err := NewAuthenticator(s.DB(), filepath.Join(dir, "credentials"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testDaemon{DB: s.DB(), Auth: a, dir: dir}
+}
+
+func (d *testDaemon) MintAgent(t *testing.T, name string, allowBuild bool) string {
+	t.Helper()
+	tok, err := d.Auth.MintAgent(name, allowBuild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
+// StorageSurfaces lists every file a token could leak into.
+func (d *testDaemon) StorageSurfaces() []string {
+	paths := []string{
+		filepath.Join(d.dir, "db.sqlite"),
+		filepath.Join(d.dir, "db.sqlite-wal"),
+		filepath.Join(d.dir, "db.sqlite-shm"),
+	}
+	backups, _ := filepath.Glob(filepath.Join(d.dir, "backups", "*"))
+	return append(paths, backups...)
+}
+
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestAgentTokenHashedAtRest(t *testing.T) {
+	d := newTestDaemon(t)
+	tok := d.MintAgent(t, "opencode", false)
+	var stored string
+	// query through SQLite so WAL-resident rows are visible
+	if err := d.DB.QueryRow(`SELECT token_sha256 FROM credentials WHERE class='agent'`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != HashToken(tok) {
+		t.Fatalf("stored=%q, want the sha256 hash", stored)
+	}
+	for _, surface := range d.StorageSurfaces() { // db.sqlite, db.sqlite-wal, db.sqlite-shm, backups\*
+		if bytes.Contains(readFile(t, surface), []byte(tok)) {
+			t.Fatalf("plaintext token in %s", surface)
+		}
+	}
+	if _, err := d.Auth.Verify(tok); err != nil {
+		t.Fatalf("token file must authenticate: %v", err)
+	}
+	if _, err := d.Auth.Verify(tok + "x"); err == nil {
+		t.Fatal("wrong token accepted")
+	}
+	if _, err := os.Stat(filepath.Join(d.dir, "credentials", "agents", "opencode.token")); err != nil {
+		t.Fatalf("agent token file missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(d.dir, "credentials", "ui.token")); err != nil {
+		t.Fatalf("first run must create ui.token: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(d.dir, "credentials", "cli.token")); err != nil {
+		t.Fatalf("first run must create cli.token: %v", err)
+	}
+}

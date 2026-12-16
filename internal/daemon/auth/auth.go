@@ -1,0 +1,195 @@
+// Package auth owns credentials, the Principal contract and the HTTP
+// middleware that turns a bearer token into a Principal.
+//
+// Security boundary (deliberate, documented): token files are protected by
+// the user's profile ACL, which defends against OTHER OS users - not against
+// arbitrary processes running as the SAME Windows user. Within one user
+// account, credentials scope honest agents and provide audit attribution,
+// not isolation. The MCP proxy receives only its own token file, never the
+// admin token or data-root secrets.
+package auth
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// Credential is an authenticated client identity.
+type Credential struct {
+	ID         string
+	Class      string // "admin" or "agent"
+	Name       string
+	AllowBuild bool
+	ExpiresAt  *time.Time
+}
+
+// Authenticator verifies bearer tokens against hashed credentials.
+type Authenticator struct {
+	db       *sql.DB
+	tokenDir string
+}
+
+// HashToken is the only form a token takes at rest.
+func HashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// NewAuthenticator prepares the token directory and, on first run, creates
+// the ui/cli admin credentials. Existing tokens are never overwritten.
+func NewAuthenticator(db *sql.DB, tokenDir string) (*Authenticator, error) {
+	a := &Authenticator{db: db, tokenDir: tokenDir}
+	if err := os.MkdirAll(filepath.Join(tokenDir, "agents"), 0o700); err != nil {
+		return nil, err
+	}
+	for _, admin := range []struct{ id, name string }{{"ui", "desktop-ui"}, {"cli", "cli"}} {
+		file := filepath.Join(tokenDir, admin.id+".token")
+		if _, err := os.Stat(file); err == nil {
+			continue
+		}
+		token, err := a.insertCredential(admin.id, "admin", admin.name, true, nil)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(file, []byte(token+"\n"), 0o600); err != nil {
+			return nil, err
+		}
+	}
+	return a, nil
+}
+
+func randomToken() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func (a *Authenticator) insertCredential(id, class, name string, allowBuild bool, expiresAt *time.Time) (string, error) {
+	token, err := randomToken()
+	if err != nil {
+		return "", err
+	}
+	var exp any
+	if expiresAt != nil {
+		exp = expiresAt.UTC().Format(time.RFC3339Nano)
+	}
+	if _, err := a.db.Exec(`INSERT INTO credentials(id, class, name, allow_build, token_sha256, expires_at)
+		VALUES (?,?,?,?,?,?)`, id, class, name, allowBuild, HashToken(token), exp); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// MintAgent creates an agent credential and writes its token file. The
+// caller (admin) decides the name and whether it may run project builds.
+func (a *Authenticator) MintAgent(name string, allowBuild bool) (string, error) {
+	id := "agent-" + name
+	token, err := a.insertCredential(id, "agent", name, allowBuild, nil)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(a.tokenDir, "agents", name+".token"), []byte(token+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// Verify turns a bearer token into a Credential. Expired credentials fail.
+func (a *Authenticator) Verify(token string) (Credential, error) {
+	var c Credential
+	var exp sql.NullString
+	err := a.db.QueryRow(`SELECT id, class, name, allow_build, expires_at FROM credentials WHERE token_sha256 = ?`,
+		HashToken(token)).Scan(&c.ID, &c.Class, &c.Name, &c.AllowBuild, &exp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Credential{}, Coded("UNAUTHORIZED", "unknown token")
+	}
+	if err != nil {
+		return Credential{}, err
+	}
+	if exp.Valid {
+		ts, err := time.Parse(time.RFC3339Nano, exp.String)
+		if err != nil {
+			return Credential{}, err
+		}
+		if time.Now().After(ts) {
+			return Credential{}, Coded("UNAUTHORIZED", "credential expired")
+		}
+	}
+	return c, nil
+}
+
+// Revoke deletes a credential, closes its live sessions and removes its token
+// file (admin tokens included - revoking ui/cli means editing files on disk).
+func (a *Authenticator) Revoke(id string) error {
+	if err := a.closeSessions(id); err != nil {
+		return err
+	}
+	if _, err := a.db.Exec(`DELETE FROM credentials WHERE id = ?`, id); err != nil {
+		return err
+	}
+	return a.removeTokenFile(id)
+}
+
+// Rotate replaces the credential's token: old token stops working, sessions
+// are closed, the new token is written to the same file. Returns the new token.
+func (a *Authenticator) Rotate(id string) (string, error) {
+	token, err := randomToken()
+	if err != nil {
+		return "", err
+	}
+	if err := a.closeSessions(id); err != nil {
+		return "", err
+	}
+	res, err := a.db.Exec(`UPDATE credentials SET token_sha256 = ? WHERE id = ?`, HashToken(token), id)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return "", Coded("NOT_FOUND", "credential %s", id)
+	}
+	var class, name string
+	if err := a.db.QueryRow(`SELECT class, name FROM credentials WHERE id = ?`, id).Scan(&class, &name); err != nil {
+		return "", err
+	}
+	file := filepath.Join(a.tokenDir, id+".token")
+	if class == "agent" {
+		file = filepath.Join(a.tokenDir, "agents", name+".token")
+	}
+	if err := os.WriteFile(file, []byte(token+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+func (a *Authenticator) closeSessions(credentialID string) error {
+	_, err := a.db.Exec(`UPDATE sessions SET closed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+		WHERE credential_id = ? AND closed_at IS NULL`, credentialID)
+	return err
+}
+
+func (a *Authenticator) removeTokenFile(id string) error {
+	var class, name string
+	err := a.db.QueryRow(`SELECT class, name FROM credentials WHERE id = ?`, id).Scan(&class, &name)
+	if err != nil {
+		// Row already deleted: best-effort by id.
+		os.Remove(filepath.Join(a.tokenDir, id+".token"))
+		return nil
+	}
+	if class == "agent" {
+		os.Remove(filepath.Join(a.tokenDir, "agents", name+".token"))
+	} else {
+		os.Remove(filepath.Join(a.tokenDir, id+".token"))
+	}
+	return nil
+}
+
+// TokenDir exposes the credential file root (clients read their own file).
+func (a *Authenticator) TokenDir() string { return a.tokenDir }

@@ -1,0 +1,139 @@
+// Package sessions owns authoritative agent-session records: registered by
+// the MCP proxy, renewed implicitly by activity, closed on proxy exit, and
+// expired by a lease sweeper. Ownership and cleanup policy hang off these rows.
+package sessions
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"time"
+
+	"mctest/internal/daemon/auth"
+)
+
+// Session is one agent session. The owner id is
+// agent:<credential-id>:<session-id> and is derived, never self-claimed.
+type Session struct {
+	ID             string
+	CredentialID   string
+	ExternalID     string
+	Owner          string
+	LeaseExpiresAt time.Time
+	ClosedAt       *time.Time
+}
+
+// SessionManager reads and writes session rows.
+type SessionManager struct {
+	db    *sql.DB
+	lease time.Duration
+}
+
+// NewSessionManager builds a manager; leaseMinutes is the lease length
+// (config session_lease_minutes, default 10).
+func NewSessionManager(db *sql.DB, leaseMinutes int) *SessionManager {
+	return &SessionManager{db: db, lease: time.Duration(leaseMinutes) * time.Minute}
+}
+
+func newID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+const tsFormat = "2006-01-02T15:04:05.000Z07:00"
+
+// Register creates a session for an agent credential. externalID is the
+// harness's id (OPENCODE_SESSION_ID) kept as metadata only - it is never the
+// authoritative session id.
+func (m *SessionManager) Register(cred auth.Credential, externalID string) (Session, error) {
+	id, err := newID()
+	if err != nil {
+		return Session{}, err
+	}
+	s := Session{
+		ID:             id,
+		CredentialID:   cred.ID,
+		ExternalID:     externalID,
+		Owner:          "agent:" + cred.ID + ":" + id,
+		LeaseExpiresAt: time.Now().Add(m.lease),
+	}
+	_, err = m.db.Exec(`INSERT INTO sessions(id, credential_id, external_id, owner, lease_expires_at)
+		VALUES (?,?,?,?,?)`, s.ID, s.CredentialID, s.ExternalID, s.Owner, s.LeaseExpiresAt.UTC().Format(tsFormat))
+	if err != nil {
+		return Session{}, err
+	}
+	return s, nil
+}
+
+// Touch renews the lease after authenticated activity.
+func (m *SessionManager) Touch(id string) error {
+	_, err := m.db.Exec(`UPDATE sessions SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), lease_expires_at = ?
+		WHERE id = ? AND closed_at IS NULL`, time.Now().Add(m.lease).UTC().Format(tsFormat), id)
+	return err
+}
+
+// Close marks the session closed (graceful proxy exit).
+func (m *SessionManager) Close(id string) error {
+	_, err := m.db.Exec(`UPDATE sessions SET closed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+		WHERE id = ? AND closed_at IS NULL`, id)
+	return err
+}
+
+// Validate returns an open, unexpired session or an error.
+func (m *SessionManager) Validate(id string) (Session, error) {
+	var s Session
+	var lease string
+	var closed sql.NullString
+	err := m.db.QueryRow(`SELECT id, credential_id, COALESCE(external_id,''), owner, lease_expires_at, closed_at
+		FROM sessions WHERE id = ?`, id).Scan(&s.ID, &s.CredentialID, &s.ExternalID, &s.Owner, &lease, &closed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Session{}, auth.Coded("UNAUTHORIZED", "unknown session")
+	}
+	if err != nil {
+		return Session{}, err
+	}
+	if closed.Valid {
+		return Session{}, auth.Coded("UNAUTHORIZED", "session closed")
+	}
+	exp, err := time.Parse(tsFormat, lease)
+	if err != nil {
+		return Session{}, err
+	}
+	if time.Now().After(exp) {
+		return Session{}, auth.Coded("UNAUTHORIZED", "session lease expired")
+	}
+	s.LeaseExpiresAt = exp
+	return s, nil
+}
+
+// ExpireSweep closes and returns every open session whose lease has passed.
+// Callers apply each instance's cleanup policy to the returned owners.
+func (m *SessionManager) ExpireSweep() ([]Session, error) {
+	rows, err := m.db.Query(`SELECT id, credential_id, COALESCE(external_id,''), owner, lease_expires_at
+		FROM sessions WHERE closed_at IS NULL AND lease_expires_at < ?`, time.Now().UTC().Format(tsFormat))
+	if err != nil {
+		return nil, err
+	}
+	var out []Session
+	for rows.Next() {
+		var s Session
+		var lease string
+		if err := rows.Scan(&s.ID, &s.CredentialID, &s.ExternalID, &s.Owner, &lease); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		s.LeaseExpiresAt, _ = time.Parse(tsFormat, lease)
+		out = append(out, s)
+	}
+	rows.Close()
+	for _, s := range out {
+		if err := m.Close(s.ID); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
