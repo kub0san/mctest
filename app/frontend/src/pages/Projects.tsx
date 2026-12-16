@@ -110,7 +110,13 @@ export function Projects({ client, credentialClass, stale, refreshKey = 0 }: Pro
         {(data) => (
           <>
             {data.rows.map((row) => (
-              <ProjectCard key={row.id} client={client} row={row} onBuilt={reload} />
+              <ProjectCard
+                key={row.id}
+                client={client}
+                row={row}
+                credentialClass={credentialClass}
+                onBuilt={reload}
+              />
             ))}
             <DeployControl
               client={client}
@@ -128,15 +134,23 @@ export function Projects({ client, credentialClass, stale, refreshKey = 0 }: Pro
 function ProjectCard({
   client,
   row,
+  credentialClass,
   onBuilt,
 }: {
   client: Client;
   row: ProjectRow;
+  credentialClass: string;
   onBuilt: () => void;
 }) {
   const { run, start } = useOperationRun(client);
   const busy = run.kind === "running";
-  const denied = run.kind === "blocked" && run.state.kind === "denied";
+  // Only a scope denial on an agent credential means "needs allow_build";
+  // other 4xx (404, 409, ...) are real errors and keep their own message.
+  const buildDenied =
+    run.kind === "blocked" &&
+    run.code === "FORBIDDEN_SCOPE" &&
+    run.status === 403 &&
+    credentialClass === "agent";
 
   const build = async () => {
     const done = await start(() => client.projects.build(row.id));
@@ -157,7 +171,7 @@ function ProjectCard({
         Build
       </button>
       <OperationView run={run} />
-      {denied && (
+      {buildDenied && (
         <p role="status">Builds need allow_build for agent credentials; ask an admin to mint one.</p>
       )}
     </article>

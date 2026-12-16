@@ -2,8 +2,8 @@
 // principal may deploy to, then run the deploy operation with live progress.
 // The Projects page owns fetching; this control owns the operation run.
 
-import { useCallback, useState } from "react";
-import { type Client } from "../api/client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError, type Client } from "../api/client";
 import type { Instance, Operation } from "../api/types";
 import { StateView } from "../ui/StateView";
 import { classifyError, type ViewState } from "../ui/state";
@@ -26,33 +26,54 @@ function deployTargets(instances: Instance[], credentialClass: string): Instance
   return instances.filter((i) => i.Category === "temporary");
 }
 
-/** OperationRun is the state of one operation started from a control. */
+/** OperationRun is the state of one operation started from a control.
+ * blocked keeps the API error code so callers can tell a scope denial from
+ * any other 4xx the shared classifier maps to denied. */
 export type OperationRun =
   | { kind: "idle" }
   | { kind: "running"; op: Operation }
   | { kind: "done"; op: Operation }
-  | { kind: "blocked"; state: ViewState<never> };
+  | { kind: "blocked"; state: ViewState<never>; code?: string; status?: number };
 
 /**
  * useOperationRun starts an operation and polls it through the typed client,
  * keeping the latest snapshot for progress rendering. It resolves with the
- * terminal operation, or null when the start/poll was blocked.
+ * terminal operation, or null when the start/poll was blocked or aborted.
  */
 export function useOperationRun(client: Client) {
   const [run, setRun] = useState<OperationRun>({ kind: "idle" });
+  const abortRef = useRef<AbortController | null>(null);
+
+  // Leaving the screen aborts the in-flight poll so the daemon stops being hit.
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   const start = useCallback(
     async (starter: () => Promise<Operation>): Promise<Operation | null> => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
       try {
         const op = await starter();
+        if (controller.signal.aborted) return null;
         setRun({ kind: "running", op });
         const done = await client.operations.poll(op.ID, {
-          onProgress: (snapshot) => setRun({ kind: "running", op: snapshot }),
+          signal: controller.signal,
+          onProgress: (snapshot) => {
+            if (!controller.signal.aborted) setRun({ kind: "running", op: snapshot });
+          },
         });
+        if (controller.signal.aborted) return null;
         setRun({ kind: "done", op: done });
         return done;
       } catch (err: unknown) {
-        setRun({ kind: "blocked", state: classifyError(err) });
+        // An aborted poll is a deliberate stop, not a failure to show.
+        if (controller.signal.aborted) return null;
+        setRun({
+          kind: "blocked",
+          state: classifyError(err),
+          code: err instanceof ApiError ? err.code : undefined,
+          status: err instanceof ApiError ? err.status : undefined,
+        });
         return null;
       }
     },

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { ApiError, type Client } from "../api/client";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { ApiError, type Client, type PollOptions } from "../api/client";
 import type { Instance, Operation, Project } from "../api/types";
 import { Projects } from "./Projects";
 
@@ -99,6 +99,45 @@ describe("Projects", () => {
     expect(await screen.findByText(/Access denied: agent may not build/)).toBeTruthy();
     expect(screen.getByText(/allow_build/)).toBeTruthy();
     expect(m.poll).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [409, "CONFLICT", "build already running"],
+    [404, "NOT_FOUND", "project p1 is not registered"],
+  ])("shows the real build error for an admin (%i), never the allow_build hint", async (status, code, message) => {
+    const m = setup();
+    m.build.mockRejectedValueOnce(new ApiError({ code, message, status }));
+    render(<Projects client={m.client} credentialClass="admin" />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Build p1" }));
+
+    expect(await screen.findByText(new RegExp(message))).toBeTruthy();
+    expect(screen.queryByText(/allow_build/)).toBeNull();
+  });
+
+  it("aborts the poll and stops polling when the page unmounts mid-build", async () => {
+    const m = setup();
+    let finishPoll: (op: Operation) => void = () => {};
+    m.poll.mockReturnValueOnce(
+      new Promise<Operation>((resolve) => {
+        finishPoll = resolve;
+      }),
+    );
+    const { unmount } = render(<Projects client={m.client} credentialClass="agent" />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Build p1" }));
+    await waitFor(() => expect(m.poll).toHaveBeenCalledTimes(1));
+    const opts = (m.poll.mock.calls[0] as unknown as [string, PollOptions])[1];
+    expect(opts.signal?.aborted).toBe(false);
+
+    unmount();
+    expect(opts.signal?.aborted).toBe(true);
+
+    // A late poll result must not start another poll or a follow-up reload.
+    finishPoll(op({ State: "succeeded" }));
+    await Promise.resolve();
+    expect(m.poll).toHaveBeenCalledTimes(1);
+    expect(m.listProjects).toHaveBeenCalledTimes(1);
   });
 
   it("lists only registered build outputs and instances the principal may deploy to", async () => {
