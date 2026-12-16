@@ -110,8 +110,117 @@ func (fakeProcess) KillJob() error         { return nil }
 func (fakeProcess) Close()                {}
 
 func fakeHooks(cfg *LifecycleConfig) {
-	cfg.StartProcess = func(context.Context, Instance) (Process, error) { return fakeProcess{}, nil }
+	cfg.StartProcess = func(context.Context, Instance) (Process, error) { return &fakeProcess{}, nil }
 	cfg.StopProcess = func(context.Context, Process, time.Duration) error { return nil }
+}
+
+func TestDestroyStopFailureDoesNotDelete(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	world := filepath.Join(dir, "server", "world", "level.dat")
+	if err := os.MkdirAll(filepath.Dir(world), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(world, []byte("world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "inst-1", STOPPED, Temporary, "user", Immediate, dir)
+
+	cfg := LifecycleConfig{}
+	fakeHooks(&cfg)
+	l := testLifecycle(t, db, cfg)
+	ctx := internalCtx()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ports.AllocateTx(ctx, tx, "inst-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Start(ctx, "inst-1"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	l.cfg.StopProcess = func(context.Context, Process, time.Duration) error {
+		return errors.New("stop failed")
+	}
+	op, err := l.Destroy(ctx, "inst-1")
+	if err != nil {
+		t.Fatalf("Destroy must report the failure on the operation, not as a transport error: %v", err)
+	}
+	if op.State != OpFailed || op.Error == nil {
+		t.Fatalf("destroy after failed stop = %+v, want failed operation (never overwritten to succeeded)", op)
+	}
+	if got := instanceState(t, db, "inst-1"); got == DELETED {
+		t.Fatal("destroy deleted the instance even though stopping failed")
+	}
+	if _, err := os.Stat(world); err != nil {
+		t.Fatalf("destroy deleted world files even though stopping failed: %v", err)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM ports WHERE instance_id='inst-1'`); n != 1 {
+		t.Fatalf("port row count = %d, want 1 (no cleanup after failed stop)", n)
+	}
+	if len(l.procs) != 1 {
+		t.Fatalf("tracked process handles = %d, want 1 kept for retry", len(l.procs))
+	}
+}
+
+func TestRestartStopFailureDoesNotStartSecondProcess(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "inst-1", STOPPED, Temporary, "user", Immediate, dir)
+
+	starts := 0
+	var first Process
+	cfg := LifecycleConfig{
+		StartProcess: func(context.Context, Instance) (Process, error) {
+			starts++
+			p := &fakeProcess{}
+			if first == nil {
+				first = p
+			}
+			return p, nil
+		},
+		StopProcess: func(context.Context, Process, time.Duration) error { return nil },
+	}
+	l := testLifecycle(t, db, cfg)
+	ctx := internalCtx()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ports.AllocateTx(ctx, tx, "inst-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Start(ctx, "inst-1"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	l.cfg.StopProcess = func(context.Context, Process, time.Duration) error {
+		return errors.New("stop failed")
+	}
+	op, err := l.Restart(ctx, "inst-1")
+	if err != nil {
+		t.Fatalf("Restart must report the failure on the operation: %v", err)
+	}
+	if op.State != OpFailed {
+		t.Fatalf("restart after failed stop = %+v, want failed", op)
+	}
+	if starts != 1 {
+		t.Fatalf("restart started %d processes, want no second start", starts)
+	}
+	if l.procs["inst-1"] != first {
+		t.Fatal("restart overwrote the tracked process handle")
+	}
 }
 
 func TestTransitionTable(t *testing.T) {

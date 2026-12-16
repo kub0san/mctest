@@ -688,10 +688,14 @@ func (l *Lifecycle) stopForDestroyLocked(ctx context.Context, inst Instance, op 
 }
 
 // failStop records a failed stop: the instance is FAILED with diagnostics and
-// the operation fails, never a false success.
+// the operation fails, never a false success. It returns an error so callers
+// (Destroy, Restart) abort instead of continuing as if the process had exited.
 func (l *Lifecycle) failStop(ctx context.Context, instanceID string, op Operation, cause error) error {
 	_ = l.transitionLocked(ctx, instanceID, STOPPING, EvCrash)
-	return setOpState(ctx, l.db, op.ID, OpFailed, opError("STOP_FAILED", cause))
+	if err := setOpState(ctx, l.db, op.ID, OpFailed, opError("STOP_FAILED", cause)); err != nil {
+		return err
+	}
+	return auth.Coded("STOP_FAILED", "%v", cause)
 }
 
 // stopProcessLocked handles a plain stop operation (no cleanup unless a
