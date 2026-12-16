@@ -55,19 +55,27 @@ func (d *DaemonService) Ticket(scope string) (string, error) {
 func (d *DaemonService) BaseURL() string { return d.Boot.baseURL() }
 
 // APIConfigResult is what the UI needs to build its typed client: the daemon
-// base URL and the ui.token bearer. The token never appears in a URL or a log.
+// base URL, the ui.token bearer and the credential class ("admin" or "agent")
+// that gates admin-only wizard controls. The token never appears in a URL or a
+// log.
 type APIConfigResult struct {
 	BaseURL string
 	Token   string
+	Class   string
 }
 
-// APIConfig hands the UI its daemon address and bearer token at startup.
+// APIConfig hands the UI its daemon address, bearer token and credential class
+// at startup.
 func (d *DaemonService) APIConfig() (*APIConfigResult, error) {
 	token, err := d.Boot.Token()
 	if err != nil {
 		return nil, err
 	}
-	return &APIConfigResult{BaseURL: d.Boot.baseURL(), Token: token}, nil
+	cred, err := d.Boot.Credential()
+	if err != nil {
+		return nil, err
+	}
+	return &APIConfigResult{BaseURL: d.Boot.baseURL(), Token: token, Class: cred.Class}, nil
 }
 
 func main() {

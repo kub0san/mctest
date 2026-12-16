@@ -258,6 +258,9 @@ func TestAPIConfigReturnsBaseURLAndToken(t *testing.T) {
 	if cfg.Token != "secret-ui-token" {
 		t.Errorf("Token = %q, want the ui.token contents", cfg.Token)
 	}
+	if cfg.Class != "admin" {
+		t.Errorf("Class = %q, want admin (the ui.token credential)", cfg.Class)
+	}
 	if strings.Contains(cfg.BaseURL, cfg.Token) {
 		t.Error("token leaked into the base URL")
 	}

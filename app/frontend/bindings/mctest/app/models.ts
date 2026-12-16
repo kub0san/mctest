@@ -3,9 +3,12 @@
 
 /**
  * APIConfigResult is what the UI needs to build its typed client: the daemon
- * base URL and the ui.token bearer. The token never appears in a URL or a log.
+ * base URL, the ui.token bearer and the credential class ("admin" or "agent")
+ * that gates admin-only wizard controls. The token never appears in a URL or a
+ * log.
  */
 export interface APIConfigResult {
     "BaseURL": string;
     "Token": string;
+    "Class": string;
 }

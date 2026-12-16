@@ -21,7 +21,8 @@ import * as auth$0 from "../internal/daemon/auth/models.js";
 import * as $models from "./models.js";
 
 /**
- * APIConfig hands the UI its daemon address and bearer token at startup.
+ * APIConfig hands the UI its daemon address, bearer token and credential class
+ * at startup.
  */
 export function APIConfig(): $CancellablePromise<$models.APIConfigResult | null> {
     return $Call.ByID(2314281937);
