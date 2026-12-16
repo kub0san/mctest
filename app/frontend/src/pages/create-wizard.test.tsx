@@ -125,8 +125,8 @@ describe("CreateWizard", () => {
     fireEvent.change(screen.getByLabelText(/^seed$/i), { target: { value: "abc123" } });
     next();
 
-    // lifetime policy (admin)
-    fireEvent.change(screen.getByLabelText(/category/i), { target: { value: "temporary" } });
+    // lifetime policy (admin): persistent proves the admin control is wired.
+    fireEvent.change(screen.getByLabelText(/category/i), { target: { value: "persistent" } });
     fireEvent.change(screen.getByLabelText(/cleanup policy/i), { target: { value: "timeout" } });
     fireEvent.change(screen.getByLabelText(/ttl/i), { target: { value: "4" } });
     next();
@@ -140,7 +140,7 @@ describe("CreateWizard", () => {
       Channel: "ALPHA",
       HeapMB: 3072,
       Autostart: true,
-      Category: "temporary",
+      Category: "persistent",
       CleanupPolicy: "timeout",
       TTLHours: 4,
       PluginSets: ["bridges"],
@@ -155,6 +155,50 @@ describe("CreateWizard", () => {
     fireEvent.click(screen.getByRole("button", { name: /create instance/i }));
     await waitFor(() => expect(client.instances.create).toHaveBeenCalledWith(payload));
     await waitFor(() => expect(onCreate).toHaveBeenCalled());
+  });
+
+  it("refuses a non-fresh world source until its value is chosen", async () => {
+    render(
+      <CreateWizard
+        client={createClient()}
+        isAdmin
+        snapshots={[{ id: "snap-1", name: "before-pvp" }]}
+        baselines={[{ id: "base-1", name: "clean" }]}
+      />,
+    );
+
+    await pick(/software/i, "Paper");
+    next();
+    await pick(/minecraft version/i, "26.3");
+    next();
+    await pick(/build channel/i, "STABLE");
+    next(5); // java, memory, port, plugins -> world source
+
+    const nextButton = () => screen.getByRole("button", { name: "Next" }) as HTMLButtonElement;
+    const world = screen.getByLabelText(/world source/i);
+
+    // Every non-fresh kind is gated until its value exists: an empty choice
+    // must never silently fall back to a fresh world.
+    fireEvent.change(world, { target: { value: "seed" } });
+    expect(nextButton().disabled).toBe(true);
+
+    fireEvent.change(world, { target: { value: "snapshot" } });
+    expect(nextButton().disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText(/snapshot/i), { target: { value: "snap-1" } });
+    expect(nextButton().disabled).toBe(false);
+
+    fireEvent.change(world, { target: { value: "baseline" } });
+    expect(nextButton().disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText(/baseline/i), { target: { value: "base-1" } });
+    expect(nextButton().disabled).toBe(false);
+
+    fireEvent.change(world, { target: { value: "seed" } });
+    fireEvent.change(screen.getByLabelText(/^seed$/i), { target: { value: "abc123" } });
+    expect(nextButton().disabled).toBe(false);
+    next(); // lifetime
+    next(); // review
+
+    expect(reviewPayload().WorldSource).toEqual({ Kind: "seed", Path: "abc123" });
   });
 
   it("hides lifetime controls for agents and always sends temporary", async () => {

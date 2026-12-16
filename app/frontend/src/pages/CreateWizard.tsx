@@ -281,6 +281,14 @@ export function CreateWizard({
     }));
   }
 
+  // A non-fresh world source without its value would silently create a fresh
+  // world, so the step is gated until the seed text or the id exists.
+  const worldSourceReady =
+    draft.worldKind === "fresh" ||
+    (draft.worldKind === "seed" && draft.seed.trim() !== "") ||
+    (draft.worldKind === "snapshot" && draft.snapshotId !== "") ||
+    (draft.worldKind === "baseline" && draft.baselineId !== "");
+
   const canAdvance =
     step === 0
       ? draft.software !== "" && (!custom || draft.customJarPath.trim() !== "")
@@ -288,7 +296,9 @@ export function CreateWizard({
         ? custom || draft.version !== ""
         : step === 2
           ? custom || draft.channel !== ""
-          : true;
+          : WIZARD_STEPS[step] === "World source"
+            ? worldSourceReady
+            : true;
 
   async function submit() {
     setCreating(true);
