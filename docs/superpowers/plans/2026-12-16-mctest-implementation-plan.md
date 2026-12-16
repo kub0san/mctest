@@ -1,8 +1,8 @@
-# mctest Implementation Plan
+﻿# mctest Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 >
-> **Revision:** plan revision 2, 2026-12-16. Revised against design **revision 3** and the external review guide. All C1–C7 and H1–H23 findings are addressed and §4 inconsistencies 1–18 are fixed; see **Revision summary**. A3 stands (immediate deletion after the final smoke) and is not re-litigated.
+> **Revision:** plan revision 2, 2026-12-16. Revised against design **revision 3** and the external review guide. All C1â€“C7 and H1â€“H23 findings are addressed and Â§4 inconsistencies 1â€“18 are fixed; see **Revision summary**. A3 stands (immediate deletion after the final smoke) and is not re-litigated.
 
 **Goal:** Build the mctest daemon, CLI, desktop app, MCP proxy and Craftwire integration so every Minecraft test server on this machine is managed by one local engine, then migrate the global server and delete the old folder.
 
@@ -14,52 +14,52 @@
 
 ## Global Constraints
 
-- Loopback only: daemon API on `127.0.0.1:24817` (`daemon_port`); never bind `0.0.0.0`; `Host` and `Origin` validated on every request including WS upgrades (§7).
-- Per-client credentials, never one shared token: `admin` (UI/CLI) and `agent` (+ per-credential `allow_build`, default false); the DB stores SHA-256 hashes only; token files are user-ACL'd (§7, A5/A6).
+- Loopback only: daemon API on `127.0.0.1:24817` (`daemon_port`); never bind `0.0.0.0`; `Host` and `Origin` validated on every request including WS upgrades (Â§7).
+- Per-client credentials, never one shared token: `admin` (UI/CLI) and `agent` (+ per-credential `allow_build`, default false); the DB stores SHA-256 hashes only; token files are user-ACL'd (Â§7, A5/A6).
 - **Principal is a service-layer contract.** Every mutating/readable service method takes identity from `PrincipalFrom(ctx)`; a missing principal is `FORBIDDEN`. Internal daemon work uses `Principal{Internal:true}` through `WithInternalPrincipal`, never a fabricated admin credential.
-- Data root `%LOCALAPPDATA%\mctest`; `config.toml` is the sole settings source (no settings table); source repo stays `C:\Tools\mctest` (§17, A4, B23).
-- Ports: one pool of **8 total slots including slot 0** (7 ephemeral by default); 25566 global game; 25567+ ephemeral game; 25374+ DeveloperMCP; 25575+ Paper WS; 7777 external Craftwire hub; slot 0 reserved for global (§10.5).
-- Heap default 1024m, validated ≥ 512m at create; `-XX:MaxMetaspaceSize=512m`; fixed at spawn, no mid-boot escalation (§10.4, B3).
-- Quotas: 3 concurrent instances including global, 20 GB disk; RAM accounting = Σ(heap + 512 MB) + 256 MB daemon reserve; warn > 70 %, block > 85 % (§10.4, R14). Quota check + slot + resource reservation + instance row + operation row commit in **one** SQLite transaction (`ReserveCreateTx`).
-- Fill v3 hosts in config: Paper `https://fill.papermc.io/v3`, Leaf `https://dl.leafmc.one/v3`; download URL used verbatim; verify sha256 AND size; non-generic `User-Agent` with contact (§9.1). All downloads are bounded and hardened (HTTPS-only, redirect/host policy, timeouts, max size, `.part` + atomic rename, retries, safe ZIP extraction).
-- Channel policy: default `latest-stable` else `latest` with warning; alpha selectable only with a channel warning; never trust `/builds/latest` channel filtering (§9.1, A10).
-- EULA: no silent accept; admin-only acceptance recorded in `eula-acceptance.json`; provisioning blocked `EULA_NOT_ACCEPTED`; agents can never accept (§11, R6).
-- `server.properties` defaults: `online-mode=false`, `enable-rcon=false`, `enable-query=false`, management server disabled (§11, R7).
-- Deploys are full restarts, never plugman; ordinary `stop` never deletes files; deletion only on explicit destroy, session-end/expiry cleanup or TTL/idle expiry (§10.6, R19).
-- Windows-first: process control via `x/sys/windows`; **only** the `winproc` abstraction launches processes (Minecraft and Gradle): `CreateProcessW` SUSPENDED → Job Object → assign → `ResumeThread` → close thread handle → retain process + job handles (§8, R23, C1).
-- Backups are real: interval, unique naming, retention, integrity verification before eligibility, restore with sidecar handling and reopen-check (§17, R20, C6).
-- WS auth: no long-lived token in a query string. Short-lived single-use ticket from `POST /ws-ticket`, redeemed as the first WS frame (§7, C5).
-- Pinned exact, never `@latest`: Go toolchain (probed at P0, §5), Wails v3.1.0, MCP Go SDK v1.9.1; SQLite and x/sys pinned at P1 start (§5).
-- The daemon is the only writer of instance state, ports, configs and the DB; `instance.json` is a mirror written after the DB commit, DB wins (§17, R10).
+- Data root `%LOCALAPPDATA%\mctest`; `config.toml` is the sole settings source (no settings table); source repo stays `C:\Tools\mctest` (Â§17, A4, B23).
+- Ports: one pool of **8 total slots including slot 0** (7 ephemeral by default); 25566 global game; 25567+ ephemeral game; 25374+ DeveloperMCP; 25575+ Paper WS; 7777 external Craftwire hub; slot 0 reserved for global (Â§10.5).
+- Heap default 1024m, validated â‰¥ 512m at create; `-XX:MaxMetaspaceSize=512m`; fixed at spawn, no mid-boot escalation (Â§10.4, B3).
+- Quotas: 3 concurrent instances including global, 20 GB disk; RAM accounting = Î£(heap + 512 MB) + 256 MB daemon reserve; warn > 70 %, block > 85 % (Â§10.4, R14). Quota check + slot + resource reservation + instance row + operation row commit in **one** SQLite transaction (`ReserveCreateTx`).
+- Fill v3 hosts in config: Paper `https://fill.papermc.io/v3`, Leaf `https://dl.leafmc.one/v3`; download URL used verbatim; verify sha256 AND size; non-generic `User-Agent` with contact (Â§9.1). All downloads are bounded and hardened (HTTPS-only, redirect/host policy, timeouts, max size, `.part` + atomic rename, retries, safe ZIP extraction).
+- Channel policy: default `latest-stable` else `latest` with warning; alpha selectable only with a channel warning; never trust `/builds/latest` channel filtering (Â§9.1, A10).
+- EULA: no silent accept; admin-only acceptance recorded in `eula-acceptance.json`; provisioning blocked `EULA_NOT_ACCEPTED`; agents can never accept (Â§11, R6).
+- `server.properties` defaults: `online-mode=false`, `enable-rcon=false`, `enable-query=false`, management server disabled (Â§11, R7).
+- Deploys are full restarts, never plugman; ordinary `stop` never deletes files; deletion only on explicit destroy, session-end/expiry cleanup or TTL/idle expiry (Â§10.6, R19).
+- Windows-first: process control via `x/sys/windows`; **only** the `winproc` abstraction launches processes (Minecraft and Gradle): `CreateProcessW` SUSPENDED â†’ Job Object â†’ assign â†’ `ResumeThread` â†’ close thread handle â†’ retain process + job handles (Â§8, R23, C1).
+- Backups are real: interval, unique naming, retention, integrity verification before eligibility, restore with sidecar handling and reopen-check (Â§17, R20, C6).
+- WS auth: no long-lived token in a query string. Short-lived single-use ticket from `POST /ws-ticket`, redeemed as the first WS frame (Â§7, C5).
+- Pinned exact, never `@latest`: Go toolchain (probed at P0, Â§5), Wails v3.1.0, MCP Go SDK v1.9.1; SQLite and x/sys pinned at P1 start (Â§5).
+- The daemon is the only writer of instance state, ports, configs and the DB; `instance.json` is a mirror written after the DB commit, DB wins (Â§17, R10).
 - Conventional atomic commit per verified task; repo initialized in P0.1; no git push without explicit approval.
-- **Snippet convention:** code blocks are Go. Production-signature blocks are real Go; test blocks are sketches that call task-local helpers (`newTestDaemon`, `beginTx`, `fakeFill`, …) and are therefore `// pseudocode`, not standalone files. Every snippet that is meant to compile is exercised by the named `go test` command in the same step. Shell commands are exact and runnable.
+- **Snippet convention:** code blocks are Go. Production-signature blocks are real Go; test blocks are sketches that call task-local helpers (`newTestDaemon`, `beginTx`, `fakeFill`, â€¦) and are therefore `// pseudocode`, not standalone files. Every snippet that is meant to compile is exercised by the named `go test` command in the same step. Shell commands are exact and runnable.
 
 ## Design reconciliation
 
-Design v3 already fixed most of C7. Checked against §10.6 and §23 R19:
+Design v3 already fixed most of C7. Checked against Â§10.6 and Â§23 R19:
 
 | Area | Design v3 status | Plan treatment |
 |---|---|---|
-| Ordinary stop | **Already fixed by R19/§10.2/§10.6:** stop is lifecycle-only (`READY→STOPPING→STOPPED`), never deletes; `immediate` = destroy on session end/expiry, not stop; T13 proves stop→inspect→start; T14 proves player deferral | Plan follows v3 exactly; no design change |
-| Explicit destroy | §10.2 `STOPPED → CLEANUP` on destroy; destroy from READY goes through stop then cleanup (durable intent in P1.5) | Plan adds the persisted destroy intent (H6); no design change |
-| Player-online deferral | §10.6 defers destroy and re-checks every `cleanup_player_recheck_seconds`, but observes presence only with a periodic console `list` poll | **Genuinely missing:** plan requires log join/leave lines (`joined the game` / `left the game`) plus periodic `list` cross-check, and unknown counts defer. Appended to the design |
+| Ordinary stop | **Already fixed by R19/Â§10.2/Â§10.6:** stop is lifecycle-only (`READYâ†’STOPPINGâ†’STOPPED`), never deletes; `immediate` = destroy on session end/expiry, not stop; T13 proves stopâ†’inspectâ†’start; T14 proves player deferral | Plan follows v3 exactly; no design change |
+| Explicit destroy | Â§10.2 `STOPPED â†’ CLEANUP` on destroy; destroy from READY goes through stop then cleanup (durable intent in P1.5) | Plan adds the persisted destroy intent (H6); no design change |
+| Player-online deferral | Â§10.6 defers destroy and re-checks every `cleanup_player_recheck_seconds`, but observes presence only with a periodic console `list` poll | **Genuinely missing:** plan requires log join/leave lines (`joined the game` / `left the game`) plus periodic `list` cross-check, and unknown counts defer. Appended to the design |
 | Defaults per category | Not stated | **Genuinely missing:** agent temp default `timeout` (TTL 8 h / idle 30 min) unless the session sets a policy; admin/user temp default `preserve-manual`; persistent never auto-deletes. Appended to the design |
-| Slot reassignment ports | §18 step 4 already says "ports table: game 25566 + bridge offsets" | Plan makes it explicit: DB row, `server.properties`, DeveloperMCP config, Paper WS config, Craftwire instance name |
+| Slot reassignment ports | Â§18 step 4 already says "ports table: game 25566 + bridge offsets" | Plan makes it explicit: DB row, `server.properties`, DeveloperMCP config, Paper WS config, Craftwire instance name |
 | A3 deletion | Locked: delete immediately after final smoke; quarantine rejected | Unchanged; `--confirm` is consumed up front / once at the smoke gate, never an indefinite hold |
 
-**Design doc changed: yes.** Minimal, section-scoped "revision-4 reconciliation" appended to `2026-12-16-mctest-design.md`: one R29 decision row (§23), two amended paragraphs in §10.6 (per-category defaults; player observation), and one acceptance test T24 (§24, with the §24 intro line updated). Nothing else in the design changed.
+**Design doc changed: yes.** Minimal, section-scoped "revision-4 reconciliation" appended to `2026-12-16-mctest-design.md`: one R29 decision row (Â§23), two amended paragraphs in Â§10.6 (per-category defaults; player observation), and one acceptance test T24 (Â§24, with the Â§24 intro line updated). Nothing else in the design changed.
 
 ## Review Focus
 
-1. **RF1 — Corrupt/partial on-disk state:** corrupt `db.sqlite`, missing DB, invalid backup, half-copied baseline dir, interrupted operation → recovery paths behave. Owned by **P1.8** (T15, IMPL-11/12), **P5.1** (interrupted capture discarded), **P5.2** (staged restore).
-2. **RF2 — Concurrent agents racing:** same-instance operations, quota+slot allocation, restore-vs-purge on one artifact. Owned by **P1.5** (IMPL-03/04, same-instance ops), **P1.3** (port allocation race), **P5.2** (T16, IMPL-21).
-3. **RF3 — Hostile/weird inputs:** `level-name` escaping `server\`, junction inside `world` to outside, jar with no `.class` files / truncated jar, oversized log lines, malformed multi-release jars. Owned by **P2.3**, **P5.4** (T21/T9, IMPL-23), **P1.7** (oversized log line).
-4. **RF4 — Processes that refuse to die:** console `stop` ignored, breakaway child escapes the job, `Done (` never arrives. Owned by **P0.5** and **P1.4** (T19, suspended-launch proof).
-5. **RF5 — External world changes mid-flight:** port claimed by a foreign process after bind-test, second Craftwire hub appears, Fill host 404s a version, hub absent at READY check. Owned by **P1.3**, **P2.1**, **P4.3**.
+1. **RF1 â€” Corrupt/partial on-disk state:** corrupt `db.sqlite`, missing DB, invalid backup, half-copied baseline dir, interrupted operation â†’ recovery paths behave. Owned by **P1.8** (T15, IMPL-11/12), **P5.1** (interrupted capture discarded), **P5.2** (staged restore).
+2. **RF2 â€” Concurrent agents racing:** same-instance operations, quota+slot allocation, restore-vs-purge on one artifact. Owned by **P1.5** (IMPL-03/04, same-instance ops), **P1.3** (port allocation race), **P5.2** (T16, IMPL-21).
+3. **RF3 â€” Hostile/weird inputs:** `level-name` escaping `server\`, junction inside `world` to outside, jar with no `.class` files / truncated jar, oversized log lines, malformed multi-release jars. Owned by **P2.3**, **P5.4** (T21/T9, IMPL-23), **P1.7** (oversized log line).
+4. **RF4 â€” Processes that refuse to die:** console `stop` ignored, breakaway child escapes the job, `Done (` never arrives. Owned by **P0.5** and **P1.4** (T19, suspended-launch proof).
+5. **RF5 â€” External world changes mid-flight:** port claimed by a foreign process after bind-test, second Craftwire hub appears, Fill host 404s a version, hub absent at READY check. Owned by **P1.3**, **P2.1**, **P4.3**.
 
 ## File Structure
 
-Per §17 (exact paths; all Minecraft-relative paths resolve under `instances\<id>\server\`):
+Per Â§17 (exact paths; all Minecraft-relative paths resolve under `instances\<id>\server\`):
 
 ```
 cmd/mctest/                  entrypoint: daemon run|start|stop|status, app, mcp, migrate,
@@ -77,7 +77,7 @@ internal/provision/          fillv3.go, channel.go, cache.go, download.go, java.
 internal/baseline/           snapshot.go, manifest.go, sanitize.go, refs.go, gc.go, restore.go, retention.go,
                              capture_external.go
 internal/project/            registry.go, build.go, deploy.go, artifact.go
-internal/store/              store.go, migrate.go, backup.go, artifactrefs.go, migrations/0001_init.sql …
+internal/store/              store.go, migrate.go, backup.go, artifactrefs.go, migrations/0001_init.sql â€¦
 internal/mcp/                proxy.go, tools.go
 internal/fsutil/             safedelete.go, zip.go
 internal/config/             config.go
@@ -210,75 +210,75 @@ Names below are locked for the whole plan; every task's Interfaces block reuses 
 | internal/daemon/migration | `ChatBridge.Rollback` | `(*ChatBridge) Rollback(ctx context.Context) error` |
 | internal/fsutil | `SafeDeleteTree` | `SafeDeleteTree(root, target string) error` |
 
-Daemon API additions required beyond §6.1's table: `GET /recovery`, `POST /recovery/confirm` (§17 RECOVERED gate); `POST /ws-ticket` (browser-compatible WS auth, C5); `GET /instances/{id}/files`, `GET /instances/{id}/files/content` (read-only Files tab, §16.1/B12); `GET /instances/{id}/players` (Players tab source, §16.1/B12). Each has exactly one owner in the route matrix.
+Daemon API additions required beyond Â§6.1's table: `GET /recovery`, `POST /recovery/confirm` (Â§17 RECOVERED gate); `POST /ws-ticket` (browser-compatible WS auth, C5); `GET /instances/{id}/files`, `GET /instances/{id}/files/content` (read-only Files tab, Â§16.1/B12); `GET /instances/{id}/players` (Players tab source, Â§16.1/B12). Each has exactly one owner in the route matrix.
 
 ## Route ownership matrix
 
-Every endpoint in design §6.1 plus the four API additions above. Shorthand: `A` = admin credential; `OwnTemp` = agent may act only on a temporary instance it owns; `Any` = any authenticated principal; `None` = unauthenticated but Host-checked (health only). Error codes use §6.2's envelope; `U` = UNAUTHORIZED, `FS` = FORBIDDEN_SCOPE, `FO` = FORBIDDEN_OWNER, `NF` = NOT_FOUND, `IS` = INVALID_STATE, `QE` = QUOTA_EXCEEDED, `PU` = PORT_UNAVAILABLE, `PF` = PROVISIONING_FAILED, `EN` = EULA_NOT_ACCEPTED, `BY` = BYTECODE_INCOMPATIBLE, `IP` = INCOMPATIBLE_PLUGIN, `RF` = RESTORE_FAILED, `AM` = AMBIGUOUS_INSTANCE, `RU` = RECOVERY_UNCONFIRMED.
+Every endpoint in design Â§6.1 plus the four API additions above. Shorthand: `A` = admin credential; `OwnTemp` = agent may act only on a temporary instance it owns; `Any` = any authenticated principal; `None` = unauthenticated but Host-checked (health only). Error codes use Â§6.2's envelope; `U` = UNAUTHORIZED, `FS` = FORBIDDEN_SCOPE, `FO` = FORBIDDEN_OWNER, `NF` = NOT_FOUND, `IS` = INVALID_STATE, `QE` = QUOTA_EXCEEDED, `PU` = PORT_UNAVAILABLE, `PF` = PROVISIONING_FAILED, `EN` = EULA_NOT_ACCEPTED, `BY` = BYTECODE_INCOMPATIBLE, `IP` = INCOMPATIBLE_PLUGIN, `RF` = RESTORE_FAILED, `AM` = AMBIGUOUS_INSTANCE, `RU` = RECOVERY_UNCONFIRMED.
 
-| Route | Task | Source file | Req → Resp | Policy | Sync/Op | Errors | Tests |
+| Route | Task | Source file | Req â†’ Resp | Policy | Sync/Op | Errors | Tests |
 |---|---|---|---|---|---|---|---|
-| GET /health | P1.7 | api/server.go | – → HealthResp | None | sync | – | T11 |
-| GET /system/info | P1.7 | api/system.go | – → SystemInfo | Any | sync | U | api_test |
-| POST /ws-ticket | P1.7 | ws/ticket.go | `{scope}` → `{ticket, scope, expires_at}` | Any | sync | U, FS(scope) | IMPL-09/10 |
-| WS /events | P1.7 | ws/events.go | `?cursor=N` → event frames | Any (ticket) | stream | U, INVALID_CURSOR→resync | IMPL-10 |
-| WS /instances/{id}/console/stream | P1.7 | ws/console.go | `?cursor=` → frames | A/OwnTemp (ticket scope) | stream | U, FO, NF | P3.4 UI |
-| POST /instances/{id}/console | P1.7 | api/console.go | `{command}` → `{output}` | A/OwnTemp | sync | U, FO, NF, IS | RF3 |
-| GET /instances/{id}/logs | P1.7 | api/logs.go | `?cursor=&limit=` → LogChunk | A/OwnTemp | sync | U, FO, NF | RF3 (oversized line) |
-| GET /instances/{id}/files | P1.7 | api/files.go | `?path=&limit=` → FileList | A/OwnTemp | sync | U, FO, PATH_ESCAPE | P3.4 UI |
-| GET /instances/{id}/files/content | P1.7 | api/files.go | `?path=&max_bytes=` → FileContent | A/OwnTemp | sync | U, FO, TOO_LARGE | P3.4 UI |
-| GET /activity | P1.7 | api/activity.go | `?cursor=&limit=` → ActivityPage | A (agent: own rows) | sync | U, FS | H14 |
-| GET /settings | P1.7 | api/settings.go | – → Settings (secrets redacted) | A | sync | U, FS | P3.8 |
-| PATCH /settings | P1.7 | api/settings.go | SettingsPatch → Settings | A | sync | U, FS, VALIDATION | P3.8 |
-| GET /auth/credentials | P1.2 | api/auth.go | – → []CredentialMeta | A | sync | U, FS | H4 |
-| POST /auth/agents | P1.2 | api/auth.go | `{name, allow_build}` → CredentialMinted | A | sync | U, FS, CONFLICT | H4 |
-| DELETE /auth/credentials/{id} | P1.2 | api/auth.go | – → 204 | A | sync | U, FS, NF | IMPL-08 |
-| POST /auth/credentials/{id}/rotate | P1.2 | api/auth.go | – → CredentialMinted | A | sync | U, FS, NF | H4 |
-| GET /sessions | P1.2 | api/sessions.go | – → []Session | A (agent: own) | sync | U, FS | R4 |
-| POST /sessions | P1.2 | api/sessions.go | `{external_id}` → Session | Agent (own credential) | sync | U, FS | P4.1 |
-| POST /sessions/{id}/close | P1.2 | api/sessions.go | – → 204 | Owner/A | sync | U, FO, NF | P4.1 |
-| GET /instances | P1.5 | api/instances.go | `?filter=` → []Instance | A/OwnTemp | sync | U, FS | C3 |
-| POST /instances | P1.5 | api/instances.go | CreateRequest → 202 Operation | A/OwnTemp (constrained) | op | U, FS, QE, EN, IS | IMPL-05/06 |
-| GET /instances/{id} | P1.5 | api/instances.go | – → Instance | Owner/A | sync | U, FO (blended with NF) | IMPL-07 |
-| DELETE /instances/{id} | P1.5 | api/instances.go | – → 202 Operation | Owner(temp)/A | op | U, FO, IS | IMPL-14 |
-| POST /instances/{id}/start | P1.5 | api/lifecycle.go | – → 202 Operation | A/OwnTemp | op | U, FO, PU, QE, RU | C4, T13 |
-| POST /instances/{id}/stop | P1.5 | api/lifecycle.go | – → 202 Operation | A/OwnTemp | op | U, FO, IS | T13 |
-| POST /instances/{id}/restart | P1.5 | api/lifecycle.go | – → 202 Operation | A/OwnTemp | op | U, FO, IS | IMPL-15 |
-| GET /operations/{id} | P1.5 | api/operations.go | – → Operation | Owner/A | sync | U, FO | IMPL-07 |
-| POST /operations/{id}/wait | P1.5 | api/operations.go | `{timeout_ms}` → Operation | Owner/A | sync (bounded) | U, FO, TIMEOUT | P4.1 |
-| GET /instances/{id}/plugins | P2.5 | api/plugins.go | – → PluginState | A/OwnTemp | sync | U, FO | H13 |
-| GET /instances/{id}/players | P2.5 | api/players.go | – → Players | A/OwnTemp | sync | U, FO, IS | H13 |
-| POST /instances/{id}/snapshot | P5.1 | api/snapshots.go | `{kind}` → 202 Operation | A/OwnTemp | op | U, FO, IS | T12 |
-| POST /instances/{id}/reset | P5.4 | api/snapshots.go | `{mode, clear_plugin_data, confirm_paths}` → 202 Operation | A/OwnTemp | op | U, FO, IS, PATH_ESCAPE | IMPL-23 |
-| GET /provisioning/providers | P2.5 | api/provisioning.go | – → []Provider | Any | sync | U | P3.5 |
-| GET /provisioning/{provider}/versions | P2.5 | api/provisioning.go | – → []Version | Any | sync | U, PF | RF5 |
-| GET /provisioning/{provider}/versions/{v}/builds | P2.5 | api/provisioning.go | `?channel=` → []Build | Any | sync | U, PF | A10 |
-| GET /java | P2.2 | api/java.go | – → []Runtime | Any | sync | U | P3.8 |
-| POST /java/install | P2.2 | api/java.go | `{major}` → 202 Operation | A | op | U, FS, JAVA_MISSING | H23 |
-| GET /baselines | P5.1 | api/baselines.go | `?instance=` → []Baseline | A/OwnTemp | sync | U, FO | IMPL-07 |
-| POST /baselines | P5.1 | api/baselines.go | `{instance_id, kind}` → 202 Operation | A/OwnTemp | op | U, FO, IS | T12 |
-| GET /baselines/{id} | P5.1 | api/baselines.go | – → Baseline | Owner/A | sync | U, FO, NF | IMPL-07 |
-| POST /baselines/{id}/restore | P5.2 | api/baselines.go | `{instance_id}` → 202 Operation | A/OwnTemp | op | U, FO, RF | T16, IMPL-21 |
-| GET /projects | P5.5 | api/projects.go | – → []Project | Any (build flag shown) | sync | U | P3.7 |
-| POST /projects/{id}/build | P5.5 | api/projects.go | – → 202 Operation | A/agent with allow_build | op | U, FS, BUILD_FAILED, AMBIGUOUS | T10, IMPL-24 |
-| POST /instances/{id}/deploy | P5.5 | api/projects.go | `{jar_path}` → 202 Operation | A/OwnTemp | op | U, FO, BY, IS | T5, IMPL-25 |
-| GET /hub | P4.3 | api/hub.go | – → HubStatus | Any | sync | U | P4.3 |
-| POST /hub/ensure | P4.3 | api/hub.go | – → HubStatus | A | sync | U, FS | IMPL-26 |
-| GET /eula | P2.4 | api/eula.go | – → EulaStatus | Any | sync | U | T3 |
-| POST /eula/accept | P2.4 | api/eula.go | – → Acceptance | A | sync | U, FS | T3 |
-| GET /recovery | P1.8 | api/recovery.go | – → RecoveryReport | A | sync | U, FS | IMPL-11/12/13 |
-| POST /recovery/confirm | P1.8 | api/recovery.go | `{report_id}` → RecoveryReport | A | sync | U, FS, RU (blockers) | IMPL-13 |
+| GET /health | P1.7 | api/server.go | â€“ â†’ HealthResp | None | sync | â€“ | T11 |
+| GET /system/info | P1.7 | api/system.go | â€“ â†’ SystemInfo | Any | sync | U | api_test |
+| POST /ws-ticket | P1.7 | ws/ticket.go | `{scope}` â†’ `{ticket, scope, expires_at}` | Any | sync | U, FS(scope) | IMPL-09/10 |
+| WS /events | P1.7 | ws/events.go | `?cursor=N` â†’ event frames | Any (ticket) | stream | U, INVALID_CURSORâ†’resync | IMPL-10 |
+| WS /instances/{id}/console/stream | P1.7 | ws/console.go | `?cursor=` â†’ frames | A/OwnTemp (ticket scope) | stream | U, FO, NF | P3.4 UI |
+| POST /instances/{id}/console | P1.7 | api/console.go | `{command}` â†’ `{output}` | A/OwnTemp | sync | U, FO, NF, IS | RF3 |
+| GET /instances/{id}/logs | P1.7 | api/logs.go | `?cursor=&limit=` â†’ LogChunk | A/OwnTemp | sync | U, FO, NF | RF3 (oversized line) |
+| GET /instances/{id}/files | P1.7 | api/files.go | `?path=&limit=` â†’ FileList | A/OwnTemp | sync | U, FO, PATH_ESCAPE | P3.4 UI |
+| GET /instances/{id}/files/content | P1.7 | api/files.go | `?path=&max_bytes=` â†’ FileContent | A/OwnTemp | sync | U, FO, TOO_LARGE | P3.4 UI |
+| GET /activity | P1.7 | api/activity.go | `?cursor=&limit=` â†’ ActivityPage | A (agent: own rows) | sync | U, FS | H14 |
+| GET /settings | P1.7 | api/settings.go | â€“ â†’ Settings (secrets redacted) | A | sync | U, FS | P3.8 |
+| PATCH /settings | P1.7 | api/settings.go | SettingsPatch â†’ Settings | A | sync | U, FS, VALIDATION | P3.8 |
+| GET /auth/credentials | P1.2 | api/auth.go | â€“ â†’ []CredentialMeta | A | sync | U, FS | H4 |
+| POST /auth/agents | P1.2 | api/auth.go | `{name, allow_build}` â†’ CredentialMinted | A | sync | U, FS, CONFLICT | H4 |
+| DELETE /auth/credentials/{id} | P1.2 | api/auth.go | â€“ â†’ 204 | A | sync | U, FS, NF | IMPL-08 |
+| POST /auth/credentials/{id}/rotate | P1.2 | api/auth.go | â€“ â†’ CredentialMinted | A | sync | U, FS, NF | H4 |
+| GET /sessions | P1.2 | api/sessions.go | â€“ â†’ []Session | A (agent: own) | sync | U, FS | R4 |
+| POST /sessions | P1.2 | api/sessions.go | `{external_id}` â†’ Session | Agent (own credential) | sync | U, FS | P4.1 |
+| POST /sessions/{id}/close | P1.2 | api/sessions.go | â€“ â†’ 204 | Owner/A | sync | U, FO, NF | P4.1 |
+| GET /instances | P1.5 | api/instances.go | `?filter=` â†’ []Instance | A/OwnTemp | sync | U, FS | C3 |
+| POST /instances | P1.5 | api/instances.go | CreateRequest â†’ 202 Operation | A/OwnTemp (constrained) | op | U, FS, QE, EN, IS | IMPL-05/06 |
+| GET /instances/{id} | P1.5 | api/instances.go | â€“ â†’ Instance | Owner/A | sync | U, FO (blended with NF) | IMPL-07 |
+| DELETE /instances/{id} | P1.5 | api/instances.go | â€“ â†’ 202 Operation | Owner(temp)/A | op | U, FO, IS | IMPL-14 |
+| POST /instances/{id}/start | P1.5 | api/lifecycle.go | â€“ â†’ 202 Operation | A/OwnTemp | op | U, FO, PU, QE, RU | C4, T13 |
+| POST /instances/{id}/stop | P1.5 | api/lifecycle.go | â€“ â†’ 202 Operation | A/OwnTemp | op | U, FO, IS | T13 |
+| POST /instances/{id}/restart | P1.5 | api/lifecycle.go | â€“ â†’ 202 Operation | A/OwnTemp | op | U, FO, IS | IMPL-15 |
+| GET /operations/{id} | P1.5 | api/operations.go | â€“ â†’ Operation | Owner/A | sync | U, FO | IMPL-07 |
+| POST /operations/{id}/wait | P1.5 | api/operations.go | `{timeout_ms}` â†’ Operation | Owner/A | sync (bounded) | U, FO, TIMEOUT | P4.1 |
+| GET /instances/{id}/plugins | P2.5 | api/plugins.go | â€“ â†’ PluginState | A/OwnTemp | sync | U, FO | H13 |
+| GET /instances/{id}/players | P2.5 | api/players.go | â€“ â†’ Players | A/OwnTemp | sync | U, FO, IS | H13 |
+| POST /instances/{id}/snapshot | P5.1 | api/snapshots.go | `{kind}` â†’ 202 Operation | A/OwnTemp | op | U, FO, IS | T12 |
+| POST /instances/{id}/reset | P5.4 | api/snapshots.go | `{mode, clear_plugin_data, confirm_paths}` â†’ 202 Operation | A/OwnTemp | op | U, FO, IS, PATH_ESCAPE | IMPL-23 |
+| GET /provisioning/providers | P2.5 | api/provisioning.go | â€“ â†’ []Provider | Any | sync | U | P3.5 |
+| GET /provisioning/{provider}/versions | P2.5 | api/provisioning.go | â€“ â†’ []Version | Any | sync | U, PF | RF5 |
+| GET /provisioning/{provider}/versions/{v}/builds | P2.5 | api/provisioning.go | `?channel=` â†’ []Build | Any | sync | U, PF | A10 |
+| GET /java | P2.2 | api/java.go | â€“ â†’ []Runtime | Any | sync | U | P3.8 |
+| POST /java/install | P2.2 | api/java.go | `{major}` â†’ 202 Operation | A | op | U, FS, JAVA_MISSING | H23 |
+| GET /baselines | P5.1 | api/baselines.go | `?instance=` â†’ []Baseline | A/OwnTemp | sync | U, FO | IMPL-07 |
+| POST /baselines | P5.1 | api/baselines.go | `{instance_id, kind}` â†’ 202 Operation | A/OwnTemp | op | U, FO, IS | T12 |
+| GET /baselines/{id} | P5.1 | api/baselines.go | â€“ â†’ Baseline | Owner/A | sync | U, FO, NF | IMPL-07 |
+| POST /baselines/{id}/restore | P5.2 | api/baselines.go | `{instance_id}` â†’ 202 Operation | A/OwnTemp | op | U, FO, RF | T16, IMPL-21 |
+| GET /projects | P5.5 | api/projects.go | â€“ â†’ []Project | Any (build flag shown) | sync | U | P3.7 |
+| POST /projects/{id}/build | P5.5 | api/projects.go | â€“ â†’ 202 Operation | A/agent with allow_build | op | U, FS, BUILD_FAILED, AMBIGUOUS | T10, IMPL-24 |
+| POST /instances/{id}/deploy | P5.5 | api/projects.go | `{jar_path}` â†’ 202 Operation | A/OwnTemp | op | U, FO, BY, IS | T5, IMPL-25 |
+| GET /hub | P4.3 | api/hub.go | â€“ â†’ HubStatus | Any | sync | U | P4.3 |
+| POST /hub/ensure | P4.3 | api/hub.go | â€“ â†’ HubStatus | A | sync | U, FS | IMPL-26 |
+| GET /eula | P2.4 | api/eula.go | â€“ â†’ EulaStatus | Any | sync | U | T3 |
+| POST /eula/accept | P2.4 | api/eula.go | â€“ â†’ Acceptance | A | sync | U, FS | T3 |
+| GET /recovery | P1.8 | api/recovery.go | â€“ â†’ RecoveryReport | A | sync | U, FS | IMPL-11/12/13 |
+| POST /recovery/confirm | P1.8 | api/recovery.go | `{report_id}` â†’ RecoveryReport | A | sync | U, FS, RU (blockers) | IMPL-13 |
 
 No endpoint exists only because a consumer assumes it: each row above names the implementing task and its test; P3 screens consume only matrix rows.
 
 ## Service authorization matrix
 
-Every service method receives identity from `PrincipalFrom(ctx)` (never a body field). "Missing principal → `FORBIDDEN`" applies to every row. "Agent" means a non-internal principal of class `agent`.
+Every service method receives identity from `PrincipalFrom(ctx)` (never a body field). "Missing principal â†’ `FORBIDDEN`" applies to every row. "Agent" means a non-internal principal of class `agent`.
 
 | Service method | Principal source | Admin | Agent (own temp) | Agent (other/invalid) | Notes |
 |---|---|---|---|---|---|
 | Lifecycle.Create | ctx | any category, any owner it sets explicitly | forced `temporary`, owner = own `agent:<cred>:<session>`, no `Migration` | rejected | IMPL-05/06 |
-| Lifecycle.Start/Stop/Restart | ctx + owner check | all | own temp only | `FORBIDDEN_OWNER` (same shape as NF) | persistent stop/delete denied to agents (§10.3) |
+| Lifecycle.Start/Stop/Restart | ctx + owner check | all | own temp only | `FORBIDDEN_OWNER` (same shape as NF) | persistent stop/delete denied to agents (Â§10.3) |
 | Lifecycle.Destroy | ctx + owner check | all | own temp only | rejected | durable destroy intent |
 | Projects.Build | ctx | allowed | only `AllowBuild=true` | `FORBIDDEN_SCOPE` | no `BuildAs` escape hatch |
 | Projects.Deploy | ctx + instance owner | all | own temp, registered build output only | rejected | H20 |
@@ -297,7 +297,7 @@ Every service method receives identity from `PrincipalFrom(ctx)` (never a body f
 
 ## Persistent and temporary instance model
 
-Concepts live in the DB and Go type, not only in config or UI (§7.3 deliverable).
+Concepts live in the DB and Go type, not only in config or UI (Â§7.3 deliverable).
 
 | Column/field | Type | Meaning |
 |---|---|---|
@@ -317,7 +317,7 @@ Concepts live in the DB and Go type, not only in config or UI (§7.3 deliverable
 
 ## Acceptance test registry
 
-One stable registry; an ID is never reused for another scenario. Design v3 §24 defines T1–T23 as canonical; IMPL-01..30 are the guide's new IDs; RF1–RF5 are the plan's review-focus tests. Old→new mapping for the previous plan's labels: T13–T23 are identity-mapped to design v3 (the earlier draft's T13–T23 proposal was superseded by v3); no plan-local T label remains that is not a v3 T. T24 is the revision-4 design reconciliation test.
+One stable registry; an ID is never reused for another scenario. Design v3 Â§24 defines T1â€“T23 as canonical; IMPL-01..30 are the guide's new IDs; RF1â€“RF5 are the plan's review-focus tests. Oldâ†’new mapping for the previous plan's labels: T13â€“T23 are identity-mapped to design v3 (the earlier draft's T13â€“T23 proposal was superseded by v3); no plan-local T label remains that is not a v3 T. T24 is the revision-4 design reconciliation test.
 
 | ID | Scenario | Owning task | Expected result |
 |---|---|---|---|
@@ -383,13 +383,13 @@ One stable registry; an ID is never reused for another scenario. Design v3 §24 
 
 ---
 
-## Phase P0 — Proofs and audit
+## Phase P0 â€” Proofs and audit
 
 Exit: proofs pass, legacy audit reviewed, Wails go/no-go recorded, Windows launch proof passed, toolchain pinned.
 
-### P0.1 Repo init + toolchain pins
+### Task 1: P0.1 Repo init + toolchain pins
 
-**Spec:** §5, §17, §20; B25. **Sanctioned VERIFY-AT-P0:** exact Go toolchain version.
+**Spec:** Â§5, Â§17, Â§20; B25. **Sanctioned VERIFY-AT-P0:** exact Go toolchain version.
 
 **Files**
 - Create: `go.mod`, `.gitignore`, `README.md` (minimal repository README; P6.7 expands it), `internal/buildinfo/buildinfo.go`
@@ -401,7 +401,7 @@ Exit: proofs pass, legacy audit reviewed, Wails go/no-go recorded, Windows launc
 
 **Steps**
 - [ ] Init: `git init`; `go mod init mctest`; `.gitignore` covers `.mctest-data/`, `app/frontend/node_modules/`, `app/frontend/dist/`, `app/build/` and must NOT ignore `app/frontend/package-lock.json`.
-- [ ] Probe the toolchain (VERIFY-AT-P0): `go version`; confirm the latest stable Go on go.dev/dl is ≥ 1.26; record the exact full version in `README.md` and `buildinfo.PinnedToolchain`.
+- [ ] Probe the toolchain (VERIFY-AT-P0): `go version`; confirm the latest stable Go on go.dev/dl is â‰¥ 1.26; record the exact full version in `README.md` and `buildinfo.PinnedToolchain`.
 - [ ] Failing test `internal/buildinfo/pins_test.go` (asserts the exact directive, not a `go1.` prefix):
   ```go
   func TestGoModPins(t *testing.T) {
@@ -425,9 +425,9 @@ Exit: proofs pass, legacy audit reviewed, Wails go/no-go recorded, Windows launc
 - [ ] Run, expect pass: `go test ./internal/buildinfo -run TestGoModPins`
 - [ ] Commit: `chore: init Go module with exact toolchain and dependency pins`
 
-### P0.2 Legacy audit against §19
+### Task 2: P0.2 Legacy audit against Â§19
 
-**Spec:** §19, §20 P0, B25. Prior survey numbers are re-verified here (11.5 GB / 12 jars).
+**Spec:** Â§19, Â§20 P0, B25. Prior survey numbers are re-verified here (11.5 GB / 12 jars).
 
 **Files**
 - Create: `docs/legacy-audit.md`, `tools/check-legacy-audit.ps1`
@@ -437,7 +437,7 @@ Exit: proofs pass, legacy audit reviewed, Wails go/no-go recorded, Windows launc
 - Produces: audit document consumed by P1 task scoping and P6, **including an explicit migration edit checklist** (one row per old-path reference class) consumed by P6.1/P6.7.
 
 **Steps**
-- [ ] Write the repeatable check `tools/check-legacy-audit.ps1` first: every §19 row has a section, AND the document contains a `## Migration edit checklist` section naming at least: scheduled tasks, `restart-opencode.ps1`, OpenCode MCP configs, `GLOBAL_TEST_SERVER.md`, `AGENTS.md`, other launchers (`start-*.cmd`, `TestServerWorktree.ps1`, chat-bridge), historical docs.
+- [ ] Write the repeatable check `tools/check-legacy-audit.ps1` first: every Â§19 row has a section, AND the document contains a `## Migration edit checklist` section naming at least: scheduled tasks, `restart-opencode.ps1`, OpenCode MCP configs, `GLOBAL_TEST_SERVER.md`, `AGENTS.md`, other launchers (`start-*.cmd`, `TestServerWorktree.ps1`, chat-bridge), historical docs.
   ```powershell
   $rows = 'setup','deploy','restart','snapshot','stop','cleanlogs','cleanbaselines','cleanpluginbackups',
           'oshi','start-server.cmd','TestServerWorktree.ps1','restart-opencode.ps1','qcart-chat-bridge',
@@ -445,14 +445,14 @@ Exit: proofs pass, legacy audit reviewed, Wails go/no-go recorded, Windows launc
   foreach ($r in $rows) { if (-not (Select-String -Quiet -Path docs/legacy-audit.md -Pattern $r)) { throw "missing: $r" } }
   ```
 - [ ] Run, expect fail: `powershell -File tools/check-legacy-audit.ps1` (doc missing).
-- [ ] Inventory `TestServer.ps1`: one section per §19 row with function name + line reference; re-measure the old folder (`Get-ChildItem C:\Tools\global-test-server-26.3 -Recurse | Measure-Object Length -Sum`; jar count in `plugins\`) against 11.5 GB / 12 jars.
-- [ ] Write `docs/legacy-audit.md` (verdict + new home per row; any row without a §19 verdict flagged for the approver; migration edit checklist filled from the audit).
+- [ ] Inventory `TestServer.ps1`: one section per Â§19 row with function name + line reference; re-measure the old folder (`Get-ChildItem C:\Tools\global-test-server-26.3 -Recurse | Measure-Object Length -Sum`; jar count in `plugins\`) against 11.5 GB / 12 jars.
+- [ ] Write `docs/legacy-audit.md` (verdict + new home per row; any row without a Â§19 verdict flagged for the approver; migration edit checklist filled from the audit).
 - [ ] Run, expect pass: `powershell -File tools/check-legacy-audit.ps1`
 - [ ] Commit: `docs: add legacy server audit and migration edit checklist`
 
-### P0.3 Fill v3 live proof
+### Task 3: P0.3 Fill v3 live proof
 
-**Spec:** §9.1, §20 P0; B25. **Sanctioned VERIFY-AT-P0:** Fill v3 shapes/channels on both hosts, `/builds/latest` channel behaviour, Wails/MCP pin availability.
+**Spec:** Â§9.1, Â§20 P0; B25. **Sanctioned VERIFY-AT-P0:** Fill v3 shapes/channels on both hosts, `/builds/latest` channel behaviour, Wails/MCP pin availability.
 
 **Files**
 - Create: `docs/probes/fillv3/main_test.go` (`//go:build probe`), `docs/probes/fillv3/RESULTS.md`
@@ -484,9 +484,9 @@ Exit: proofs pass, legacy audit reviewed, Wails go/no-go recorded, Windows launc
 - [ ] Record `RESULTS.md` per probe: **PASS**, **documented 404**, or **NOT RUN** (with reason). A 404 is not evidence that the provider works for an available version. Include: Paper 26.3 STABLE build + sha, Leaf 1.21.11/26.3 channels, `/builds/latest` channel behaviour, build-id gaps, `go list -m -versions github.com/modelcontextprotocol/go-sdk` contains v1.9.1, Wails v3.1.0 available.
 - [ ] Commit: `chore(provision): prove Fill v3 downloads and channel behaviour`
 
-### P0.4 Wails v3 spike
+### Task 4: P0.4 Wails v3 spike
 
-**Spec:** §5, §20 P0, §22; B24. Go/no-go recorded; fallback decision point.
+**Spec:** Â§5, Â§20 P0, Â§22; B24. Go/no-go recorded; fallback decision point.
 
 **Files**
 - Create: `docs/probes/wails-spike/` (throwaway Wails v3 app), `docs/probes/wails-spike/NOTES.md`
@@ -500,12 +500,12 @@ Exit: proofs pass, legacy audit reviewed, Wails go/no-go recorded, Windows launc
 - [ ] Focused behavior tests (not "build must fail"): unit-test the single-instance helper (second launch returns a focus request for the first window) and the tray menu model (Quit closes the UI only); the scaffold must build before and after.
 - [ ] Build and launch: `wails3 build`, run the exe on Win11.
 - [ ] Manual checklist recorded in `NOTES.md`: tray appears; second launch focuses the first window; binding round-trip shows in the React view; close minimises to tray; tray Quit closes UI only; WebView2-missing behavior (NSIS bootstrapper fallback).
-- [ ] Go/no-go recorded in `NOTES.md`: if marginal → proceed with Wails v3 AND P3.9 (browser UI fallback) becomes an executed deliverable (B24), not a note.
+- [ ] Go/no-go recorded in `NOTES.md`: if marginal â†’ proceed with Wails v3 AND P3.9 (browser UI fallback) becomes an executed deliverable (B24), not a note.
 - [ ] Commit: `chore(app): record Wails v3.1.0 spike results`
 
-### P0.5 Windows suspended-launch proof (real Windows test)
+### Task 5: P0.5 Windows suspended-launch proof (real Windows test)
 
-**Spec:** §8, R8/R23; C1; **owns:** IMPL-01; **Review Focus:** RF4.
+**Spec:** Â§8, R8/R23; C1; **owns:** IMPL-01; **Review Focus:** RF4.
 
 **Files**
 - Create: `docs/probes/winlaunch/main.go` (`//go:build windows`), `docs/probes/winlaunch/main_test.go`, `docs/probes/winlaunch/helper/` (a child program that spawns a descendant immediately), `docs/probes/winlaunch/RESULTS.md`
@@ -536,13 +536,13 @@ Exit: proofs pass, legacy audit reviewed, Wails go/no-go recorded, Windows launc
 
 ---
 
-## Phase P1 — Core daemon + CLI
+## Phase P1 â€” Core daemon + CLI
 
 Exit: a custom-JAR instance can be created and driven from the CLI (T1/T22-adjacent); principal, reservation, supervision, recovery and safety-delete foundations are tested.
 
-### P1.1 Config + store skeleton (WAL, migrations, real backup timer)
+### Task 6: P1.1 Config + store skeleton (WAL, migrations, real backup timer)
 
-**Spec:** §17, R10/R20; B23; C6/H3.
+**Spec:** Â§17, R10/R20; B23; C6/H3.
 
 **Files**
 - Create: `internal/config/config.go`, `internal/store/store.go`, `internal/store/migrate.go`, `internal/store/backup.go`, `internal/store/migrations/0001_init.sql`
@@ -568,20 +568,20 @@ Exit: a custom-JAR instance can be created and driven from the CLI (T1/T22-adjac
   ```
 - [ ] Failing test `TestWALAndMigrations`: `PRAGMA journal_mode` = `wal`; `schema_migrations` max version = 1.
 - [ ] Implement `Open` with `SQLiteDSN` (`file:` URI + `_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)`), embedded migrations in a transaction; `Close` closes the pool.
-- [ ] Failing test `TestBackupVerifiesAndRetains`: 12 backups into a temp dir → each `BackupInfo` has `IntegrityOK`, a SHA-256 and a timestamp; retention keeps exactly `db_backup_retention` (10) newest; no `.tmp` leftovers; a read-only destination leaves no partial file.
+- [ ] Failing test `TestBackupVerifiesAndRetains`: 12 backups into a temp dir â†’ each `BackupInfo` has `IntegrityOK`, a SHA-256 and a timestamp; retention keeps exactly `db_backup_retention` (10) newest; no `.tmp` leftovers; a read-only destination leaves no partial file.
 - [ ] Implement `Backup`: `VACUUM INTO` a unique `.tmp` name `db-<UTC yyyymmddThhmmss>-<6hex>.sqlite`, run `PRAGMA integrity_check` on the copy, write a `.sha256` sidecar, then atomic rename into `destDir` (outside the DB files being replaced); prune oldest beyond retention.
-- [ ] Failing test `TestBackupTimerFires`: inject a backup hook, `StartBackupTimer(ctx, 20ms)`, observe ≥ 2 firings, cancel stops further firings. The timer is real functionality, not a stub.
-- [ ] Failing test `TestRestoreDropsSidecarsAndReopens`: corrupt `db.sqlite`, leave a stale `-wal`/`-shm` pair, restore a verified backup → sidecars removed, reopen, `IntegrityCheck` passes before any query is served; `Restore` errors unless the store is closed (quiesce contract documented on the method).
-- [ ] Failing test `TestMissingExistingDBRequiresRecovery` (IMPL-12 unit half): first `Open` creates the DB and a `db.initialized` marker; delete `db.sqlite` with the marker present → the next `Open` returns a needs-recovery error instead of silently creating an empty DB.
+- [ ] Failing test `TestBackupTimerFires`: inject a backup hook, `StartBackupTimer(ctx, 20ms)`, observe â‰¥ 2 firings, cancel stops further firings. The timer is real functionality, not a stub.
+- [ ] Failing test `TestRestoreDropsSidecarsAndReopens`: corrupt `db.sqlite`, leave a stale `-wal`/`-shm` pair, restore a verified backup â†’ sidecars removed, reopen, `IntegrityCheck` passes before any query is served; `Restore` errors unless the store is closed (quiesce contract documented on the method).
+- [ ] Failing test `TestMissingExistingDBRequiresRecovery` (IMPL-12 unit half): first `Open` creates the DB and a `db.initialized` marker; delete `db.sqlite` with the marker present â†’ the next `Open` returns a needs-recovery error instead of silently creating an empty DB.
 - [ ] Implement `Recover` priority: verified backup first, mirror salvage second (full behavior tested in P1.8).
-- [ ] Config: `Load` parses TOML (`github.com/BurntSushi/toml`, pinned at P1) with §17 defaults, unknown keys rejected; `TestConfigDefaults` asserts `DaemonPort == 24817`, `MaxConcurrentInstances == 3`, `DiskBudgetGB == 20`.
-- [ ] Failing test `TestPatchIsAtomicUnderConcurrentWriters`: two goroutines each `Patch` `MaxConcurrentInstances += 1` → final value 5, file always parseable. Implement `Save` (validate → write temp → fsync → rename) and `Patch` (file lock via `LockFileEx` on a lock file → read → mutate → validate → atomic write → unlock).
+- [ ] Config: `Load` parses TOML (`github.com/BurntSushi/toml`, pinned at P1) with Â§17 defaults, unknown keys rejected; `TestConfigDefaults` asserts `DaemonPort == 24817`, `MaxConcurrentInstances == 3`, `DiskBudgetGB == 20`.
+- [ ] Failing test `TestPatchIsAtomicUnderConcurrentWriters`: two goroutines each `Patch` `MaxConcurrentInstances += 1` â†’ final value 5, file always parseable. Implement `Save` (validate â†’ write temp â†’ fsync â†’ rename) and `Patch` (file lock via `LockFileEx` on a lock file â†’ read â†’ mutate â†’ validate â†’ atomic write â†’ unlock).
 - [ ] Run, expect pass: `go test ./internal/store ./internal/config`
 - [ ] Commit: `feat(store): add config patching and WAL SQLite store with verified backups`
 
-### P1.2 Credentials, sessions, Principal contract and auth middleware
+### Task 7: P1.2 Credentials, sessions, Principal contract and auth middleware
 
-**Spec:** §7, R4, R24; A5/A6/A7; C3/H4; **owns:** T23; supports IMPL-08 (credential half).
+**Spec:** Â§7, R4, R24; A5/A6/A7; C3/H4; **owns:** T23; supports IMPL-08 (credential half).
 
 **Files**
 - Create: `internal/daemon/auth/auth.go`, `internal/daemon/auth/principal.go`, `internal/daemon/auth/middleware.go`, `internal/daemon/sessions/sessions.go`, `internal/daemon/api/auth.go`, `internal/daemon/api/sessions.go`
@@ -611,7 +611,7 @@ Exit: a custom-JAR instance can be created and driven from the CLI (T1/T22-adjac
   ```
 - [ ] Run, expect fail: `go test ./internal/daemon/auth -run TestAgentTokenHashedAtRest`
 - [ ] Implement: credentials table `{id, class, allow_build, token_sha256, created_at, expires_at}`; token files written with the current-user ACL; first run creates `ui.token`/`cli.token` admin credentials.
-- [ ] Failing test `TestRevokeAndRotateInvalidateSessions`: register a session, revoke the credential → the session's next authenticated call fails and the session row is closed; rotate → old token fails, new token works, the registered session is closed. (IMPL-08 credential half.)
+- [ ] Failing test `TestRevokeAndRotateInvalidateSessions`: register a session, revoke the credential â†’ the session's next authenticated call fails and the session row is closed; rotate â†’ old token fails, new token works, the registered session is closed. (IMPL-08 credential half.)
 - [ ] Failing test `TestPrincipalContract`:
   ```go
   func TestPrincipalContract(t *testing.T) {
@@ -624,15 +624,15 @@ Exit: a custom-JAR instance can be created and driven from the CLI (T1/T22-adjac
   }
   ```
 - [ ] Implement `principal.go`: the single type and the single trusted setter/getter; `WithInternalPrincipal` is the only constructor of `Internal:true` and records a reason; nothing fabricates an admin `Credential`.
-- [ ] Middleware tests: `Host: evil.com` → 403; `Origin: http://evil.com` → 403; no bearer → 401 `UNAUTHORIZED`; agent on admin route → `FORBIDDEN_SCOPE`; the middleware puts the `Principal` into the request context and never accepts identity headers from the client.
+- [ ] Middleware tests: `Host: evil.com` â†’ 403; `Origin: http://evil.com` â†’ 403; no bearer â†’ 401 `UNAUTHORIZED`; agent on admin route â†’ `FORBIDDEN_SCOPE`; the middleware puts the `Principal` into the request context and never accepts identity headers from the client.
 - [ ] Sessions tests: `Register` lease = `session_lease_minutes` (10 default); `Touch` extends; `ExpireSweep` returns only expired; `Close` sets `closed_at`; owner = `agent:<credential>:<session-internal-id>`.
 - [ ] Document the security boundary in `auth.go` and the plan's Remaining risks: ACL-protected files protect against other OS users, not same-user processes; the MCP proxy receives only its own token file, never the admin token or data-root secrets.
 - [ ] Run, expect pass: `go test ./internal/daemon/auth ./internal/daemon/sessions`
 - [ ] Commit: `feat(daemon): add hashed credentials, authoritative sessions and the principal contract`
 
-### P1.3 Ports and slot allocation
+### Task 8: P1.3 Ports and slot allocation
 
-**Spec:** §10.5, R9/R14; H5; **owns:** RF5 (port claimed after bind test); contributes to RF2 (allocation race).
+**Spec:** Â§10.5, R9/R14; H5; **owns:** RF5 (port claimed after bind test); contributes to RF2 (allocation race).
 
 **Files**
 - Create: `internal/instance/ports.go`, `internal/instance/bind.go`, `internal/store/migrations/0003_ports.sql`
@@ -658,17 +658,17 @@ Exit: a custom-JAR instance can be created and driven from the CLI (T1/T22-adjac
   ```
 - [ ] Run, expect fail: `go test ./internal/instance -run TestSlotLayoutAndBounds`
 - [ ] Implement schema with a uniqueness constraint on **every** allocated port column: `ports(instance_id PRIMARY KEY, slot, game, devmcp, paperws, UNIQUE(slot), UNIQUE(game), UNIQUE(devmcp), UNIQUE(paperws))`; allocation inside the caller's transaction takes the lowest free slot 1..N-1; pool size documented as 8 total slots including slot 0 = 7 ephemeral (also surfaced in config and the UI).
-- [ ] Failing test `TestAllocateTxConcurrentConnections` (RF2): 8 goroutines, each with its **own** `sql.Open` connection and `BEGIN IMMEDIATE`, allocate a slot → exactly 7 succeed, 1 fails `PORT_UNAVAILABLE`, the ports table has 7 rows, no duplicate port values.
-- [ ] Failing test `TestReservationPersistsAcrossReopen`: allocate, close store, reopen → slot still reserved; only `ReleaseTx` (called on confirmed instance deletion) frees it.
-- [ ] Failing test `TestForeignClaimPerPort` (RF5): for each of game/devmcp/paperws, a foreign listener binds the allocated port after allocation → `OccupyStart` returns `PORT_UNAVAILABLE` naming that exact port; when Windows process info is available the error names the owner, otherwise it falls back to "port held by an unidentified process".
+- [ ] Failing test `TestAllocateTxConcurrentConnections` (RF2): 8 goroutines, each with its **own** `sql.Open` connection and `BEGIN IMMEDIATE`, allocate a slot â†’ exactly 7 succeed, 1 fails `PORT_UNAVAILABLE`, the ports table has 7 rows, no duplicate port values.
+- [ ] Failing test `TestReservationPersistsAcrossReopen`: allocate, close store, reopen â†’ slot still reserved; only `ReleaseTx` (called on confirmed instance deletion) frees it.
+- [ ] Failing test `TestForeignClaimPerPort` (RF5): for each of game/devmcp/paperws, a foreign listener binds the allocated port after allocation â†’ `OccupyStart` returns `PORT_UNAVAILABLE` naming that exact port; when Windows process info is available the error names the owner, otherwise it falls back to "port held by an unidentified process".
 - [ ] Implement `BindTest` as an exclusive loopback listen-then-close (advisory only; TOCTOU documented); `OccupyStart` re-bind-tests all three ports.
 - [ ] Failing test `TestReassignMovesAllThreePorts`: `ReassignGlobalTx` writes game, devmcp and paperws for slot 0 in one tx and frees the old slot.
 - [ ] Run, expect pass: `go test ./internal/instance -run 'TestSlot|TestAllocate|TestReservation|TestForeign|TestReassign'`
 - [ ] Commit: `feat(instance): add unique slot/port reservations with advisory bind tests`
 
-### P1.4 Supervisor on the winproc abstraction (Job Object, console, stop, orphan check)
+### Task 9: P1.4 Supervisor on the winproc abstraction (Job Object, console, stop, orphan check)
 
-**Spec:** §8, R8/R23; C1; **owns:** T19, T20; **Review Focus:** RF4.
+**Spec:** Â§8, R8/R23; C1; **owns:** T19, T20; **Review Focus:** RF4.
 
 **Files**
 - Create: `internal/instance/winproc/proc.go`, `internal/instance/winproc/launch_windows.go`, `internal/instance/winproc/job_windows.go`, `internal/instance/supervisor.go`, `internal/instance/orphan.go`
@@ -691,18 +691,18 @@ Exit: a custom-JAR instance can be created and driven from the CLI (T1/T22-adjac
       if _, err := os.Stat(descendantMarker); err != nil { t.Fatal("helper must have spawned its descendant before this check") }
   }
   ```
-- [ ] Failing test (T19) `TestDaemonStopLeavesEmptyJob`: start a tree with a child, `StopGraceful` → `JobPIDs` empty after `TerminateJobObject`, no descendant survives.
+- [ ] Failing test (T19) `TestDaemonStopLeavesEmptyJob`: start a tree with a child, `StopGraceful` â†’ `JobPIDs` empty after `TerminateJobObject`, no descendant survives.
 - [ ] Failing test `TestConsoleRoundTrip`: `ConsoleWrite` sends `stop` to a fake server that echoes to stdout; the line appears in the captured stream.
-- [ ] Failing test `TestBreakawayCannotEscape`: helper calls `CreateProcess` with `CREATE_BREAKAWAY_FROM_JOB` → the job has no `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, the spawn fails `ERROR_ACCESS_DENIED`, and no process from the tree is outside `JobPIDs`.
+- [ ] Failing test `TestBreakawayCannotEscape`: helper calls `CreateProcess` with `CREATE_BREAKAWAY_FROM_JOB` â†’ the job has no `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, the spawn fails `ERROR_ACCESS_DENIED`, and no process from the tree is outside `JobPIDs`.
 - [ ] Implement `winproc.Launch`: `CreateProcessW` with `CREATE_SUSPENDED|CREATE_UNICODE_ENVIRONMENT`, `STARTUPINFOEX` with an explicit `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (only stdin/stdout/stderr inherited), job with `KILL_ON_JOB_CLOSE` and without `BREAKAWAY_OK`, `AssignProcessToJobObject`, `ResumeThread(pi.Thread)`, `CloseHandle(pi.Thread)`, retain process + job handles. Any failure: terminate the child, close handles, return an error (fail closed).
-- [ ] Implement `Supervisor.StopGraceful`: console `stop` → `WaitExit(timeout)` → `TerminateJobObject` → verify empty via `QueryInformationJobObject(JobObjectBasicProcessIdList)`.
-- [ ] Failing test (T20) `orphan_test.go`: PID exists but creation time differs → not ORPHANED; full evidence (PID + exe + creation time + cmdline containing the instance jar) → ORPHANED; never auto-killed/adopted.
+- [ ] Implement `Supervisor.StopGraceful`: console `stop` â†’ `WaitExit(timeout)` â†’ `TerminateJobObject` â†’ verify empty via `QueryInformationJobObject(JobObjectBasicProcessIdList)`.
+- [ ] Failing test (T20) `orphan_test.go`: PID exists but creation time differs â†’ not ORPHANED; full evidence (PID + exe + creation time + cmdline containing the instance jar) â†’ ORPHANED; never auto-killed/adopted.
 - [ ] Run, expect pass: `go test ./internal/instance/... -run 'TestImmediate|TestDaemonStop|TestConsole|TestBreakaway|TestOrphan'`
 - [ ] Commit: `feat(instance): supervise processes through suspended Job Object launches`
 
-### P1.5 Lifecycle, operations, atomic create reservation, destroy intent
+### Task 10: P1.5 Lifecycle, operations, atomic create reservation, destroy intent
 
-**Spec:** §10.2, §6.2, R8/R14; B5; C3/C4/H6; **owns:** IMPL-03, IMPL-04, IMPL-05, IMPL-06, IMPL-07, IMPL-14, IMPL-15.
+**Spec:** Â§10.2, Â§6.2, R8/R14; B5; C3/C4/H6; **owns:** IMPL-03, IMPL-04, IMPL-05, IMPL-06, IMPL-07, IMPL-14, IMPL-15.
 
 **Files**
 - Create: `internal/instance/state.go`, `internal/instance/lifecycle.go`, `internal/instance/reservation.go`, `internal/daemon/ops/operations.go`, `internal/daemon/api/instances.go`, `internal/daemon/api/lifecycle.go`, `internal/daemon/api/operations.go`
@@ -714,7 +714,7 @@ Exit: a custom-JAR instance can be created and driven from the CLI (T1/T22-adjac
 - Consumes: `Open`, `AllocateTx`, `OccupyStart`, `Supervisor.Start`, `PrincipalFrom`.
 
 **Steps**
-- [ ] Failing test `TestTransitionTable` incl. destroy intent (a destroy from READY must stop the process first; there is no READY → CLEANUP shortcut):
+- [ ] Failing test `TestTransitionTable` incl. destroy intent (a destroy from READY must stop the process first; there is no READY â†’ CLEANUP shortcut):
   ```go
   cases := []struct{ from State; ev Event; to State; ok bool }{
       {STOPPED, EvStart, STARTING, true},
@@ -731,21 +731,21 @@ Exit: a custom-JAR instance can be created and driven from the CLI (T1/T22-adjac
   }
   ```
 - [ ] Implement `operations` table `{id, kind, instance_id, state, progress, error_json, desired_terminal_action}`; one mutating op per instance via a partial unique index; `Poll` returns the persisted row.
-- [ ] Failing test (IMPL-14) `TestDestroyIntentSurvivesCrash`: destroy a READY instance, simulate a daemon crash during STOPPING, restart → the persisted intent resumes STOPPED → CLEANUP → DELETED; a cleanup error ends in CLEANUP_FAILED with a report, never a silent STOPPED orphan.
-- [ ] Failing test (IMPL-15) `TestRestartNeverRunsSessionCleanup`: restart an immediate-policy temp instance → exactly one operation, zero cleanup rows, world files still present.
-- [ ] Failing test (IMPL-03) `TestReserveCreateTxEnforcesGlobalRAM`: RAM budget 2048 MB (one instance = 1024 heap + 512 non-heap + 256 daemon = 1792) → two concurrent creates: exactly one succeeds, the other `QUOTA_EXCEEDED`; Σ(heap+nonheap)+reserve never exceeds the budget.
-- [ ] Failing test (IMPL-04) `TestReserveCreateTxEnforcesDiskAndSlots`: disk budget fits one instance → two concurrent creates: at most one; the loser leaves no reservation and no port row.
+- [ ] Failing test (IMPL-14) `TestDestroyIntentSurvivesCrash`: destroy a READY instance, simulate a daemon crash during STOPPING, restart â†’ the persisted intent resumes STOPPED â†’ CLEANUP â†’ DELETED; a cleanup error ends in CLEANUP_FAILED with a report, never a silent STOPPED orphan.
+- [ ] Failing test (IMPL-15) `TestRestartNeverRunsSessionCleanup`: restart an immediate-policy temp instance â†’ exactly one operation, zero cleanup rows, world files still present.
+- [ ] Failing test (IMPL-03) `TestReserveCreateTxEnforcesGlobalRAM`: RAM budget 2048 MB (one instance = 1024 heap + 512 non-heap + 256 daemon = 1792) â†’ two concurrent creates: exactly one succeeds, the other `QUOTA_EXCEEDED`; Î£(heap+nonheap)+reserve never exceeds the budget.
+- [ ] Failing test (IMPL-04) `TestReserveCreateTxEnforcesDiskAndSlots`: disk budget fits one instance â†’ two concurrent creates: at most one; the loser leaves no reservation and no port row.
 - [ ] Implement `ReserveCreateTx`: inside one `BEGIN IMMEDIATE` it counts active instances, queued/running create operations, held reservations, requested heap + non-heap, disk estimates, `max_concurrent_instances`, and the RAM/disk thresholds; then inserts the instance row, the slot via `AllocateTx` (same tx), the operation row and the reservation row together. `autostart=false` reserves slot+disk but not running-process RAM; `RecheckStartTx` re-checks RAM and ports inside the start operation.
-- [ ] Failing test `TestReleaseReservationIdempotent`: release after a failed create, then release again → nil error, no double free, the slot is reusable.
+- [ ] Failing test `TestReleaseReservationIdempotent`: release after a failed create, then release again â†’ nil error, no double free, the slot is reusable.
 - [ ] Failing test `TestServiceAuthorization` (admin, agent-own, agent-other, revoked, missing): agent-other gets `FORBIDDEN_OWNER` shaped exactly like `NOT_FOUND` (no existence leak); missing principal `FORBIDDEN`; revoked `UNAUTHORIZED`.
 - [ ] Failing test (IMPL-05, IMPL-06) `TestAgentCannotEscalateAtServiceLayer`: direct service calls with `Category: persistent`, `Migration: true`, `Owner: "user"`, or a foreign credential/session are rejected `FORBIDDEN_SCOPE` (never silently ignored).
 - [ ] Failing test (IMPL-07) `TestAgentCannotReadOthersOperation`: polling another owner's operation returns `FORBIDDEN_OWNER` with no `Operation` payload.
 - [ ] Run, expect pass: `go test ./internal/instance -run 'TestTransition|TestOneMutating|TestDestroyIntent|TestRestartNever|TestReserve|TestRelease|TestServiceAuth|TestAgentCannot'`
 - [ ] Commit: `feat(instance): add lifecycle with atomic reservations and durable destroy intent`
 
-### P1.6 Session sweeper + cleanup policies (stop ≠ cleanup)
+### Task 11: P1.6 Session sweeper + cleanup policies (stop â‰  cleanup)
 
-**Spec:** §10.6, R19/R27, design R29 (revision-4 reconciliation); **owns:** T4, T13, T14, T24, IMPL-08 (cleanup half), IMPL-16.
+**Spec:** Â§10.6, R19/R27, design R29 (revision-4 reconciliation); **owns:** T4, T13, T14, T24, IMPL-08 (cleanup half), IMPL-16.
 
 **Files**
 - Create: `internal/daemon/sessions/sweeper.go`, `internal/instance/cleanup.go`
@@ -757,21 +757,21 @@ Exit: a custom-JAR instance can be created and driven from the CLI (T1/T22-adjac
 
 **Steps**
 - [ ] Failing test `TestDefaultPoliciesByCategory` (design R29): agent temp default `timeout` (TTL 8 h / idle 30 min), admin temp default `preserve-manual`, persistent carries no automatic policy.
-- [ ] Failing test (T13) `TestStopNeverDeletes`: stop an immediate-policy temp instance → world files remain; start again succeeds; files remain.
+- [ ] Failing test (T13) `TestStopNeverDeletes`: stop an immediate-policy temp instance â†’ world files remain; start again succeeds; files remain.
 - [ ] Failing test (T4, T14) `TestSessionExpiryAppliesPolicy` / `TestSessionEndDefersWhilePlayersOnline`: player count via an injected `Players func(instanceID string) (int, error)`; destroy deferred until 0.
-- [ ] Failing test (IMPL-16) `TestEveryPolicyHasAnExactOutcome`: with an injected clock, session expiry for `immediate` (destroy), `timeout` (destroy at idle/TTL), `preserve-on-failure` (keep FAILED), `preserve-manual` (keep) → exact documented outcome per policy.
-- [ ] Failing test (IMPL-08) `TestCloseExpiryAndRevocationDestroyOnce`: three immediate-policy temp instances ended by explicit close, lease expiry and credential revocation → each destroyed exactly once (cleanup count 1), never twice.
+- [ ] Failing test (IMPL-16) `TestEveryPolicyHasAnExactOutcome`: with an injected clock, session expiry for `immediate` (destroy), `timeout` (destroy at idle/TTL), `preserve-on-failure` (keep FAILED), `preserve-manual` (keep) â†’ exact documented outcome per policy.
+- [ ] Failing test (IMPL-08) `TestCloseExpiryAndRevocationDestroyOnce`: three immediate-policy temp instances ended by explicit close, lease expiry and credential revocation â†’ each destroyed exactly once (cleanup count 1), never twice.
 - [ ] Failing test (T24) `TestPlayersUnknownDefersCleanup`: `ObservePlayers` returns an error when the count cannot be determined; `ApplyForSession` must defer, never treat it as 0.
 - [ ] Failing test (T24) `TestJoinLeaveLogLinesDrivePresence`: append `Steve joined the game` / `Steve left the game` to the instance log; the log signal plus the periodic `list` cross-check decide presence; disagreement or unreadable `list` defers.
-- [ ] Failing test `TestServerCrashedWhileWaitingForPlayers`: process confirmed dead → count is 0 and cleanup proceeds; if the process is alive but the count query errors → defer.
-- [ ] Failing test `TestCleanupIdempotentAcrossRestart`: crash during CLEANUP, restart → resumes once, files deleted once, retry after CLEANUP_FAILED succeeds.
-- [ ] Implement: sweeper expiry → policy; `ObservePlayers` = log join/leave lines for RUNNING instances cross-checked with the console `list` poll (`idle_player_poll_seconds`); recheck every `cleanup_player_recheck_seconds`; idle resets only on console exec or player presence, never log reads or lease activity.
+- [ ] Failing test `TestServerCrashedWhileWaitingForPlayers`: process confirmed dead â†’ count is 0 and cleanup proceeds; if the process is alive but the count query errors â†’ defer.
+- [ ] Failing test `TestCleanupIdempotentAcrossRestart`: crash during CLEANUP, restart â†’ resumes once, files deleted once, retry after CLEANUP_FAILED succeeds.
+- [ ] Implement: sweeper expiry â†’ policy; `ObservePlayers` = log join/leave lines for RUNNING instances cross-checked with the console `list` poll (`idle_player_poll_seconds`); recheck every `cleanup_player_recheck_seconds`; idle resets only on console exec or player presence, never log reads or lease activity.
 - [ ] Run, expect pass: `go test ./internal/instance -run 'TestDefaultPolicies|TestStopNever|TestSession|TestEveryPolicy|TestCloseExpiry|TestPlayersUnknown|TestJoinLeave|TestServerCrashed|TestCleanupIdempotent' ; go test ./internal/daemon/sessions`
 - [ ] Commit: `feat(daemon): apply every cleanup policy on session end with player-safe deferral`
 
-### P1.7 Daemon HTTP API (all owned routes), WS ticket auth, events, bounded limits, CLI modes
+### Task 12: P1.7 Daemon HTTP API (all owned routes), WS ticket auth, events, bounded limits, CLI modes
 
-**Spec:** §6.1, §16.2, §7, R9; C5/H23; **owns:** T11, IMPL-10; RF3 (oversized log line).
+**Spec:** Â§6.1, Â§16.2, Â§7, R9; C5/H23; **owns:** T11, IMPL-10; RF3 (oversized log line).
 
 **Files**
 - Create: `internal/daemon/api/server.go`, `routes.go`, `system.go`, `console.go`, `logs.go`, `activity.go`, `settings.go`, `files.go`, `internal/daemon/ws/console.go`, `ws/events.go`, `ws/ticket.go`
@@ -800,7 +800,7 @@ Exit: a custom-JAR instance can be created and driven from the CLI (T1/T22-adjac
       if strings.Contains(d.LastWSURL(), "token") { t.Fatal("credentials must never be in the URL") }
   }
   ```
-- [ ] Implement WS auth: `POST /ws-ticket {scope}` over authenticated HTTP → `{ticket, scope, expires_at}` (60 s, one-time); the client connects and sends `{"type":"auth","ticket":"..."}` as the first frame within 5 s or the server closes; no bearer token or ticket in the query string.
+- [ ] Implement WS auth: `POST /ws-ticket {scope}` over authenticated HTTP â†’ `{ticket, scope, expires_at}` (60 s, one-time); the client connects and sends `{"type":"auth","ticket":"..."}` as the first frame within 5 s or the server closes; no bearer token or ticket in the query string.
 - [ ] Failing test `TestOriginPolicyPerRuntime`:
   ```go
   cases := []struct{ origin string; ok bool }{
@@ -814,16 +814,16 @@ Exit: a custom-JAR instance can be created and driven from the CLI (T1/T22-adjac
   Host must always be `127.0.0.1:<daemon_port>` (or `localhost:<daemon_port>`); implement the table with the Wails runtime values marked VERIFY-AT-P3.
 - [ ] Failing test (IMPL-10) `TestEventsCursorReplayAndResync`: reconnect with `?cursor=` replays missed events; a cursor older than retention yields one `{type:"resync"}` frame and requires a full state fetch.
 - [ ] Failing test `TestSlowConsumerDroppedNotBuffered`: a non-reading consumer is disconnected with `resync_required` after the bounded buffer fills; daemon memory stays bounded for `/events` and console streams.
-- [ ] Failing test `TestRequestLimits`: request body over the max → 413; console command over 4 KiB → 400; WS frame over the max → closed; log reads bounded (`limit` default 200, max 2000).
-- [ ] Failing test (RF3) `TestOversizedLogLineBounded`: one 10 MB line in `latest.log` → `GET /logs?limit=200` returns < 1 MB with a truncation marker without allocating the full line.
+- [ ] Failing test `TestRequestLimits`: request body over the max â†’ 413; console command over 4 KiB â†’ 400; WS frame over the max â†’ closed; log reads bounded (`limit` default 200, max 2000).
+- [ ] Failing test (RF3) `TestOversizedLogLineBounded`: one 10 MB line in `latest.log` â†’ `GET /logs?limit=200` returns < 1 MB with a truncation marker without allocating the full line.
 - [ ] HTTP-layer permission tests for every P1.7 route class: admin, agent-own, agent-other, revoked, missing principal (mirrors the service matrix).
 - [ ] CLI modes: `daemon run|start|stop|status`; `server create|list|start|stop|restart|logs|console|destroy`; `auth create-agent|revoke|rotate`; `eula show` (`accept` wired in P2.4). Test each against a test daemon.
 - [ ] Run, expect pass: `go test ./internal/daemon/api ./cmd/mctest`
 - [ ] Commit: `feat(daemon): serve the v1 loopback API with ticket-based WS auth and bounded streams`
 
-### P1.8 Startup reconciliation, backup-based recovery and the RECOVERED gate
+### Task 13: P1.8 Startup reconciliation, backup-based recovery and the RECOVERED gate
 
-**Spec:** §8 crash recovery, §17 recovery, R20; C6; **owns:** T7, T15, IMPL-11, IMPL-12, IMPL-13; **Review Focus:** RF1.
+**Spec:** Â§8 crash recovery, Â§17 recovery, R20; C6; **owns:** T7, T15, IMPL-11, IMPL-12, IMPL-13; **Review Focus:** RF1.
 
 **Files**
 - Create: `internal/daemon/recovery.go`, `internal/daemon/api/recovery.go`
@@ -835,19 +835,19 @@ Exit: a custom-JAR instance can be created and driven from the CLI (T1/T22-adjac
 
 **Steps**
 - [ ] Failing test (T15, IMPL-11) `TestCorruptDBRestoresBackupAndBlocksStart`: the backup comes from the **timer path** (`RunBackupTimerOnce`), then the DB is corrupted; restart restores the verified backup, invalidates all sessions, and blocks `start` with `RECOVERY_UNCONFIRMED` until admin confirmation.
-- [ ] Failing test (IMPL-12) `TestMissingExistingDBDoesNotBecomeFirstRun`: DB deleted with the initialized marker present and no valid backup → `RECOVERED_REBUILD` (from mirrors), never a silent empty DB.
-- [ ] Failing test (IMPL-13) `TestRecoveredOccupiedPortBlocksStart`: after recovery, a foreign listener holds the instance port → start returns `PORT_UNAVAILABLE`, and the exact port+instance appear in the recovery report; `POST /recovery/confirm` refuses (or leaves the instance blocked) while a conflict is unresolved.
-- [ ] Failing test `TestRecoveryMatrix`: no backup at all → RECOVERED_REBUILD; invalid backup (fails integrity) → next valid or rebuild; stale mirror (DB wins for agreeing rows, mirror-only re-added); missing instance directory reported; stale `-wal`/`-shm` removed during restore; incomplete WAL state does not serve queries before the integrity check.
+- [ ] Failing test (IMPL-12) `TestMissingExistingDBDoesNotBecomeFirstRun`: DB deleted with the initialized marker present and no valid backup â†’ `RECOVERED_REBUILD` (from mirrors), never a silent empty DB.
+- [ ] Failing test (IMPL-13) `TestRecoveredOccupiedPortBlocksStart`: after recovery, a foreign listener holds the instance port â†’ start returns `PORT_UNAVAILABLE`, and the exact port+instance appear in the recovery report; `POST /recovery/confirm` refuses (or leaves the instance blocked) while a conflict is unresolved.
+- [ ] Failing test `TestRecoveryMatrix`: no backup at all â†’ RECOVERED_REBUILD; invalid backup (fails integrity) â†’ next valid or rebuild; stale mirror (DB wins for agreeing rows, mirror-only re-added); missing instance directory reported; stale `-wal`/`-shm` removed during restore; incomplete WAL state does not serve queries before the integrity check.
 - [ ] Salvage semantics: instances from mirrors + dir scan; ports re-derived and re-bind-tested with collisions reported per instance; missing baseline/artifact references listed; lost sessions are invalidated and each agent temp instance's cleanup policy is applied (player-deferred).
 - [ ] Implement a durable recovery report (`recovery-report-<timestamp>.json` in the data root + a DB row) and expose `Mode` (`RECOVERED` vs `RECOVERED_REBUILD`) through `GET /recovery`; the UI dialog shows the difference.
-- [ ] Failing test (T7) `TestDeadReadyBecomesFailed`: dead READY instance → FAILED with reason `daemon_restarted`.
-- [ ] Also RF1: interrupted operation → failed with diagnostics; interrupted PROVISIONING dir flagged; interrupted CLEANUP → CLEANUP_FAILED; interrupted destroy intent resumes (P1.5).
+- [ ] Failing test (T7) `TestDeadReadyBecomesFailed`: dead READY instance â†’ FAILED with reason `daemon_restarted`.
+- [ ] Also RF1: interrupted operation â†’ failed with diagnostics; interrupted PROVISIONING dir flagged; interrupted CLEANUP â†’ CLEANUP_FAILED; interrupted destroy intent resumes (P1.5).
 - [ ] Run, expect pass: `go test ./internal/daemon -run 'TestCorruptDB|TestMissingExisting|TestRecovered|TestRecoveryMatrix|TestDeadReady'`
 - [ ] Commit: `feat(daemon): reconcile state at startup with verified backups and a RECOVERED gate`
 
-### P1.9 Windows-safe recursive deletion
+### Task 14: P1.9 Windows-safe recursive deletion
 
-**Spec:** §17 destructive FS safety, R28; H19.
+**Spec:** Â§17 destructive FS safety, R28; H19.
 
 **Files**
 - Create: `internal/fsutil/safedelete.go`
@@ -859,16 +859,16 @@ Exit: a custom-JAR instance can be created and driven from the CLI (T1/T22-adjac
 
 **Steps**
 - [ ] Failing tests (all named in H19):
-  - `TestRefusesTargetEqualsRoot` → `PATH_ESCAPE`.
-  - `TestSiblingPrefixRefused`: root `…\server`, target `…\server-old` → refused.
-  - `TestDriveMismatchRefused`: root `C:\Tools`, target `D:\…` → refused.
+  - `TestRefusesTargetEqualsRoot` â†’ `PATH_ESCAPE`.
+  - `TestSiblingPrefixRefused`: root `â€¦\server`, target `â€¦\server-old` â†’ refused.
+  - `TestDriveMismatchRefused`: root `C:\Tools`, target `D:\â€¦` â†’ refused.
   - `TestUNCPaths`: `\\host\share\root` vs a target outside/inside; component-aware, not string prefix.
-  - `TestParentJunctionResolved`: root reached through a junction → canonical comparison.
+  - `TestParentJunctionResolved`: root reached through a junction â†’ canonical comparison.
   - `TestNestedJunctionNotTraversed`: junction inside the target is unlinked, its target intact.
   - `TestJunctionSwappedBetweenCheckAndDelete`: a hook swaps a child dir for a junction after the preflight; the junction target must survive and the operation must error or skip safely (never follow).
   - `TestInaccessibleChildFails`: error reported, no silent skip.
   - `TestPartialFailureReportsProgress`: error lists what was deleted and what remains.
-  - `TestOldServerDeletionUnderTrustedParent`: `SafeDeleteTree(C:\Tools, C:\Tools\global-test-server-26.3)` (run against a temp mirror) deletes the target and leaves a sibling `…-old` prefix dir.
+  - `TestOldServerDeletionUnderTrustedParent`: `SafeDeleteTree(C:\Tools, C:\Tools\global-test-server-26.3)` (run against a temp mirror) deletes the target and leaves a sibling `â€¦-old` prefix dir.
 - [ ] Run, expect fail: `go test ./internal/fsutil -run TestRefusesTargetEqualsRoot`
 - [ ] Implement: canonicalize and compare by path components (case-insensitive on Windows, volume-aware); reject target == root; traverse without following reparse points (`Lstat` + open with `FILE_FLAG_OPEN_REPARSE_POINT`), **revalidate each entry immediately before deleting it** (no preflight-then-blind-recursive-delete); delete children bottom-up; unlink reparse entries themselves; return a structured error on partial failure.
 - [ ] Run, expect pass: `go test ./internal/fsutil`
@@ -876,13 +876,13 @@ Exit: a custom-JAR instance can be created and driven from the CLI (T1/T22-adjac
 
 ---
 
-## Phase P2 — Provisioning
+## Phase P2 â€” Provisioning
 
 Exit: Paper and Leaf instances created end-to-end.
 
-### P2.1 FillV3 provider, hardened downloads, sha256 cache, channel policy
+### Task 15: P2.1 FillV3 provider, hardened downloads, sha256 cache, channel policy
 
-**Spec:** §9.1, §17; A10; H8; RF5 (Fill 404).
+**Spec:** Â§9.1, Â§17; A10; H8; RF5 (Fill 404).
 
 **Files**
 - Create: `internal/provision/fillv3.go`, `internal/provision/channel.go`, `internal/provision/cache.go`, `internal/provision/download.go`, `internal/fsutil/zip.go`
@@ -893,23 +893,23 @@ Exit: Paper and Leaf instances created end-to-end.
 - Consumes: `Config` (base URLs, user agent contact).
 
 **Steps**
-- [ ] Failing test (httptest fake from P0.3 shapes) `TestDownloadVerifiesSHA256AndSize`: wrong sha → `CHECKSUM_MISMATCH`; correct → cache path `cache\jars\<sha256>.jar`.
+- [ ] Failing test (httptest fake from P0.3 shapes) `TestDownloadVerifiesSHA256AndSize`: wrong sha â†’ `CHECKSUM_MISMATCH`; correct â†’ cache path `cache\jars\<sha256>.jar`.
 - [ ] Failing test `TestDownloadIsAtomic`: wrong checksum leaves **no** final file and removes the `.part`; a successful verify is the only path that renames.
 - [ ] Failing test `TestHTTPSOnlyAndRedirectPolicy`: `http://` source rejected; a redirect to a non-allowlisted host rejected; same-host redirect allowed; `AllowedHosts` from config.
-- [ ] Failing test `TestDownloadTimeoutsAndMaxBytes`: slow server → context deadline, partial cleaned; oversized stream → error at `MaxBytes`, partial cleaned.
-- [ ] Failing test `TestRetriesBounded`: 429 twice then 200 → success with bounded backoff; 404 → no retry; attempts never exceed `MaxRetries`.
-- [ ] Failing test `TestDiskPreflightBeforeWrite`: destination volume below the expected size → fail before creating the `.part`.
-- [ ] Failing test `TestExtractZipRejectsUnsafeEntries`: `../escape` rejected; absolute path rejected; symlink entry rejected; expanded size over `MaxExpandedBytes` rejected; entry over `MaxEntryBytes` rejected; encrypted entry → explicit error; nested jar extracted as a plain file, never recursed into.
+- [ ] Failing test `TestDownloadTimeoutsAndMaxBytes`: slow server â†’ context deadline, partial cleaned; oversized stream â†’ error at `MaxBytes`, partial cleaned.
+- [ ] Failing test `TestRetriesBounded`: 429 twice then 200 â†’ success with bounded backoff; 404 â†’ no retry; attempts never exceed `MaxRetries`.
+- [ ] Failing test `TestDiskPreflightBeforeWrite`: destination volume below the expected size â†’ fail before creating the `.part`.
+- [ ] Failing test `TestExtractZipRejectsUnsafeEntries`: `../escape` rejected; absolute path rejected; symlink entry rejected; expanded size over `MaxExpandedBytes` rejected; entry over `MaxEntryBytes` rejected; encrypted entry â†’ explicit error; nested jar extracted as a plain file, never recursed into.
 - [ ] Implement `DownloadFile`: HTTPS-only, host allowlist + redirect callback, timeouts (connect/header/overall), streamed `.part`, sha256+size check by the caller, atomic rename, bounded retries with backoff, cleanup on every error path; `ExtractZip` with traversal/link/limit checks.
-- [ ] Failing test `TestChannelPolicy`: stable present → chosen; only alpha → latest + warning; explicit alpha allowed with warning; the fake server receives **no** request to `/builds/latest`.
-- [ ] Failing test `TestFill404IsCleanError` (RF5): a version that does not exist → `PROVISIONING_FAILED`, no panic, recorded as a 404 in diagnostics.
+- [ ] Failing test `TestChannelPolicy`: stable present â†’ chosen; only alpha â†’ latest + warning; explicit alpha allowed with warning; the fake server receives **no** request to `/builds/latest`.
+- [ ] Failing test `TestFill404IsCleanError` (RF5): a version that does not exist â†’ `PROVISIONING_FAILED`, no panic, recorded as a 404 in diagnostics.
 - [ ] Implement the provider: configured UA, parse `downloads."server:default".{name,url,checksums.sha256,size}`, URL verbatim, build ids never synthesised.
 - [ ] Run, expect pass: `go test ./internal/provision -run 'TestDownload|TestHTTPS|TestRetries|TestDisk|TestChannel|TestFill404' ; go test ./internal/fsutil -run TestExtractZip`
 - [ ] Commit: `feat(provision): add Fill v3 provider with hardened verified downloads`
 
-### P2.2 Java manager
+### Task 16: P2.2 Java manager
 
-**Spec:** §9.3; B11; H8; H23 (`java` CLI).
+**Spec:** Â§9.3; B11; H8; H23 (`java` CLI).
 
 **Files**
 - Create: `internal/provision/java.go`, `internal/daemon/api/java.go`, `cmd/mctest/java.go`
@@ -920,18 +920,18 @@ Exit: Paper and Leaf instances created end-to-end.
 - Consumes: `Config.JavaSearchPaths`, `DownloadFile`, `ExtractZip`.
 
 **Steps**
-- [ ] Failing test `TestDetectToolsJavaNeverRedownloads`: fake `zulu25` and `jdk-21` under a temp dir → two runtimes detected, installer never called.
-- [ ] Failing test `TestResolvePrefersHighestGE`: 21+25 registered → `Resolve(21)` = 25, `Resolve(25)` = 25, `Resolve(26)` = `JAVA_MISSING`.
-- [ ] Failing test `TestInstallUsesVerifiedArchive`: Adoptium API checksum mismatch → nothing extracted into `cache\java\`; success extracts under a temp dir and renames atomically.
+- [ ] Failing test `TestDetectToolsJavaNeverRedownloads`: fake `zulu25` and `jdk-21` under a temp dir â†’ two runtimes detected, installer never called.
+- [ ] Failing test `TestResolvePrefersHighestGE`: 21+25 registered â†’ `Resolve(21)` = 25, `Resolve(25)` = 25, `Resolve(26)` = `JAVA_MISSING`.
+- [ ] Failing test `TestInstallUsesVerifiedArchive`: Adoptium API checksum mismatch â†’ nothing extracted into `cache\java\`; success extracts under a temp dir and renames atomically.
 - [ ] Implement: read the `release` file (`JAVA_VERSION`, `IMPLEMENTOR`); Adoptium `GET /v3/assets/latest/{major}/hotspot?architecture=x64&image_type=jdk&os=windows&vendor=eclipse`; verify the API checksum via `DownloadFile`; disk budget preflight.
 - [ ] Real-host detect test (`//go:build windows`, skip if `C:\Tools\Java` missing): expects Zulu 25 and Temurin 21 registered.
 - [ ] Wire CLI `java list|install` and `GET /java`, `POST /java/install` (admin only).
 - [ ] Run, expect pass: `go test ./internal/provision -run 'TestDetectToolsJava|TestResolve|TestInstallUses'`
 - [ ] Commit: `feat(provision): detect local JDKs and install verified Adoptium runtimes`
 
-### P2.3 Plugin catalog seed, named-set resolution, multi-release bytecode check
+### Task 17: P2.3 Plugin catalog seed, named-set resolution, multi-release bytecode check
 
-**Spec:** §12.1, §9.3 bytecode floor, R5/R15; H9/H10; **owns:** T6, IMPL-17, IMPL-18; RF3 (jars).
+**Spec:** Â§12.1, Â§9.3 bytecode floor, R5/R15; H9/H10; **owns:** T6, IMPL-17, IMPL-18; RF3 (jars).
 
 **Files**
 - Create: `internal/provision/catalog.go`, `internal/provision/bytecode.go`, `internal/store/migrations/0005_catalog.sql`
@@ -942,23 +942,23 @@ Exit: Paper and Leaf instances created end-to-end.
 - Consumes: `Open`, `FillV3.Download` (verify-on-first-use).
 
 **Steps**
-- [ ] Seed the complete initial catalog (`0005_catalog.sql`): every bridge/utility/project jar named in §12.1 with `{name, version, source_url, sha256, plugin_set, compatibility evidence}`. Upstream URL/sha256 unknown entries are inserted as UNVERIFIED with an explicit `VERIFY-IN-P2` note and are never enabled by default; P2 verifies each URL and fills the sha256 before any set includes it. Entries with evidence (Craftwire 26.2/26.3) are VERIFIED with source+date.
-- [ ] Failing test `TestResolveSetCompatibility` (T6): UNVERIFIED excluded from defaults; explicit include allowed with a warning; explicit INCOMPATIBLE → `INCOMPATIBLE_PLUGIN`; VERIFIED included.
+- [ ] Seed the complete initial catalog (`0005_catalog.sql`): every bridge/utility/project jar named in Â§12.1 with `{name, version, source_url, sha256, plugin_set, compatibility evidence}`. Upstream URL/sha256 unknown entries are inserted as UNVERIFIED with an explicit `VERIFY-IN-P2` note and are never enabled by default; P2 verifies each URL and fills the sha256 before any set includes it. Entries with evidence (Craftwire 26.2/26.3) are VERIFIED with source+date.
+- [ ] Failing test `TestResolveSetCompatibility` (T6): UNVERIFIED excluded from defaults; explicit include allowed with a warning; explicit INCOMPATIBLE â†’ `INCOMPATIBLE_PLUGIN`; VERIFIED included.
 - [ ] Failing test `TestNamedSetsAreActuallyPassed` (H9): `ResolveSet("26.4", []string{"bridges"}, nil, nil)` resolves only bridge-set entries; `include` adds and `exclude` removes; an explicit INCOMPATIBLE via `include` errors.
-- [ ] Failing test `TestChecksumChangeInvalidatesVerification` (IMPL-18): change an entry's sha256 → `verified_at` cleared and compatibility reset to UNVERIFIED; install of the old content is refused.
-- [ ] Failing test `TestDuplicateAndConflictRejected`: duplicate plugin names or two default versions of the same plugin → `ValidateSeed` fails with the entries named.
+- [ ] Failing test `TestChecksumChangeInvalidatesVerification` (IMPL-18): change an entry's sha256 â†’ `verified_at` cleared and compatibility reset to UNVERIFIED; install of the old content is refused.
+- [ ] Failing test `TestDuplicateAndConflictRejected`: duplicate plugin names or two default versions of the same plugin â†’ `ValidateSeed` fails with the entries named.
 - [ ] Failing test `TestDependRequiredSoftdependOptional`: resolution pulls `depend` transitively and never auto-includes a `softdepend`.
-- [ ] Failing test `TestMetadataErrorsAreExplicit`: missing `plugin.yml` name/version → `INCOMPATIBLE_PLUGIN` with the reason, never skipped silently.
-- [ ] Failing test (IMPL-17, H10) `TestMultiReleaseEffectiveMajor`: a jar with base class major 65 and `META-INF/versions/25/X.class` major 69 → `EffectiveMaxClassMajor(jar, 21) == 65` (eligible) and `(jar, 25) == 69`; a manifest without `Multi-Release: true` treats versioned entries as plain resources.
-- [ ] Failing bytecode edge tests (RF3): jar with no `.class` files → error (not 0); truncated jar → error; bad class header (not `CAFEBABE`) → error; encrypted entry → explicit error; oversized entry → error; nested jar is not scanned as classes (documented behavior).
-- [ ] Implement `EffectiveMaxClassMajor`: parse `META-INF/MANIFEST.MF` (`Multi-Release: true`), for a candidate runtime N take base entries overridden by `META-INF/versions/M/` where M ≤ N, and compute the max over the effective set.
+- [ ] Failing test `TestMetadataErrorsAreExplicit`: missing `plugin.yml` name/version â†’ `INCOMPATIBLE_PLUGIN` with the reason, never skipped silently.
+- [ ] Failing test (IMPL-17, H10) `TestMultiReleaseEffectiveMajor`: a jar with base class major 65 and `META-INF/versions/25/X.class` major 69 â†’ `EffectiveMaxClassMajor(jar, 21) == 65` (eligible) and `(jar, 25) == 69`; a manifest without `Multi-Release: true` treats versioned entries as plain resources.
+- [ ] Failing bytecode edge tests (RF3): jar with no `.class` files â†’ error (not 0); truncated jar â†’ error; bad class header (not `CAFEBABE`) â†’ error; encrypted entry â†’ explicit error; oversized entry â†’ error; nested jar is not scanned as classes (documented behavior).
+- [ ] Implement `EffectiveMaxClassMajor`: parse `META-INF/MANIFEST.MF` (`Multi-Release: true`), for a candidate runtime N take base entries overridden by `META-INF/versions/M/` where M â‰¤ N, and compute the max over the effective set.
 - [ ] Final artifact recheck: `Projects.Deploy` (P5.5) calls `EffectiveMaxClassMajor` on the built jar before copying (not only catalog metadata).
 - [ ] Run, expect pass: `go test ./internal/provision -run 'TestResolveSet|TestNamedSets|TestChecksum|TestDuplicate|TestDepend|TestMetadata|TestMultiRelease|TestBytecode'`
 - [ ] Commit: `feat(provision): seed the catalog, resolve named sets and inspect multi-release jars`
 
-### P2.4 Config generation + EULA gate wiring
+### Task 18: P2.4 Config generation + EULA gate wiring
 
-**Spec:** §11, R6/R7; A9; **owns:** T3.
+**Spec:** Â§11, R6/R7; A9; **owns:** T3.
 
 **Files**
 - Create: `internal/instance/configgen.go`, `internal/daemon/eula/eula.go`, `internal/daemon/api/eula.go`
@@ -970,20 +970,20 @@ Exit: Paper and Leaf instances created end-to-end.
 - Consumes: `Credential`, `Instance`.
 
 **Steps**
-- [ ] Failing test (T3) `TestCreateBlockedWithoutEULA`: create → `EULA_NOT_ACCEPTED`; agent accept → `FORBIDDEN_SCOPE`; admin accept → create succeeds and `eula.txt` contains `eula=true`.
-- [ ] Failing test `TestEulaHashComparison`: acceptance records `eula_text_sha256`; a changed EULA text → status not accepted with reason `EULA_TEXT_CHANGED`; unchanged text → accepted.
+- [ ] Failing test (T3) `TestCreateBlockedWithoutEULA`: create â†’ `EULA_NOT_ACCEPTED`; agent accept â†’ `FORBIDDEN_SCOPE`; admin accept â†’ create succeeds and `eula.txt` contains `eula=true`.
+- [ ] Failing test `TestEulaHashComparison`: acceptance records `eula_text_sha256`; a changed EULA text â†’ status not accepted with reason `EULA_TEXT_CHANGED`; unchanged text â†’ accepted.
 - [ ] Implement `Accept` (admin only) writing `eula-acceptance.json {accepted_at, accepted_by, eula_text_sha256}`; provisioning checks the record first; `eula=true` is generated only from it.
 - [ ] Failing test `TestServerPropertiesDefaults`: contains `online-mode=false`, `enable-rcon=false`, `enable-query=false`, `view-distance=12`, `simulation-distance=5`, `max-players=20`, `gamemode=creative`, `difficulty=easy`; no `management-server` or `rcon.password` leftovers.
 - [ ] Failing test `TestOpsJSONTrimmed`: 30-entry source trimmed to the 2 configured identities.
-- [ ] Failing test `TestConfigGenerationIsIdempotentAndSecretFree`: same profile → identical bytes; generated secrets never appear in logs or in `server.properties`.
+- [ ] Failing test `TestConfigGenerationIsIdempotentAndSecretFree`: same profile â†’ identical bytes; generated secrets never appear in logs or in `server.properties`.
 - [ ] Implement profile-driven properties (old values preserved as an editable template), explicit RCON/query off, no management server, ops trimmed; profile edits refused while READY (restart required).
 - [ ] Wire `mctest eula accept` and `POST /eula/accept`.
 - [ ] Run, expect pass: `go test ./internal/instance -run 'TestServerProperties|TestOpsJSON|TestConfigGeneration' ; go test ./internal/daemon/eula`
 - [ ] Commit: `feat(instance): generate server configs from profiles behind the EULA gate`
 
-### P2.5 Create flow + readiness (Paper and Leaf), plugin/player read endpoints
+### Task 19: P2.5 Create flow + readiness (Paper and Leaf), plugin/player read endpoints
 
-**Spec:** §10.7, §15, §9.3; B2/B7/B9/R11/R26; H11; **owns:** T1, T22, IMPL-19.
+**Spec:** Â§10.7, Â§15, Â§9.3; B2/B7/B9/R11/R26; H11; **owns:** T1, T22, IMPL-19.
 
 **Files**
 - Create: `internal/instance/create.go`, `internal/instance/readiness.go`, `internal/daemon/api/provisioning.go`, `internal/daemon/api/plugins.go`, `internal/daemon/api/players.go`
@@ -995,26 +995,26 @@ Exit: Paper and Leaf instances created end-to-end.
 
 **Steps**
 - [ ] Failing test (T1) `TestCreatePaperLayout`: `server.jar`, `server.properties`, `eula.txt`, `plugins`, `world`, `logs` under `server\`; `instance.json` at the instance root; process cwd recorded as `server\`.
-- [ ] Failing test `TestCreateUsesReservationAndAutostartFalse`: create goes through `ReserveCreateTx` (no check-then-reserve gap) and `autostart=false` → STOPPED with slot+disk reserved, no running RAM; `start` re-checks inside the start op.
+- [ ] Failing test `TestCreateUsesReservationAndAutostartFalse`: create goes through `ReserveCreateTx` (no check-then-reserve gap) and `autostart=false` â†’ STOPPED with slot+disk reserved, no running RAM; `start` re-checks inside the start op.
 - [ ] Failing test (T22) `TestStaleDoneNeverCounts`: an old `Done (` before the spawn offset is ignored; a fresh one past the offset counts.
-- [ ] Failing test (IMPL-19) `TestEnableThenDisableIsNotReady`: required plugin enables then disables/errors before the stabilization window ends → not READY.
-- [ ] Failing test `TestStartupDeadline`: no `Done (` within `startup_timeout_seconds` → FAILED with diagnostics.
-- [ ] Failing test `TestRotatedTruncatedMalformedLogs`: rotation (`latest.log` → `.1`) mid-start, truncated lines and junk lines → per-run filename+offset stays correct; no false READY, no panic.
+- [ ] Failing test (IMPL-19) `TestEnableThenDisableIsNotReady`: required plugin enables then disables/errors before the stabilization window ends â†’ not READY.
+- [ ] Failing test `TestStartupDeadline`: no `Done (` within `startup_timeout_seconds` â†’ FAILED with diagnostics.
+- [ ] Failing test `TestRotatedTruncatedMalformedLogs`: rotation (`latest.log` â†’ `.1`) mid-start, truncated lines and junk lines â†’ per-run filename+offset stays correct; no false READY, no panic.
 - [ ] Failing test `TestPluginNameNormalization`: `[Essentials]`, `Essentials` and `essentials-2.19` attribute to one plugin; unattributed SEVEREs go to diagnostics only.
 - [ ] Failing test `TestDependVsSoftdepend`: a required `depend` must be enabled first; a missing `softdepend` does not block.
-- [ ] Failing test `TestBridgeHealthRequiresProtocol`: a TCP listener that accepts but never responds → bridge not healthy (protocol-level check where the bridge has one, else TCP connect + explicit timeout + response validation, not a bare connect).
-- [ ] Failing test `TestCraftwireUnsupportedIsWarning`: hub disabled/unsupported → Integration warning, READY still reached.
-- [ ] Failing test `TestExitDuringReadiness`: process exits during readiness → FAILED with the exit code and log tail.
-- [ ] Failing test `TestAmbiguityIsConservative`: ambiguous evidence → not READY.
-- [ ] Implement the create operation: validate (authz, EULA, memory, reservation, plugin set, world source, jar path, bytecode floor) → reserve → PROVISIONING (download, layout, configs, secrets, Craftwire name `<slot>-<shortid>`, plugins) → STARTING (supervised spawn, log stream, readiness) → READY event; failures leave FAILED with diagnostics.
+- [ ] Failing test `TestBridgeHealthRequiresProtocol`: a TCP listener that accepts but never responds â†’ bridge not healthy (protocol-level check where the bridge has one, else TCP connect + explicit timeout + response validation, not a bare connect).
+- [ ] Failing test `TestCraftwireUnsupportedIsWarning`: hub disabled/unsupported â†’ Integration warning, READY still reached.
+- [ ] Failing test `TestExitDuringReadiness`: process exits during readiness â†’ FAILED with the exit code and log tail.
+- [ ] Failing test `TestAmbiguityIsConservative`: ambiguous evidence â†’ not READY.
+- [ ] Implement the create operation: validate (authz, EULA, memory, reservation, plugin set, world source, jar path, bytecode floor) â†’ reserve â†’ PROVISIONING (download, layout, configs, secrets, Craftwire name `<slot>-<shortid>`, plugins) â†’ STARTING (supervised spawn, log stream, readiness) â†’ READY event; failures leave FAILED with diagnostics.
 - [ ] Phase exit: add a Leaf end-to-end fixture (`TestCreateLeafEndToEnd` with fake Fill/Leaf host + Java 21 fixture) and prove it reaches READY, so Paper **and** Leaf are proven end-to-end.
 - [ ] Implement `GET /instances/{id}/plugins` (configured vs enabled + readiness evidence) and `GET /instances/{id}/players` (source: parsed console `list`, cached with an explicit max age; `INVALID_STATE` when the server is not running).
 - [ ] Run, expect pass: `go test ./internal/instance -run 'TestCreate|TestStaleDone|TestReadiness|TestEnableThen|TestStartupDeadline|TestRotated|TestPluginName|TestDepend|TestBridgeHealth|TestCraftwireUnsupported|TestExitDuring|TestAmbiguity'`
 - [ ] Commit: `feat(instance): create Paper and Leaf instances with categorized readiness`
 
-### P2.6 Custom JAR path
+### Task 20: P2.6 Custom JAR path
 
-**Spec:** §9.2, B10.
+**Spec:** Â§9.2, B10.
 
 **Files**
 - Modify: `internal/instance/create.go`
@@ -1026,21 +1026,21 @@ Exit: Paper and Leaf instances created end-to-end.
 - Consumes: `CreateRequest.CustomJarPath`, `MaxClassMajor`.
 
 **Steps**
-- [ ] Failing test `TestCustomJarOnlyFromApprovedRoots`: outside path → `FORBIDDEN_PATH`; approved root → copied into the cache and returned from the cache; an existing cache path is accepted.
-- [ ] Failing test `TestCustomJarRejectsReparseEscape`: an approved root reached through a junction to outside → rejected.
+- [ ] Failing test `TestCustomJarOnlyFromApprovedRoots`: outside path â†’ `FORBIDDEN_PATH`; approved root â†’ copied into the cache and returned from the cache; an existing cache path is accepted.
+- [ ] Failing test `TestCustomJarRejectsReparseEscape`: an approved root reached through a junction to outside â†’ rejected.
 - [ ] Implement: accept only cache or canonical approved-root paths; copy into `cache\jars\<sha256>.jar`; run the bytecode floor before install; agents get no arbitrary filesystem path (the desktop picker copies into the cache first).
 - [ ] Run, expect pass: `go test ./internal/provision -run TestCustomJar`
 - [ ] Commit: `feat(provision): accept custom server jars only from cache or approved roots`
 
 ---
 
-## Phase P3 — Desktop UI
+## Phase P3 â€” Desktop UI
 
 Exit: UI parity with the CLI for core operations, including Projects/Builds and System views; browser fallback delivered when the Wails spike was marginal.
 
-### P3.1 Wails shell: tray, single instance, daemon location/bootstrap, WS auth in WebView2
+### Task 21: P3.1 Wails shell: tray, single instance, daemon location/bootstrap, WS auth in WebView2
 
-**Spec:** §16.1, §6; L2/L3; B4/B13; §4 item 9; **owns:** IMPL-09.
+**Spec:** Â§16.1, Â§6; L2/L3; B4/B13; Â§4 item 9; **owns:** IMPL-09.
 
 **Files**
 - Create: `app/main.go`, `app/wails.json`, `app/tray.go`, `app/singleinstance.go`, `app/bootstrap.go`
@@ -1051,20 +1051,20 @@ Exit: UI parity with the CLI for core operations, including Projects/Builds and 
 - Consumes: daemon `GET /health`.
 
 **Steps**
-- [ ] Failing test `TestAutoStartsDaemonWhenUnreachable`: unreachable → exactly one `daemon start`; healthy → no second start.
-- [ ] Failing test `TestLocateDaemonOrder`: explicit config path → exe directory → `PATH`; error names every location tried.
+- [ ] Failing test `TestAutoStartsDaemonWhenUnreachable`: unreachable â†’ exactly one `daemon start`; healthy â†’ no second start.
+- [ ] Failing test `TestLocateDaemonOrder`: explicit config path â†’ exe directory â†’ `PATH`; error names every location tried.
 - [ ] Implement the documented installation layout: the daemon exe is located in that order; the first run (no `credentials\ui.token`) runs `mctest daemon start`, waits for `/health` with a bounded retry, then reads the token the daemon generated.
-- [ ] Implement stale-daemon behavior: `/health` version/API mismatch → blocking prompt to restart (`daemon stop` then `start`); never silently talk to a stale daemon.
+- [ ] Implement stale-daemon behavior: `/health` version/API mismatch â†’ blocking prompt to restart (`daemon stop` then `start`); never silently talk to a stale daemon.
 - [ ] Tray: Show/Quit, quit closes the UI only; single-instance focuses the first window (verified in P0.4).
 - [ ] Failing test `TestSingleInstanceFocusRequest`: second launch returns a focus request for the first window (helper unit test).
 - [ ] IMPL-09 in the real WebView2: open the console/events WS from the Wails UI using the ticket flow; record evidence that auth succeeds and no token appears in the URL.
-- [ ] Manual check recorded: `wails3 dev` → tray works, second launch focuses, daemon stays after Quit.
+- [ ] Manual check recorded: `wails3 dev` â†’ tray works, second launch focuses, daemon stays after Quit.
 - [ ] Run, expect pass: `go test ./app -run 'TestAutoStarts|TestLocateDaemon|TestSingleInstance'`
 - [ ] Commit: `feat(app): add Wails shell with daemon bootstrap and WebView2 WS auth`
 
-### P3.2 React app skeleton + full typed API client (lockfile committed)
+### Task 22: P3.2 React app skeleton + full typed API client (lockfile committed)
 
-**Spec:** §16.1; R4 (polling MVP); H12/H13; §4 item 10.
+**Spec:** Â§16.1; R4 (polling MVP); H12/H13; Â§4 item 10.
 
 **Files**
 - Create: `app/frontend/package.json`, `app/frontend/package-lock.json` (**committed**), `vite.config.ts`, `tailwind.config.ts`, `src/main.tsx`, `src/App.tsx`, `src/api/client.ts`, `src/api/types.ts`, `src/api/ws.ts`
@@ -1082,9 +1082,9 @@ Exit: UI parity with the CLI for core operations, including Projects/Builds and 
 - [ ] Run, expect pass: `npm test -- --run client ws`
 - [ ] Commit: `feat(app-ui): add React skeleton, lockfile and typed daemon client`
 
-### P3.3 Dashboard, Instances and Agent Activity views
+### Task 23: P3.3 Dashboard, Instances and Agent Activity views
 
-**Spec:** §16.1; C5 (events UI half of IMPL-10).
+**Spec:** Â§16.1; C5 (events UI half of IMPL-10).
 
 **Files**
 - Create: `src/pages/Dashboard.tsx`, `src/pages/Instances.tsx`, `src/pages/AgentActivity.tsx`, `src/components/InstanceCard.tsx`
@@ -1096,14 +1096,14 @@ Exit: UI parity with the CLI for core operations, including Projects/Builds and 
 
 **Steps**
 - [ ] Failing test `instances.test.tsx`: an instance card renders state, owner, ports and heap.
-- [ ] Failing tests for loading, empty, denied and stale states; events disconnect → stale banner and reconnect with cursor, missed events → resync.
+- [ ] Failing tests for loading, empty, denied and stale states; events disconnect â†’ stale banner and reconnect with cursor, missed events â†’ resync.
 - [ ] Implement: dashboard summary, instance list with filter, activity feed (owner, session, action, state); hidden tabs Templates/Testing/Performance/Tests.
 - [ ] Run, expect pass: `npm test -- --run instances activity`
 - [ ] Commit: `feat(app-ui): add dashboard, instances and agent activity views`
 
-### P3.4 Instance detail: Overview, Console (xterm), Plugins, Files (RO), Players, Logs
+### Task 24: P3.4 Instance detail: Overview, Console (xterm), Plugins, Files (RO), Players, Logs
 
-**Spec:** §16.1, B12; H13.
+**Spec:** Â§16.1, B12; H13.
 
 **Files**
 - Create: `src/pages/instance/Overview.tsx`, `Console.tsx`, `Plugins.tsx`, `Files.tsx`, `Players.tsx`, `Logs.tsx`, `src/components/ConsoleXterm.tsx`
@@ -1121,9 +1121,9 @@ Exit: UI parity with the CLI for core operations, including Projects/Builds and 
 - [ ] Run, expect pass: `npm test -- --run console files players plugins`
 - [ ] Commit: `feat(app-ui): add instance detail tabs with ticket-authenticated xterm console`
 
-### P3.5 Create-instance wizard (full CreateRequest)
+### Task 25: P3.5 Create-instance wizard (full CreateRequest)
 
-**Spec:** §16.1, §9.3; H13.
+**Spec:** Â§16.1, Â§9.3; H13.
 
 **Files**
 - Create: `src/pages/CreateWizard.tsx`, `src/components/wizard/Steps.tsx`
@@ -1134,14 +1134,14 @@ Exit: UI parity with the CLI for core operations, including Projects/Builds and 
 - Produces: the full `CreateRequest` payload (never owner/migration fields).
 
 **Steps**
-- [ ] Failing test: walks software → version → channel → Java (bytecode floor) → memory → port → plugin sets (named sets + include/exclude) → world source → lifetime policy → review; shows the ALPHA warning; shows `Java 25 required by attached jars`.
+- [ ] Failing test: walks software â†’ version â†’ channel â†’ Java (bytecode floor) â†’ memory â†’ port â†’ plugin sets (named sets + include/exclude) â†’ world source â†’ lifetime policy â†’ review; shows the ALPHA warning; shows `Java 25 required by attached jars`.
 - [ ] Implement ordered steps; admin sees category/lifetime policy controls; agent UI always sends temporary; world source `fresh|seed|snapshot|baseline`; review shows the exact request JSON.
 - [ ] Run, expect pass: `npm test -- --run create-wizard`
 - [ ] Commit: `feat(app-ui): add create wizard with plugin sets and lifetime policy`
 
-### P3.6 EULA dialog + RECOVERED confirm dialog
+### Task 26: P3.6 EULA dialog + RECOVERED confirm dialog
 
-**Spec:** §11, §17, §16.1; C6.
+**Spec:** Â§11, Â§17, Â§16.1; C6.
 
 **Files**
 - Create: `src/components/EulaDialog.tsx`, `src/components/RecoveredDialog.tsx`
@@ -1155,9 +1155,9 @@ Exit: UI parity with the CLI for core operations, including Projects/Builds and 
 - [ ] Implement and pass: `npm test -- --run dialogs`
 - [ ] Commit: `feat(app-ui): add EULA and RECOVERED confirmation dialogs`
 
-### P3.7 Projects/Builds page + deploy control
+### Task 27: P3.7 Projects/Builds page + deploy control
 
-**Spec:** §16.1, §13; H12.
+**Spec:** Â§16.1, Â§13; H12.
 
 **Files**
 - Create: `src/pages/Projects.tsx`, `src/components/DeployControl.tsx`
@@ -1172,9 +1172,9 @@ Exit: UI parity with the CLI for core operations, including Projects/Builds and 
 - [ ] Run, expect pass: `npm test -- --run projects`
 - [ ] Commit: `feat(app-ui): add projects/builds page and deploy control`
 
-### P3.8 System view: Java, downloads and settings
+### Task 28: P3.8 System view: Java, downloads and settings
 
-**Spec:** §16.1, §17; H12.
+**Spec:** Â§16.1, Â§17; H12.
 
 **Files**
 - Create: `src/pages/System.tsx`
@@ -1189,9 +1189,9 @@ Exit: UI parity with the CLI for core operations, including Projects/Builds and 
 - [ ] Run, expect pass: `npm test -- --run system`
 - [ ] Commit: `feat(app-ui): add system view for Java, downloads and settings`
 
-### P3.9 Browser UI fallback (B24, executed when the Wails spike was marginal)
+### Task 29: P3.9 Browser UI fallback (B24, executed when the Wails spike was marginal)
 
-**Spec:** §5, §22; B24; H2; **owns:** IMPL-30.
+**Spec:** Â§5, Â§22; B24; H2; **owns:** IMPL-30.
 
 **Files**
 - Modify: `internal/daemon/api/server.go` (serve the built frontend)
@@ -1211,41 +1211,41 @@ Exit: UI parity with the CLI for core operations, including Projects/Builds and 
 
 ---
 
-## Phase P4 — MCP + minimum Craftwire
+## Phase P4 â€” MCP + minimum Craftwire
 
 Exit: an agent drives an instance via MCP; the three Craftwire negative tests pass against the real hub.
 
-### P4.1 MCP stdio proxy + owner isolation through the real daemon API
+### Task 30: P4.1 MCP stdio proxy + owner isolation through the real daemon API
 
-**Spec:** §16.3, §7 sessions, R4; A7; C3/H14.
+**Spec:** Â§16.3, Â§7 sessions, R4; A7; C3/H14.
 
 **Files**
 - Create: `internal/mcp/proxy.go`, `internal/mcp/tools.go`, `cmd/mctest/mcp.go`
 - Test: `internal/mcp/proxy_test.go`, `internal/mcp/isolation_test.go`
 
 **Interfaces**
-- Produces: `Run(ctx context.Context, in io.Reader, out io.Writer, client DaemonClient, credFile string) error`; the tool set exactly as design §16.3 (`mctest_servers_*`, `mctest_server_*`, console/logs, projects, java list, environments, diagnostics, activity, hub status).
+- Produces: `Run(ctx context.Context, in io.Reader, out io.Writer, client DaemonClient, credFile string) error`; the tool set exactly as design Â§16.3 (`mctest_servers_*`, `mctest_server_*`, console/logs, projects, java list, environments, diagnostics, activity, hub status).
 - Consumes: `POST /sessions`, `POST /sessions/{id}/close`, daemon v1 API.
 
 **Steps**
 - [ ] Failing test `TestProxySessionLifecycle`: startup registers `POST /sessions`; every request carries `X-Mctest-Session`; stdio EOF closes the session.
 - [ ] Failing test `TestNoAdminToolsExposed`: no `mctest_java_install`, `mctest_hub_ensure`, `mctest_eula_accept`, `mctest_settings_patch`, `mctest_shell`, and no tool outside the design list.
 - [ ] Failing integration tests against a **real test daemon** (H14):
-  - agent create persistent/global → `FORBIDDEN_SCOPE`;
-  - list/get another agent's instance → denied without leaking existence or metadata;
-  - poll another owner's operation → denied;
-  - read another owner's console/logs/activity → denied;
-  - list/inspect/restore another owner's baselines → denied;
-  - revoke the credential while the proxy session is live → next call fails and the session closes;
+  - agent create persistent/global â†’ `FORBIDDEN_SCOPE`;
+  - list/get another agent's instance â†’ denied without leaking existence or metadata;
+  - poll another owner's operation â†’ denied;
+  - read another owner's console/logs/activity â†’ denied;
+  - list/inspect/restore another owner's baselines â†’ denied;
+  - revoke the credential while the proxy session is live â†’ next call fails and the session closes;
   - console exec is audited with credential/session/instance/action;
   - tool input cannot override `owner`, `category`, `credential`, `session` or `migration` (extra fields are rejected, and the service sees only authenticated values).
 - [ ] Implement with the MCP Go SDK v1.9.1 stdio transport; register the session at startup; pass `X-Mctest-Session`; never accept owner from tool input; bounded log chunks (200 default, 2000 max); bounded operation wait.
 - [ ] Run, expect pass: `go test ./internal/mcp -run 'TestProxy|TestNoAdminTools|TestAgentIsolation|TestRevocation|TestAudit|TestNoOverride'`
 - [ ] Commit: `feat(mcp): add stdio proxy with sessions and owner-isolated tools`
 
-### P4.2 OpenCode MCP config wiring note
+### Task 31: P4.2 OpenCode MCP config wiring note
 
-**Spec:** §16.3, §7; A6.
+**Spec:** Â§16.3, Â§7; A6.
 
 **Files**
 - Create: `docs/opencode-mcp-setup.md`
@@ -1260,9 +1260,9 @@ Exit: an agent drives an instance via MCP; the three Craftwire negative tests pa
 - [ ] Run, expect pass: `go test ./docs -run TestDocumentedMCPEntry`
 - [ ] Commit: `docs: document the OpenCode MCP proxy entry`
 
-### P4.3 Craftwire hub integration, per-agent hub tokens, capability audit
+### Task 32: P4.3 Craftwire hub integration, per-agent hub tokens, capability audit
 
-**Spec:** §12.2, R16/R21; H15; **owns:** IMPL-26; **Review Focus:** RF5.
+**Spec:** Â§12.2, R16/R21; H15; **owns:** IMPL-26; **Review Focus:** RF5.
 
 **Files**
 - Create: `internal/daemon/hub/hub.go`, `internal/daemon/hub/tokens.go`, `internal/instance/craftwire.go`, `docs/craftwire-capability-audit.md`
@@ -1274,22 +1274,22 @@ Exit: an agent drives an instance via MCP; the three Craftwire negative tests pa
 - Consumes: `Config`, `Instance`, `Readiness`, `Credential`.
 
 **Steps**
-- [ ] Failing test (IMPL-26) `TestEnsureIsSerialized`: N concurrent `Ensure` calls → exactly one hub spawn; the rest observe it; a mutex plus a port/process re-check under the lock.
-- [ ] Failing test (IMPL-26) `TestEnsureHubExitsImmediately`: the spawned hub exits → `Ensure` reports unhealthy with the exit code, bounded, no infinite respawn.
-- [ ] Failing test (IMPL-26) `TestIncompatibleVersionOnPort`: a listener answers with a different hub version → `Ensure` refuses to spawn/kill and reports the version.
-- [ ] Failing test (IMPL-26) `TestUnownedListenerNeverKilled`: a foreign process on 7777 → `Status` reports not owned; `Ensure` refuses; the process is never killed; ownership uses PID + exe + creation time + a version handshake, never "port accepts TCP".
+- [ ] Failing test (IMPL-26) `TestEnsureIsSerialized`: N concurrent `Ensure` calls â†’ exactly one hub spawn; the rest observe it; a mutex plus a port/process re-check under the lock.
+- [ ] Failing test (IMPL-26) `TestEnsureHubExitsImmediately`: the spawned hub exits â†’ `Ensure` reports unhealthy with the exit code, bounded, no infinite respawn.
+- [ ] Failing test (IMPL-26) `TestIncompatibleVersionOnPort`: a listener answers with a different hub version â†’ `Ensure` refuses to spawn/kill and reports the version.
+- [ ] Failing test (IMPL-26) `TestUnownedListenerNeverKilled`: a foreign process on 7777 â†’ `Status` reports not owned; `Ensure` refuses; the process is never killed; ownership uses PID + exe + creation time + a version handshake, never "port accepts TCP".
 - [ ] Implement `Hub.Status/Ensure`: detect port/process/version; spawn detached `npx craftwire@0.11.2 serve` only when absent and verified; never embed the hub in the daemon.
 - [ ] Failing test `TestAgentHubTokenLifecycle` (H15): `Issue` writes an ACL'd per-agent token file; `Rotate` invalidates the old token; `Revoke` (also called by credential revoke) removes it; the agent's MCP config receives the hub endpoint + its own token file, never the admin hub token.
 - [ ] Implement per-agent hub credential issuance/storage/rotation/connection setup (not just per-instance config writing).
 - [ ] Craftwire tests: instance name `<slot>-<shortid>` (never folder-derived); ephemeral toggles allow-eval/world-edit/bots OFF and secrets redacted; global follows the old profile; handshake probes `list_instances` and a failure is only a diagnostics warning (READY still reached).
-- [ ] Seed compatibility metadata (Craftwire 0.11.2 documents 26.2/26.3 → VERIFIED with evidence; 26.4 UNVERIFIED) and test the rows exist.
+- [ ] Seed compatibility metadata (Craftwire 0.11.2 documents 26.2/26.3 â†’ VERIFIED with evidence; 26.4 UNVERIFIED) and test the rows exist.
 - [ ] Write `docs/craftwire-capability-audit.md`: tool groups classified (lifecycle-affecting / deploy-affecting / world-affecting / interaction / read-only), enforcement mechanism per group for agent hub tokens, unknown names marked VERIFY-IN-P4, residual gaps stated.
 - [ ] Run, expect pass: `go test ./internal/daemon/hub ./internal/instance -run 'TestEnsure|TestIncompatible|TestUnowned|TestAgentHubToken|TestCraftwire'`
 - [ ] Commit: `feat(craftwire): integrate the shared hub with per-agent tokens and an authority audit`
 
-### P4.4 Craftwire live negative tests against the real 0.11.2 hub
+### Task 33: P4.4 Craftwire live negative tests against the real 0.11.2 hub
 
-**Spec:** §12.2, R21; H15; **owns:** T17, IMPL-27.
+**Spec:** Â§12.2, R21; H15; **owns:** T17, IMPL-27.
 
 **Files**
 - Test: `internal/daemon/hub/craftwire_negative_test.go` (`//go:build live`)
@@ -1301,7 +1301,7 @@ Exit: an agent drives an instance via MCP; the three Craftwire negative tests pa
 - Produces: recorded evidence that the three attacks fail on the actual product.
 
 **Steps**
-- [ ] Live test (IMPL-27, T17): with the real hub and a real restricted agent token, the agent attempts (1) stop the global instance, (2) stop another agent's instance, (3) deploy a jar → all three must be denied by actual Craftwire 0.11.2.
+- [ ] Live test (IMPL-27, T17): with the real hub and a real restricted agent token, the agent attempts (1) stop the global instance, (2) stop another agent's instance, (3) deploy a jar â†’ all three must be denied by actual Craftwire 0.11.2.
 - [ ] Record raw requests/responses in the audit doc; the hermetic fake test is supplementary only and is never cited as proof of the boundary.
 - [ ] If the actual role/tool-group model cannot enforce a restriction: mark the unsupported dangerous tool groups unavailable for agent tokens and state in the audit that the boundary cannot be claimed safe from per-instance toggles alone unless those toggles demonstrably disable the exact bypass tools. No broad shared admin token is ever handed to agents.
 - [ ] Run: `go test -tags=live ./internal/daemon/hub -run TestRealCraftwireAgentToken` plus `docs/probes/craftwire-negative/run.ps1`; both recorded.
@@ -1309,13 +1309,13 @@ Exit: an agent drives an instance via MCP; the three Craftwire negative tests pa
 
 ---
 
-## Phase P5 — Baselines, deploy, diagnostics
+## Phase P5 â€” Baselines, deploy, diagnostics
 
-Exit: snapshot → reset → deploy cycle verified; artifact authority and build provenance are deterministic.
+Exit: snapshot â†’ reset â†’ deploy cycle verified; artifact authority and build provenance are deterministic.
 
-### P5.1 Sanitization + atomic snapshot capture (server-root aware)
+### Task 34: P5.1 Sanitization + atomic snapshot capture (server-root aware)
 
-**Spec:** §14, R13/R28; B15/B16/B17; H16; **owns:** T12, IMPL-20; **Review Focus:** RF1 (half-copied baseline dir).
+**Spec:** Â§14, R13/R28; B15/B16/B17; H16; **owns:** T12, IMPL-20; **Review Focus:** RF1 (half-copied baseline dir).
 
 **Files**
 - Create: `internal/baseline/snapshot.go`, `internal/baseline/manifest.go`, `internal/baseline/sanitize.go`, `internal/baseline/capture_external.go`, `internal/daemon/api/snapshots.go`, `internal/daemon/api/baselines.go`
@@ -1344,21 +1344,21 @@ Exit: snapshot → reset → deploy cycle verified; artifact authority and build
       if hasPlayerFile(inst.ServerDir(), "stranger") { t.Fatal("stranger playerdata kept") }
   }
   ```
-- [ ] Failing test `TestUnresolvableIdentityFailsClosed`: a requested identity missing from usercache → error, capture aborts.
+- [ ] Failing test `TestUnresolvableIdentityFailsClosed`: a requested identity missing from usercache â†’ error, capture aborts.
 - [ ] Failing test `TestReportMatchesSnapshotContents` (not the live source): after the staging copy, a plugin dir created only in the live tree must not be reported; a file removed from the staging copy must not be listed. The report is computed from the staged snapshot.
 - [ ] Failing test `TestSanitizerEdgeCases`: duplicate UUIDs in usercache, a name that changed UUID, corrupt `usercache.json` (fail closed), player files that map to no allowed identity (removed and counted).
 - [ ] Implement `SanitizeServer`: sanitize vanilla `playerdata`, `stats`, `advancements` for allowed UUIDs only; fail closed on unresolvable identities; detect every plugin data dir included in the capture and list it as an unsanitized category; compute the report from the staged copy.
-- [ ] Failing test `TestCaptureRequiresStopped`: a READY instance → `INVALID_STATE`.
+- [ ] Failing test `TestCaptureRequiresStopped`: a READY instance â†’ `INVALID_STATE`.
 - [ ] Failing test `TestCaptureContentsAndAtomicity` (RF1): exact include roots copied (resolved world dirs, plugin data dirs, `server.properties`, `config\`, `ops.json`, manifest); jars excluded and recorded by name+sha256; every copied file hash-verified against the source; a killed copier leaves no half-registered row and the staging dir is discarded at startup.
-- [ ] Implement capture: staging copy → per-file hash verify → atomic move into `baselines\<id>\` → DB row in one transaction; manifest fields per §14.
+- [ ] Implement capture: staging copy â†’ per-file hash verify â†’ atomic move into `baselines\<id>\` â†’ DB row in one transaction; manifest fields per Â§14.
 - [ ] Failing test `TestCaptureExternalStoppedNeverUsesInstanceID`: `CaptureExternalStopped(oldRoot, profile)` works on a non-mctest folder (no instance row), refuses a root with a live lock/listener, and produces a READY baseline with verified hashes; no fake instance id is ever passed to `CaptureStopped`.
 - [ ] Implement `CaptureExternalStopped` (migration-only) and wire the API `POST /instances/{id}/snapshot`, `GET/POST /baselines`, `GET /baselines/{id}`.
 - [ ] Run, expect pass: `go test ./internal/baseline -run 'TestPluginData|TestUnresolvable|TestReportMatches|TestSanitizerEdge|TestCapture'`
 - [ ] Commit: `feat(baseline): capture stopped servers atomically with honest sanitization reports`
 
-### P5.2 One artifact-reference authority, serialized GC, staged verify-first restore
+### Task 35: P5.2 One artifact-reference authority, serialized GC, staged verify-first restore
 
-**Spec:** §14, R13/R25; H17; **owns:** T8, T16, IMPL-21, IMPL-22; **Review Focus:** RF2.
+**Spec:** Â§14, R13/R25; H17; **owns:** T8, T16, IMPL-21, IMPL-22; **Review Focus:** RF2.
 
 **Files**
 - Create: `internal/baseline/refs.go`, `internal/baseline/gc.go`, `internal/baseline/restore.go`, `internal/store/artifactrefs.go`, `internal/store/migrations/0007_baselines.sql` (artifact_refs table)
@@ -1370,21 +1370,21 @@ Exit: snapshot → reset → deploy cycle verified; artifact authority and build
 
 **Steps**
 - [ ] Implement the single authority: `artifact_refs(sha256, ref_type, ref_id, UNIQUE(sha256, ref_type, ref_id))`. A mutable refcount and a filesystem scan are never two independent authorities; every producer (baseline, instance, `.bak`, staging capture, deploy staging) inserts a ref in a SQLite transaction.
-- [ ] Implement GC in one `BEGIN IMMEDIATE` transaction: select unreferenced sha256s → rename each file into `cache\trash\<sha>` inside the transaction scope → commit → delete trash after a grace period; a failed transaction renames back. No file is deleted while a reference transaction can commit.
+- [ ] Implement GC in one `BEGIN IMMEDIATE` transaction: select unreferenced sha256s â†’ rename each file into `cache\trash\<sha>` inside the transaction scope â†’ commit â†’ delete trash after a grace period; a failed transaction renames back. No file is deleted while a reference transaction can commit.
 - [ ] Failing test (T8) `TestCachePruneKeepsReferenced`: referenced sha (baseline + instance + `.bak`) survives; unreferenced deleted.
-- [ ] Failing test (IMPL-21) `TestGCVersusRestoreSerialization`: two orders via hooks — GC begins before the restore ref commit, and the restore ref commits before GC scans. Result: either the restore wins and the artifact survives, or the restore fails cleanly with `RESTORE_FAILED` listing the sha and the target is byte-identical to before. Never a partially restored instance.
-- [ ] Failing test `TestRestoreVerifyFirst`: missing artifact or sha mismatch → `RESTORE_FAILED` with the sha list; the target is untouched.
-- [ ] Failing test `TestDeployDuringGC`: a deploy ref committed while GC runs → the artifact is not deleted.
-- [ ] Failing test `TestCaptureStagingDuringGC`: refs are inserted when staging starts → GC never deletes staged artifacts.
-- [ ] Failing test (IMPL-22) `TestDiskFullDuringStaging`: inject a full disk while staging a snapshot/restore/deploy → the prior baseline/target stays intact and partial staging is cleaned or reported.
-- [ ] Failing test `TestInterruptedRestoreKeepsPriorTarget`: kill between staging and swap → prior target intact, staging discarded on restart.
-- [ ] Implement restore: stage the complete target in a temp dir → verify every sha256 → swap atomically (rename old aside, rename new in, delete old after) → record refs in the same transaction that marks the baseline READY.
+- [ ] Failing test (IMPL-21) `TestGCVersusRestoreSerialization`: two orders via hooks â€” GC begins before the restore ref commit, and the restore ref commits before GC scans. Result: either the restore wins and the artifact survives, or the restore fails cleanly with `RESTORE_FAILED` listing the sha and the target is byte-identical to before. Never a partially restored instance.
+- [ ] Failing test `TestRestoreVerifyFirst`: missing artifact or sha mismatch â†’ `RESTORE_FAILED` with the sha list; the target is untouched.
+- [ ] Failing test `TestDeployDuringGC`: a deploy ref committed while GC runs â†’ the artifact is not deleted.
+- [ ] Failing test `TestCaptureStagingDuringGC`: refs are inserted when staging starts â†’ GC never deletes staged artifacts.
+- [ ] Failing test (IMPL-22) `TestDiskFullDuringStaging`: inject a full disk while staging a snapshot/restore/deploy â†’ the prior baseline/target stays intact and partial staging is cleaned or reported.
+- [ ] Failing test `TestInterruptedRestoreKeepsPriorTarget`: kill between staging and swap â†’ prior target intact, staging discarded on restart.
+- [ ] Implement restore: stage the complete target in a temp dir â†’ verify every sha256 â†’ swap atomically (rename old aside, rename new in, delete old after) â†’ record refs in the same transaction that marks the baseline READY.
 - [ ] Run, expect pass: `go test ./internal/baseline -run 'TestCachePrune|TestGC|TestRestore|TestDeployDuringGC|TestCaptureStaging|TestDiskFull|TestInterrupted'`
 - [ ] Commit: `feat(baseline): serialize artifact GC with staged verify-first restores`
 
-### P5.3 Retention, purge and baseline metadata honesty
+### Task 36: P5.3 Retention, purge and baseline metadata honesty
 
-**Spec:** §14 retention, R13; B19; C7 (honest partial labels).
+**Spec:** Â§14 retention, R13; B19; C7 (honest partial labels).
 
 **Files**
 - Modify: `internal/baseline/retention.go`
@@ -1394,16 +1394,16 @@ Exit: snapshot → reset → deploy cycle verified; artifact authority and build
 - Produces: `(*Retention) Prune(ctx) ([]string, error)`, `(*Retention) Purge(ctx, opts) error`
 
 **Steps**
-- [ ] Failing test `TestRetentionCapsCountAndDisk`: over both caps → oldest first, never running/persistent data.
+- [ ] Failing test `TestRetentionCapsCountAndDisk`: over both caps â†’ oldest first, never running/persistent data.
 - [ ] Failing test `TestPreResetSafetySnapshotCountsAgainstCap`: the safety snapshot is counted and may evict the oldest baseline.
 - [ ] Failing test `TestPartiallySanitizedIsVisible`: API/UI metadata for a PARTIALLY_SANITIZED baseline includes `unsanitized_categories`.
 - [ ] Failing test `TestInterruptedDeletingRecovers`: a `DELETED`-in-progress row is reconciled on startup (refs released once, files deleted once).
 - [ ] Implement and run: `go test ./internal/baseline -run 'TestRetention|TestPreReset|TestPartially|TestInterruptedDeleting'`
 - [ ] Commit: `feat(baseline): enforce retention caps and expose partial sanitization honestly`
 
-### P5.4 Reset with complete preflight and safety snapshot
+### Task 37: P5.4 Reset with complete preflight and safety snapshot
 
-**Spec:** §14 reset, §17, R13/R28; H18; **owns:** T9, T21, IMPL-23; **Review Focus:** RF3.
+**Spec:** Â§14 reset, Â§17, R13/R28; H18; **owns:** T9, T21, IMPL-23; **Review Focus:** RF3.
 
 **Files**
 - Create: `internal/instance/reset.go`
@@ -1415,21 +1415,21 @@ Exit: snapshot → reset → deploy cycle verified; artifact authority and build
 - Consumes: `SafeDeleteTree`, `Baselines.CaptureStopped`.
 
 **Steps**
-- [ ] Failing test (T9) `TestLevelNameEscapeRefusedBeforeDelete`: `withLevelName(`..\..\outside`)` → `PATH_ESCAPE`; the outside marker survives.
+- [ ] Failing test (T9) `TestLevelNameEscapeRefusedBeforeDelete`: `withLevelName(`..\..\outside`)` â†’ `PATH_ESCAPE`; the outside marker survives.
 - [ ] Failing test (T9) `TestWorldResetKeepsPluginsConfig`: deletes world+dims+logs; keeps `plugins`, `config`, `server.properties`, `ops.json`.
 - [ ] Failing test `TestResetPreflight`: refuses when the server is not stopped, when the job membership is non-empty, when any of the three ports is occupied, when a safety snapshot cannot be created/verified, or when `clear_plugin_data` confirmation paths do not exactly match the computed dirs.
-- [ ] Failing test (IMPL-23) `TestOneEscapingCandidateAbortsAll`: two candidate world dirs, one valid with a marker, one escaping → preflight fails and the valid dir is untouched (no partial delete).
+- [ ] Failing test (IMPL-23) `TestOneEscapingCandidateAbortsAll`: two candidate world dirs, one valid with a marker, one escaping â†’ preflight fails and the valid dir is untouched (no partial delete).
 - [ ] Failing test `TestSafetySnapshotCreatedAndCounted`: the pre-reset snapshot exists, is verified, and counts against retention.
 - [ ] Failing test `TestDeleteBoundaryPreservesWorldOnError`: a failure after the boundary reports what was deleted; a failure before it leaves the original world complete.
 - [ ] Failing test (T21, RF3) `TestJunctionInsideWorldRemovedTargetIntact`.
 - [ ] Implement `PlanWorldDirs`: read `level-name` from `server.properties`; enumerate existing dimension dirs (`<level>`, `<level>_nether`, `<level>_the_end`), every world listed in `bukkit.yml` `worlds:`, and the configured world container; canonicalize and validate each inside `instances\<id>\server\`; no `world*` glob. Document the discovery rules in the method comment.
-- [ ] Implement `WorldReset`: preflight (stopped, job empty, ports free, safety snapshot, all paths validated) → delete resolved dirs via `SafeDeleteTree(serverDir, …)` → optional `clear_plugin_data` for the exact confirmed dirs.
+- [ ] Implement `WorldReset`: preflight (stopped, job empty, ports free, safety snapshot, all paths validated) â†’ delete resolved dirs via `SafeDeleteTree(serverDir, â€¦)` â†’ optional `clear_plugin_data` for the exact confirmed dirs.
 - [ ] Run, expect pass: `go test ./internal/instance -run 'TestLevelName|TestWorldReset|TestResetPreflight|TestOneEscaping|TestSafetySnapshot|TestDeleteBoundary|TestJunction'`
 - [ ] Commit: `feat(instance): reset worlds behind a full preflight and a safety snapshot`
 
-### P5.5 Project build provenance and deploy rollback
+### Task 38: P5.5 Project build provenance and deploy rollback
 
-**Spec:** §13, §9.3; R3/R15; B20; H20; **owns:** T5, T10, IMPL-02, IMPL-24, IMPL-25.
+**Spec:** Â§13, Â§9.3; R3/R15; B20; H20; **owns:** T5, T10, IMPL-02, IMPL-24, IMPL-25.
 
 **Files**
 - Create: `internal/project/registry.go`, `internal/project/build.go`, `internal/project/deploy.go`, `internal/project/artifact.go`, `internal/daemon/api/projects.go`
@@ -1440,26 +1440,26 @@ Exit: snapshot → reset → deploy cycle verified; artifact authority and build
 - Consumes: `Config.ProjectRegistry` (`{dir, task, jar_glob, timeout}`), `EffectiveMaxClassMajor`, `Lifecycle.Start/Stop`, `winproc.Launch`, `ArtifactRefs.Add`, `PrincipalFrom`.
 
 **Steps**
-- [ ] Failing test (T10) `TestAgentBuildNeedsAllowBuild`: agent without the flag → `FORBIDDEN_SCOPE`; with it → build runs. There is no `BuildAs`; the principal comes from the context.
-- [ ] Failing test (IMPL-24) `TestExactlyOneNewArtifact`: snapshot candidate identities (path+size+mtime+sha256) before the build; after success exactly one candidate must be newly produced or changed, inside the registered project root; 0 or >1 → fail (`AMBIGUOUS_BUILD_OUTPUT`) and never deploy a stale jar.
+- [ ] Failing test (T10) `TestAgentBuildNeedsAllowBuild`: agent without the flag â†’ `FORBIDDEN_SCOPE`; with it â†’ build runs. There is no `BuildAs`; the principal comes from the context.
+- [ ] Failing test (IMPL-24) `TestExactlyOneNewArtifact`: snapshot candidate identities (path+size+mtime+sha256) before the build; after success exactly one candidate must be newly produced or changed, inside the registered project root; 0 or >1 â†’ fail (`AMBIGUOUS_BUILD_OUTPUT`) and never deploy a stale jar.
 - [ ] Define and test build mode: registry `task` (default `build`; `clean build` available for stale-output projects), timeout, and ambiguity handling.
-- [ ] Failing test (IMPL-02) `TestDaemonShutdownDuringBuildKillsTree`: Gradle (fake long-running wrapper that spawns a child) under the same `winproc` containment → shutdown/timeout terminates the whole tree; no descendant survives.
+- [ ] Failing test (IMPL-02) `TestDaemonShutdownDuringBuildKillsTree`: Gradle (fake long-running wrapper that spawns a child) under the same `winproc` containment â†’ shutdown/timeout terminates the whole tree; no descendant survives.
 - [ ] Failing test `TestBuildLogsAreBoundedAndRedacted`: a huge log is capped; token-like values and env secrets are redacted in the operation record.
 - [ ] Failing test `TestProjectPathValidation`: a registry dir through a reparse point to outside is rejected.
-- [ ] Failing test `TestMaxConcurrentBuildsIsOne`: two concurrent builds → at most one Gradle process; the second waits or is queued.
+- [ ] Failing test `TestMaxConcurrentBuildsIsOne`: two concurrent builds â†’ at most one Gradle process; the second waits or is queued.
 - [ ] Failing test `TestDeployProvenance`: only a registered build output (recorded sha256) is accepted; an arbitrary path is rejected (unless the separate approved custom-JAR route is used).
 - [ ] Failing test `TestDeployReplacesSamePluginAtomically`: copy to a temp name + rename; the previous jar is kept as `.bak` (a ref in artifact_refs); a same-name plugin is replaced, never duplicated.
-- [ ] Failing test (IMPL-25) `TestFirstDeployFailsEnableWithoutBak`: no prior `.bak` exists and the plugin fails to enable → the new jar is removed and the instance returns to a defined state (restart back or FAILED with a report; no bogus `.bak` restore).
-- [ ] Failing test `TestRollbackFailureIsReported`: restoring `.bak` fails → `DEPLOY_ROLLBACK_FAILED` with exact paths and instance state; the failure is never hidden.
-- [ ] Failing test `TestDeployPrincipalAndOwnership`: an agent deploying to another owner's or a persistent instance → `FORBIDDEN_OWNER`/`FORBIDDEN_SCOPE` at the service layer.
-- [ ] Failing test (T5) `TestDeployBytecodeFloor`: Java 25 bytecode on a Java 21 runtime → `BYTECODE_INCOMPATIBLE`; accepted after switching to Java 25 (rechecks the final artifact with `EffectiveMaxClassMajor`).
-- [ ] Implement: build → provenance selection → bytecode → deploy → full restart → required plugin enable verification; rollback on failure.
+- [ ] Failing test (IMPL-25) `TestFirstDeployFailsEnableWithoutBak`: no prior `.bak` exists and the plugin fails to enable â†’ the new jar is removed and the instance returns to a defined state (restart back or FAILED with a report; no bogus `.bak` restore).
+- [ ] Failing test `TestRollbackFailureIsReported`: restoring `.bak` fails â†’ `DEPLOY_ROLLBACK_FAILED` with exact paths and instance state; the failure is never hidden.
+- [ ] Failing test `TestDeployPrincipalAndOwnership`: an agent deploying to another owner's or a persistent instance â†’ `FORBIDDEN_OWNER`/`FORBIDDEN_SCOPE` at the service layer.
+- [ ] Failing test (T5) `TestDeployBytecodeFloor`: Java 25 bytecode on a Java 21 runtime â†’ `BYTECODE_INCOMPATIBLE`; accepted after switching to Java 25 (rechecks the final artifact with `EffectiveMaxClassMajor`).
+- [ ] Implement: build â†’ provenance selection â†’ bytecode â†’ deploy â†’ full restart â†’ required plugin enable verification; rollback on failure.
 - [ ] Run, expect pass: `go test ./internal/project`
 - [ ] Commit: `feat(project): build with deterministic provenance and deploy with complete rollback`
 
-### P5.6 Diagnostics, doctor, bounded log search, startup timing
+### Task 39: P5.6 Diagnostics, doctor, bounded log search, startup timing
 
-**Spec:** §15, §6.1.
+**Spec:** Â§15, Â§6.1.
 
 **Files**
 - Create: `internal/daemon/diagnostics.go`, `internal/daemon/api/diagnostics.go`
@@ -1472,20 +1472,20 @@ Exit: snapshot → reset → deploy cycle verified; artifact authority and build
 
 **Steps**
 - [ ] Failing test `TestDoctorReportsEachCheck`: checks `db_integrity`, `ports`, `java`, `hub`, `disk_budget` each present with status+detail.
-- [ ] Failing test `TestStartupTimingPersisted`: one row per run with millis ≥ 0.
+- [ ] Failing test `TestStartupTimingPersisted`: one row per run with millis â‰¥ 0.
 - [ ] Implement bounded log search and startup timing (STARTING until all checks pass, persisted per run).
 - [ ] Run, expect pass: `go test ./internal/daemon -run 'TestDoctor|TestStartupTiming'`
 - [ ] Commit: `feat(daemon): add doctor, bounded log search and startup timing`
 
 ---
 
-## Phase P6 — Migration
+## Phase P6 â€” Migration
 
-Exit: §18 gates green, cutover saga complete, old folder deleted, docs updated. A3 stands: deletion happens immediately after the final smoke; no quarantine.
+Exit: Â§18 gates green, cutover saga complete, old folder deleted, docs updated. A3 stands: deletion happens immediately after the final smoke; no quarantine.
 
-### P6.1 Migration preflight inventory and edit checklist
+### Task 40: P6.1 Migration preflight inventory and edit checklist
 
-**Spec:** §18 P6 preflight, B21; H21; §4 items 1/17.
+**Spec:** Â§18 P6 preflight, B21; H21; Â§4 items 1/17.
 
 **Files**
 - Create: `docs/migration-preflight.md`, `tools/check-preflight.ps1`
@@ -1502,9 +1502,9 @@ Exit: §18 gates green, cutover saga complete, old folder deleted, docs updated.
 - [ ] Run, expect pass: `powershell -File tools/check-preflight.ps1`
 - [ ] Commit: `docs: record the complete migration preflight and edit checklist`
 
-### P6.2 Provision the new global instance on a locked migration slot
+### Task 41: P6.2 Provision the new global instance on a locked migration slot
 
-**Spec:** §18 step 1, §10.5; R2; C2.
+**Spec:** Â§18 step 1, Â§10.5; R2; C2.
 
 **Files**
 - Create: `cmd/mctest/migrate.go`, `internal/daemon/migration/provision.go`
@@ -1515,15 +1515,15 @@ Exit: §18 gates green, cutover saga complete, old folder deleted, docs updated.
 - Consumes: `Lifecycle.Create` (internal migration principal), `PortManager.AllocateTx`.
 
 **Steps**
-- [ ] Failing test `TestMigrationSlotNeverHardcoded`: old server holds 25566 → the new global gets a normal pool slot with game `25566+slot`, DeveloperMCP `25374+slot`, Paper WS `25575+slot`; plugins and `eula.txt` exist.
+- [ ] Failing test `TestMigrationSlotNeverHardcoded`: old server holds 25566 â†’ the new global gets a normal pool slot with game `25566+slot`, DeveloperMCP `25374+slot`, Paper WS `25575+slot`; plugins and `eula.txt` exist.
 - [ ] Failing test `TestMigrationSlotIsLockedAgainstCreates`: while the migration reservation exists, concurrent ordinary creates are allocated around it and can never take the migration slot; after abort or completion the slot is released exactly once.
 - [ ] Implement the persisted migration reservation row (excluded by `ReserveCreateTx`) and `ProvisionGlobal`: Paper 26.3 latest-stable, Zulu 25, bridges+utility sets, old `server.properties` profile, whitelist off, ops trimmed. `Migration` is set only through `WithInternalPrincipal`, never by an agent.
 - [ ] Run, expect pass: `go test ./internal/daemon/migration -run 'TestMigrationSlot'`
 - [ ] Commit: `feat(migration): provision the new global on a locked migration slot`
 
-### P6.3 Verification gates (jar-load gate, Craftwire, DeveloperMCP, deploys A/B/C, capability enumeration)
+### Task 42: P6.3 Verification gates (jar-load gate, Craftwire, DeveloperMCP, deploys A/B/C, capability enumeration)
 
-**Spec:** §18 step 2; A1; R17.
+**Spec:** Â§18 step 2; A1; R17.
 
 **Files**
 - Create: `internal/daemon/migration/gates.go`
@@ -1535,15 +1535,15 @@ Exit: §18 gates green, cutover saga complete, old folder deleted, docs updated.
 - Consumes: `Readiness.Assess`, `Hub.Status`, `Projects.Build/Deploy`, `JavaMgr`.
 
 **Steps**
-- [ ] Failing test `TestFailingJarBlocksCutover`: a failing jar → `AllGreen()` false and the jar named in the report (never silently dropped).
+- [ ] Failing test `TestFailingJarBlocksCutover`: a failing jar â†’ `AllGreen()` false and the jar named in the report (never silently dropped).
 - [ ] Failing test `TestMinecraftMCPInspectionEnumeration`: each remaining inspection capability is proven by test, else the jar is dropped from the default bridge set.
 - [ ] Implement the gate runner: clean boot; every bridged/utility/project jar loads+enables (Craftwire, DeveloperMCP, minecraft-mcp-paper, packetevents, WorldEdit, WorldGuard, Multiverse, Citizens, BetterModel, pvp-core, login-core, battlegrounds-core); Craftwire `list_instances` + `server_info`; DeveloperMCP port reachable; deploy A/B/C; qcart join (operator-confirmed and recorded with the exact evidence).
 - [ ] Run, expect pass: `go test ./internal/daemon/migration -run 'TestFailingJar|TestMinecraftMCP'`
 - [ ] Commit: `feat(migration): add the gate runner with recorded evidence`
 
-### P6.4 Cutover saga as a durable state machine with tested recovery at every step
+### Task 43: P6.4 Cutover saga as a durable state machine with tested recovery at every step
 
-**Spec:** §18 step 3, R22; A3; C2/H6; **owns:** T2, T18, IMPL-28.
+**Spec:** Â§18 step 3, R22; A3; C2/H6; **owns:** T2, T18, IMPL-28.
 
 **Files**
 - Create: `internal/daemon/migration/saga.go`, `internal/daemon/migration/journal.go`
@@ -1560,7 +1560,7 @@ Exit: §18 gates green, cutover saga complete, old folder deleted, docs updated.
 |---|---|---|---|---|
 | S0 | `preflight` | gates green, migration slot held, old root + new instance present | all references recorded | abort; slot freed |
 | S1 | `stop_old` | S0 | old process exited, 25566 free; `old_stopped_at` persisted (**commit point**) | restart old if it did not stop cleanly, verify, then abort |
-| S2 | `capture_old` | S1 | `CaptureExternalStopped(oldRoot, profile)` → baseline READY, all hashes verified | rollback (restart old) or forward per persisted decision |
+| S2 | `capture_old` | S1 | `CaptureExternalStopped(oldRoot, profile)` â†’ baseline READY, all hashes verified | rollback (restart old) or forward per persisted decision |
 | S3 | `restore_new` | S2 | staged restore verified into the new global | same |
 | S4 | `reassign_slot0` | S3 | DB ports row = slot 0 (game/devmcp/paperws); migration slot freed | reconcile DB, `server.properties`, DeveloperMCP config, Paper WS config, Craftwire instance name; then retry or rollback |
 | S5 | `update_server_properties` | S4 | `server-port=25566` in the file | same |
@@ -1571,22 +1571,22 @@ Exit: §18 gates green, cutover saga complete, old folder deleted, docs updated.
 | S10 | `delete_old` | S9, `--confirm` given | **P6.6's** `DeleteOld` executed; `delete_committed_at` persisted (**irreversible boundary**) | after this, rollback is refused and the report says the irreversible boundary has passed |
 
 **Steps**
-- [ ] Failing test (T18) `TestAbortBeforeCommitLeavesOldRunning`: fail at S0/S2-before-S1 → old server untouched, migration slot freed.
-- [ ] Failing test `TestJournalResumeInspectsActualState`: kill the daemon between the journal-before and journal-after of S4 → on restart the saga inspects actual files/processes/ports/DB and either resumes forward or rolls back; it never assumes the old process is still running.
-- [ ] Failing test (IMPL-28) `TestRecoveryAfterOldStop`: fail after S1 → the persisted decision drives either restart-old (verified running) or resume-forward; both deterministic.
-- [ ] Failing test (IMPL-28) `TestRecoveryAfterSnapshot`: fail after S2 → baseline is either reused idempotently or discarded, never duplicated.
-- [ ] Failing test (IMPL-28) `TestRecoveryAfterSlotReassignment`: fail after S4 → DB slot, `server.properties`, DeveloperMCP config, Paper WS config and Craftwire instance name are reconciled to one consistent state before any retry.
-- [ ] Failing test (IMPL-28) `TestRecoveryAfterNewStart`: fail after S7 → either the old service is restored or forward recovery completes; the decision is persisted.
-- [ ] Failing test `TestRollbackRefusedAfterDeletion`: after S10 → `Rollback` returns an irreversible-boundary error.
-- [ ] Failing test (T2) `TestCutoverDryRun`: full run against fakes → global serves 25566, migration slot freed, deletion only after the final smoke.
-- [ ] Implement `RunOptions{ConfirmDelete bool}`: the confirmation is consumed up front (or once at the S8→S9 gate). After the smoke the saga proceeds immediately; it may not park indefinitely between smoke and deletion. An operator abort at the gate is an explicit rollback decision, persisted.
-- [ ] Implement `Resume` (journal + real-state inspection), `Rollback` (reverse S9 bridge → S7 stop new → reverse S4: old returns to slot 0 and the new global is reallocated an ephemeral slot by the normal pool allocator, never hardcoded → restart old), and `Decide` (one persisted choice).
+- [ ] Failing test (T18) `TestAbortBeforeCommitLeavesOldRunning`: fail at S0/S2-before-S1 â†’ old server untouched, migration slot freed.
+- [ ] Failing test `TestJournalResumeInspectsActualState`: kill the daemon between the journal-before and journal-after of S4 â†’ on restart the saga inspects actual files/processes/ports/DB and either resumes forward or rolls back; it never assumes the old process is still running.
+- [ ] Failing test (IMPL-28) `TestRecoveryAfterOldStop`: fail after S1 â†’ the persisted decision drives either restart-old (verified running) or resume-forward; both deterministic.
+- [ ] Failing test (IMPL-28) `TestRecoveryAfterSnapshot`: fail after S2 â†’ baseline is either reused idempotently or discarded, never duplicated.
+- [ ] Failing test (IMPL-28) `TestRecoveryAfterSlotReassignment`: fail after S4 â†’ DB slot, `server.properties`, DeveloperMCP config, Paper WS config and Craftwire instance name are reconciled to one consistent state before any retry.
+- [ ] Failing test (IMPL-28) `TestRecoveryAfterNewStart`: fail after S7 â†’ either the old service is restored or forward recovery completes; the decision is persisted.
+- [ ] Failing test `TestRollbackRefusedAfterDeletion`: after S10 â†’ `Rollback` returns an irreversible-boundary error.
+- [ ] Failing test (T2) `TestCutoverDryRun`: full run against fakes â†’ global serves 25566, migration slot freed, deletion only after the final smoke.
+- [ ] Implement `RunOptions{ConfirmDelete bool}`: the confirmation is consumed up front (or once at the S8â†’S9 gate). After the smoke the saga proceeds immediately; it may not park indefinitely between smoke and deletion. An operator abort at the gate is an explicit rollback decision, persisted.
+- [ ] Implement `Resume` (journal + real-state inspection), `Rollback` (reverse S9 bridge â†’ S7 stop new â†’ reverse S4: old returns to slot 0 and the new global is reallocated an ephemeral slot by the normal pool allocator, never hardcoded â†’ restart old), and `Decide` (one persisted choice).
 - [ ] Run, expect pass: `go test ./internal/daemon/migration -run 'TestAbort|TestJournal|TestRecoveryAfter|TestRollbackRefused|TestCutoverDryRun'`
 - [ ] Commit: `feat(migration): run cutover as a journaled saga with tested recovery branches`
 
-### P6.5 Chat-bridge switch and rollback (sole owner)
+### Task 44: P6.5 Chat-bridge switch and rollback (sole owner)
 
-**Spec:** §18 step 8/9, §19, A8; H22; **owns:** IMPL-29.
+**Spec:** Â§18 step 8/9, Â§19, A8; H22; **owns:** IMPL-29.
 
 **Files**
 - Create: `internal/daemon/migration/bridge.go`, `docs/migration-chat-bridge.md`, `tools/check-chat-bridge.ps1`
@@ -1600,14 +1600,14 @@ Exit: §18 gates green, cutover saga complete, old folder deleted, docs updated.
 - [ ] Failing check `tools/check-chat-bridge.ps1`: at most one bridge runs and `qcart-inbox.jsonl` was appended after the switch.
 - [ ] Failing test `TestSwitchPersistsRecordAndIdentity`: a persisted switch record `{oldIdentity, newIdentity, phase}`; the old process is stopped only when its PID+exe+creation time match; the new one is started and verified.
 - [ ] Failing test `TestSwitchProvesInboxAppend`: a test message must appear in `qcart-inbox.jsonl`; "process started" is not success.
-- [ ] Failing test (IMPL-29) `TestNewBridgeFailureRestoresOld`: new process fails verification before deletion → old bridge is restarted and verified; both are never running at any instant (asserted at each stage).
+- [ ] Failing test (IMPL-29) `TestNewBridgeFailureRestoresOld`: new process fails verification before deletion â†’ old bridge is restarted and verified; both are never running at any instant (asserted at each stage).
 - [ ] Implement switch/rollback with a mutex + process checks; the saga records only the verified result and cannot mark S9 complete otherwise.
 - [ ] Run, expect pass: `go test ./internal/daemon/migration -run 'TestSwitch|TestNewBridge' ; powershell -File tools/check-chat-bridge.ps1`
 - [ ] Commit: `feat(migration): switch the chat bridge with a tested rollback path`
 
-### P6.6 Delete the old folder (exact trusted parent, manual confirm)
+### Task 45: P6.6 Delete the old folder (exact trusted parent, manual confirm)
 
-**Spec:** §18 step 9, A3/L4; H19; §4 item 16.
+**Spec:** Â§18 step 9, A3/L4; H19; Â§4 item 16.
 
 **Files**
 - Create: `internal/daemon/migration/delete.go`
@@ -1619,23 +1619,23 @@ Exit: §18 gates green, cutover saga complete, old folder deleted, docs updated.
 - Consumes: saga state (S9 complete), `SafeDeleteTree`.
 
 **Steps**
-- [ ] Exact paths: trusted parent `C:\Tools`, target `C:\Tools\global-test-server-26.3` (§17/§18). The call is `SafeDeleteTree("C:\\Tools", "C:\\Tools\\global-test-server-26.3")`.
+- [ ] Exact paths: trusted parent `C:\Tools`, target `C:\Tools\global-test-server-26.3` (Â§17/Â§18). The call is `SafeDeleteTree("C:\\Tools", "C:\\Tools\\global-test-server-26.3")`.
 - [ ] Failing test `TestDeleteRequiresConfirmAndGates`: refuses before S9; refuses without `--confirm`; after both, the target is gone and a sibling `C:\Tools\global-test-server-26.3-old` (test fixture) is untouched.
 - [ ] Failing test `TestDeleteReportsRetiredLaunchers`: `TestServer.ps1`, `start-*.cmd`, `TestServerWorktree.ps1` are reported (not silently skipped) as part of the step.
 - [ ] Implement: the confirmation is the saga's recorded `--confirm` (A3: immediately after the smoke), never an indefinite holding state; deletion uses `SafeDeleteTree` with the parent above.
 - [ ] Run, expect pass: `go test ./internal/daemon/migration -run TestDelete`
 - [ ] Commit: `feat(migration): delete the old server folder only after confirmed gates`
 
-### P6.7 Docs update and final reference assertion
+### Task 46: P6.7 Docs update and final reference assertion
 
-**Spec:** §18 step 4; H21; §4 items 1/17.
+**Spec:** Â§18 step 4; H21; Â§4 items 1/17.
 
 **Files**
 - Modify: `README.md` (created in P0.1), `C:\Projects\GLOBAL_TEST_SERVER.md`, `C:\Projects\AGENTS.md`, every active reference row from P6.1
 - Test: `tools/check-docs.ps1`
 
 **Interfaces**
-- Produces: updated docs referencing mctest ports/ownership; `TestServer.ps1` → mctest daemon; no active old-path reference remains.
+- Produces: updated docs referencing mctest ports/ownership; `TestServer.ps1` â†’ mctest daemon; no active old-path reference remains.
 
 **Steps**
 - [ ] Failing check `tools/check-docs.ps1`: no active launcher/config/task reference points at the retired folder; historical-doc references are allowed only when explicitly marked historical; the required mctest facts (`24817`, `25566`, `mctest daemon`) are present in `GLOBAL_TEST_SERVER.md`/`AGENTS.md`.
@@ -1649,16 +1649,16 @@ Exit: §18 gates green, cutover saga complete, old folder deleted, docs updated.
 
 ## Out of Scope
 
-P7 (advanced Craftwire polish: hub role/tool-group restrictions from the P4 audit, scenario reuse, eval toggles) and P8+ (other providers after endpoint verification, scenario engine/reports, performance baselines, Docker backend, CI headless) are not in this plan (design §20, §3).
+P7 (advanced Craftwire polish: hub role/tool-group restrictions from the P4 audit, scenario reuse, eval toggles) and P8+ (other providers after endpoint verification, scenario engine/reports, performance baselines, Docker backend, CI headless) are not in this plan (design Â§20, Â§3).
 
 ## Implementation-readiness gates
 
 The plan is approved for implementation only when all of these hold:
 
-1. **All C1–C7 resolved:** C1 → P0.5 proof + P1.4 winproc; C2 → P6.4 saga state machine + P5.1 external capture + P6.2 slot lock + P6.5 bridge owner; C3 → P1.2 principal + P1.5 service authz; C4 → P1.5 `ReserveCreateTx` + P5.5 build semaphore; C5 → route matrix + P1.7 WS ticket; C6 → P1.1 backup + P1.8 recovery; C7 → design reconciliation (R29/T24) + P1.6.
-2. **All H1–H23 have explicit tasks/tests:** see the Revision summary; every row names a task and the named test lives in the Acceptance test registry or the task.
+1. **All C1â€“C7 resolved:** C1 â†’ P0.5 proof + P1.4 winproc; C2 â†’ P6.4 saga state machine + P5.1 external capture + P6.2 slot lock + P6.5 bridge owner; C3 â†’ P1.2 principal + P1.5 service authz; C4 â†’ P1.5 `ReserveCreateTx` + P5.5 build semaphore; C5 â†’ route matrix + P1.7 WS ticket; C6 â†’ P1.1 backup + P1.8 recovery; C7 â†’ design reconciliation (R29/T24) + P1.6.
+2. **All H1â€“H23 have explicit tasks/tests:** see the Revision summary; every row names a task and the named test lives in the Acceptance test registry or the task.
 3. **Every API route has an owner:** all 50 rows of the Route ownership matrix name one task, one source file and at least one test; no consumer assumes an unowned route.
-4. **Every migration failure branch has a tested recovery outcome:** S0–S10 in P6.4 each have a failure branch and a named test (T18, IMPL-28, plus the journal resume test).
+4. **Every migration failure branch has a tested recovery outcome:** S0â€“S10 in P6.4 each have a failure branch and a named test (T18, IMPL-28, plus the journal resume test).
 5. **No task consumes an API/schema/route/service with no earlier owner:** see the Dependency note.
 
 ## Revision summary
@@ -1669,7 +1669,7 @@ The plan is approved for implementation only when all of these hold:
 | C2 | Migration saga as a durable named-step state machine with pre/postconditions and journaling; `CaptureExternalStopped` for the legacy source; failure branches incl. all-port/config/Craftwire-name reconciliation; migration slot locked; chat bridge owned by P6.5; A3 confirm reconciled with immediate deletion | P5.1, P6.2, P6.4, P6.5 |
 | C3 | Single `Principal` type + ctx setter/getter; all authorization in service methods; category/policy/TTL/owner/session in DB and type; agent cannot set persistent/Migration/owner; admin temp semantics; service-level principal tests; `BuildAs` removed | P1.2, P1.5, P4.1, P5.5 |
 | C4 | `ReserveCreateTx` in one SQLite transaction considering active instances, pending creates, reservations, heap+non-heap, disk, instance cap and RAM/disk thresholds; autostart semantics; start recheck; idempotent release; `max_concurrent_builds=1` enforced; global-limit concurrency tests | P1.5, P2.5, P5.5 |
-| C5 | Route ownership matrix for every §6.1 endpoint plus additions; WS ticket auth (no query token); Host/Origin policy per runtime; event cursors/replay/resync/backpressure; size limits; HTTP+service permission tests | P1.7, P3.1, P3.2, P3.3, P3.4, and every route owner |
+| C5 | Route ownership matrix for every Â§6.1 endpoint plus additions; WS ticket auth (no query token); Host/Origin policy per runtime; event cursors/replay/resync/backpressure; size limits; HTTP+service permission tests | P1.7, P3.1, P3.2, P3.3, P3.4, and every route owner |
 | C6 | Real backup policy (unique naming, integrity gate, retention, timer test, restore quiesce/sidecars/reopen); first-run vs missing-existing DB; recovery priority; salvage semantics; durable report; RECOVERED vs RECOVERED_REBUILD; start gating | P1.1, P1.8 |
 | C7 | Design reconciliation section; v3 R19 already covers stop semantics; design amended with R29/T24 for per-category defaults and log-based player presence; all four policies tested | P1.6 + design amendment |
 | H1 | P0.3 is a real `_test.go` file run with `go test -tags=probe`; per-probe PASS/404/NOT RUN recorded; a 404 is not proof | P0.3 |
@@ -1684,7 +1684,7 @@ The plan is approved for implementation only when all of these hold:
 | H10 | Multi-release effective class set, malformed/encrypted/oversized/nested behavior, final artifact recheck | P2.3, P5.5 |
 | H11 | Startup deadline, stabilization window, enable-then-disable, rotation-aware offsets, name normalization, depend semantics, protocol health, Craftwire disabled, exit during readiness, conservative ambiguity | P2.5 |
 | H12 | Projects/Builds page, System view, deploy control; frontend lockfile committed | P3.7, P3.8, P3.2 |
-| H13 | Full endpoint schemas in the matrix; bounded Files/Players/Plugins/Console contracts; wizard CreateRequest; UI loading/empty/denied/disconnected/stale tests | P1.7, P2.5, P3.2–P3.5 |
+| H13 | Full endpoint schemas in the matrix; bounded Files/Players/Plugins/Console contracts; wizard CreateRequest; UI loading/empty/denied/disconnected/stale tests | P1.7, P2.5, P3.2â€“P3.5 |
 | H14 | Real-daemon MCP owner-isolation, revocation and audit tests; no tool input overrides identity | P4.1 |
 | H15 | Real Craftwire negative tests; per-agent hub token lifecycle; hub Ensure concurrency/exit/version/unowned-listener tests | P4.3, P4.4 |
 | H16 | `SanitizeServer` server-root API, vanilla dirs, fail closed, plugin-data categories, staged report, usercache edge cases | P5.1 |
@@ -1696,9 +1696,9 @@ The plan is approved for implementation only when all of these hold:
 | H22 | Persisted bridge switch record, identity checks, inbox proof, rollback branch, never both running | P6.5 |
 | H23 | CLI command ownership table (below) and atomic locked config `Save`/`Patch` | whole plan, P1.1, P1.7 |
 
-§4 inconsistencies 1–18 are folded into the rows above: 1→P0.1/P6.7 (H21), 2→H1, 3→H2, 4→the test registry (T identity mapping), 5→H5, 6→H6, 7→H9, 8→P2.5 (H11), 9→P3.1 (H12), 10→H13, 11→H15, 12→H16, 13→H17, 14→H18, 15→H22, 16→H19, 17→H21, 18→the test registry (traceability).
+Â§4 inconsistencies 1â€“18 are folded into the rows above: 1â†’P0.1/P6.7 (H21), 2â†’H1, 3â†’H2, 4â†’the test registry (T identity mapping), 5â†’H5, 6â†’H6, 7â†’H9, 8â†’P2.5 (H11), 9â†’P3.1 (H12), 10â†’H13, 11â†’H15, 12â†’H16, 13â†’H17, 14â†’H18, 15â†’H22, 16â†’H19, 17â†’H21, 18â†’the test registry (traceability).
 
-### CLI command ownership (§16.2)
+### CLI command ownership (Â§16.2)
 
 | Command | Service owner | CLI wired in |
 |---|---|---|
@@ -1713,7 +1713,7 @@ The plan is approved for implementation only when all of these hold:
 | `mctest auth create-agent\|revoke\|rotate` | P1.2 | P1.7 |
 | `mctest eula show\|accept` | P2.4 | P1.7 show / P2.4 accept |
 | `mctest hub status\|ensure` | P4.3 | P4.3 |
-| `mctest migrate` (provision/gates/cutover/delete-old) | P6.2–P6.6 | P6.2–P6.6 |
+| `mctest migrate` (provision/gates/cutover/delete-old) | P6.2â€“P6.6 | P6.2â€“P6.6 |
 
 ## Remaining risks
 
@@ -1725,7 +1725,7 @@ Only plan-stage-unresolvable ones:
 - **Exact Go toolchain:** probed at P0 and pinned.
 - **Trusted project builds:** registered Gradle builds execute trusted project code with no sandbox claim (design R3); Docker isolation is P8+.
 - **Same-user processes:** credentials are not a security boundary against hostile code running as the same Windows user (design R24); they scope honest agents and give audit attribution.
-- **SQLite recovery is point-in-time:** events history is truncated and all sessions are invalidated after a backup restore (design §17).
+- **SQLite recovery is point-in-time:** events history is truncated and all sessions are invalidated after a backup restore (design Â§17).
 - **Unusual JARs:** encrypted/oversized/nested/malformed entries get conservative, documented behavior; the final artifact is rechecked before deploy.
 
 ## Dependency note
@@ -1734,10 +1734,10 @@ No task consumes an API, schema, route or service with no earlier owner in execu
 
 ## Self-review
 
-1. **Spec coverage:** design §1–§24 mapped to tasks; the full API surface is owned by the route matrix; the design's T1–T23 and the guide's IMPL-01–30 are in the registry with one owner each.
+1. **Spec coverage:** design Â§1â€“Â§24 mapped to tasks; the full API surface is owned by the route matrix; the design's T1â€“T23 and the guide's IMPL-01â€“30 are in the registry with one owner each.
 2. **No decide-later lines:** open items are only the ones the design itself sanctions (VERIFY-AT-P0: Go toolchain, Fill shapes, Wails CLI/runtime origins; VERIFY-IN-P2: utility jar URLs; VERIFY-IN-P4: Craftwire role names; P8 providers out of scope).
-3. **Type consistency:** every task Interfaces block reuses the Interface Contracts table names (`Launch`, `Proc`, `ReserveCreateTx`, `PrincipalFrom`, `ResolveSet`, `SanitizeServer`, `EffectiveMaxClassMajor`, `ArtifactRefs`, `CaptureExternalStopped`, `SafeDeleteTree`, …); no aliases.
-4. **Review Focus:** RF1→P1.8/P5.1/P5.2, RF2→P1.5/P1.3/P5.2, RF3→P2.3/P5.4/P1.7, RF4→P0.5/P1.4, RF5→P1.3/P2.1/P4.3; each has a named test.
+3. **Type consistency:** every task Interfaces block reuses the Interface Contracts table names (`Launch`, `Proc`, `ReserveCreateTx`, `PrincipalFrom`, `ResolveSet`, `SanitizeServer`, `EffectiveMaxClassMajor`, `ArtifactRefs`, `CaptureExternalStopped`, `SafeDeleteTree`, â€¦); no aliases.
+4. **Review Focus:** RF1â†’P1.8/P5.1/P5.2, RF2â†’P1.5/P1.3/P5.2, RF3â†’P2.3/P5.4/P1.7, RF4â†’P0.5/P1.4, RF5â†’P1.3/P2.1/P4.3; each has a named test.
 5. **Proportion:** no full function bodies; every implement step is a signature plus a one-line approach. Largest tasks are P1.4 (supervisor), P1.5 (lifecycle+reservation) and P6.4 (saga); each is one cohesive unit with a durable seam.
 
 
