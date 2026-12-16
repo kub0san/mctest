@@ -1,0 +1,208 @@
+package instance
+
+import (
+	"time"
+
+	"mctest/internal/daemon/auth"
+)
+
+// Category is who owns an instance's lifetime: persistent rows are
+// admin-managed and never auto-deleted; temporary rows follow a cleanup policy.
+type Category string
+
+const (
+	Persistent Category = "persistent"
+	Temporary  Category = "temporary"
+)
+
+// Policy is the cleanup policy applied when a temporary instance's session,
+// TTL or idle window ends.
+type Policy string
+
+const (
+	Immediate         Policy = "immediate"
+	Timeout           Policy = "timeout"
+	PreserveOnFailure Policy = "preserve-on-failure"
+	PreserveManual    Policy = "preserve-manual"
+)
+
+// State is the persisted lifecycle state (§10.2).
+type State string
+
+const (
+	CREATED        State = "CREATED"
+	PROVISIONING   State = "PROVISIONING"
+	STARTING       State = "STARTING"
+	READY          State = "READY"
+	STOPPING       State = "STOPPING"
+	STOPPED        State = "STOPPED"
+	CLEANUP        State = "CLEANUP"
+	CLEANUP_FAILED State = "CLEANUP_FAILED"
+	FAILED         State = "FAILED"
+	DELETED        State = "DELETED"
+)
+
+// Event drives one state transition.
+type Event string
+
+const (
+	EvProvision          Event = "provision"
+	EvProvisioned        Event = "provisioned"
+	EvProvisionedStopped Event = "provisioned_stopped"
+	EvReadinessOK        Event = "readiness_ok"
+	EvExit               Event = "exit"
+	EvTimeout            Event = "timeout"
+	EvStart              Event = "start"
+	EvStopReq            Event = "stop_requested"
+	EvDestroy            Event = "destroy_requested"
+	EvCleanup            Event = "cleanup"
+	EvExited             Event = "exited"
+	EvDestroyIntent      Event = "destroy_intent"
+	EvCleanupDone        Event = "cleanup_done"
+	EvCleanupErr         Event = "cleanup_error"
+	EvRetryCleanup       Event = "retry_cleanup"
+	EvCrash              Event = "crash"
+	EvRetryStart         Event = "retry_start"
+)
+
+// transitions is the single transition table. READY has no direct CLEANUP
+// edge: a destroy from a running instance must stop it first, which is what
+// makes the durable destroy intent (EvDestroy then EvDestroyIntent) safe.
+var transitions = map[State]map[Event]State{
+	CREATED: {
+		EvProvision: PROVISIONING,
+		EvDestroy:   CLEANUP,
+		EvCrash:     FAILED,
+	},
+	PROVISIONING: {
+		EvProvisioned:        STARTING,
+		EvProvisionedStopped: STOPPED,
+		EvExit:               FAILED,
+		EvTimeout:            FAILED,
+		EvCrash:              FAILED,
+		EvDestroy:            CLEANUP,
+	},
+	STARTING: {
+		EvReadinessOK: READY,
+		EvExit:        FAILED,
+		EvTimeout:     FAILED,
+		EvCrash:       FAILED,
+		EvStopReq:     STOPPING,
+		EvDestroy:     STOPPING, // process already launched: stop it first
+	},
+	READY: {
+		EvStopReq: STOPPING,
+		EvDestroy: STOPPING, // durable intent: stop first, never CLEANUP directly
+		EvCrash:   FAILED,
+	},
+	STOPPING: {
+		EvExited: STOPPED,
+		EvCrash:  FAILED,
+	},
+	STOPPED: {
+		EvStart:         STARTING,
+		EvDestroy:       CLEANUP,
+		EvDestroyIntent: CLEANUP, // intent applied after the process exited
+	},
+	FAILED: {
+		EvRetryStart:    STARTING,
+		EvDestroy:       CLEANUP,
+		EvDestroyIntent: CLEANUP,
+	},
+	CLEANUP: {
+		EvCleanupDone: DELETED,
+		EvCleanupErr:  CLEANUP_FAILED,
+	},
+	CLEANUP_FAILED: {
+		EvRetryCleanup: CLEANUP,
+		EvDestroy:      CLEANUP,
+	},
+	DELETED: {},
+}
+
+// Next applies one event to a state. Unknown transitions are INVALID_STATE:
+// callers never guess, they are told.
+func Next(from State, ev Event) (State, error) {
+	if to, ok := transitions[from][ev]; ok {
+		return to, nil
+	}
+	return from, auth.Coded("INVALID_STATE", "no transition from %s on %s", from, ev)
+}
+
+// Instance is the persisted instance row plus its reserved slot.
+type Instance struct {
+	ID                  string
+	State               State
+	Category            Category
+	Owner               string
+	CleanupPolicy       Policy
+	TTLHours            int
+	ExpiresAt           time.Time
+	LastActivity        time.Time
+	Dir                 string
+	HeapMB              int
+	Slot                Slot
+	CredentialID        string
+	SessionID           string
+	TerminalIntent      string
+	ProtectedPersistent bool
+}
+
+// CreateRequest is the create call's input. Owner, CredentialID, SessionID and
+// Migration are set by the service, never trusted from an agent's body.
+type CreateRequest struct {
+	Software        string
+	Version         string
+	Build           string
+	Channel         string
+	HeapMB          int
+	Autostart       bool
+	Category        Category
+	CleanupPolicy   Policy
+	TTLHours        int
+	PluginSets      []string
+	ExplicitPlugins []string
+	ExcludePlugins  []string
+	WorldSource     WorldSource
+	CustomJarPath   string
+	Owner           string
+	CredentialID    string
+	SessionID       string
+	Migration       bool
+}
+
+// WorldSource names where an instance's world comes from (empty = fresh).
+type WorldSource struct {
+	Kind string
+	Path string
+}
+
+// Operation is one persisted mutating operation.
+type Operation struct {
+	ID             string
+	Kind           string
+	InstanceID     string
+	State          string
+	Progress       int
+	Error          *OpError
+	TerminalIntent string
+}
+
+// OpError is the operation's persisted error report.
+type OpError struct {
+	Code        string
+	Message     string
+	Retryable   bool
+	Diagnostics string
+}
+
+// Operation states.
+const (
+	OpQueued    = "queued"
+	OpRunning   = "running"
+	OpSucceeded = "succeeded"
+	OpFailed    = "failed"
+)
+
+// Terminal reports whether an operation state is final.
+func (o Operation) Terminal() bool { return o.State == OpSucceeded || o.State == OpFailed }

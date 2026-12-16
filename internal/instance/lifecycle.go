@@ -1,0 +1,878 @@
+// Package instance owns managed Minecraft server instances: ports, process
+// supervision, lifecycle and configuration generation.
+package instance
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"mctest/internal/daemon/auth"
+)
+
+const (
+	// NonHeapPerInstanceMB is the fixed per-instance non-heap allowance (§10.4).
+	NonHeapPerInstanceMB = 512
+	// DaemonReserveMB is RAM kept for the daemon itself (§10.4).
+	DaemonReserveMB = 256
+	// DiskEstimatePerInstanceBytes is the conservative per-instance disk
+	// estimate used by the create quota until provisioning reports real sizes.
+	DiskEstimatePerInstanceBytes int64 = 1 << 30
+
+	tsLayout = "2006-01-02T15:04:05.000Z07:00"
+)
+
+// Process is the subset of a supervised server process the lifecycle drives.
+// *winproc.Proc satisfies it; tests use fakes.
+type Process interface {
+	PID() uint32
+	WaitExit(timeout time.Duration) error
+	KillJob() error
+	Close()
+}
+
+// LifecycleConfig is the lifecycle's settings and its process/filesystem seams.
+type LifecycleConfig struct {
+	MaxConcurrentInstances int
+	RAMBudgetMB            int
+	DiskBudgetBytes        int64
+	PortPoolSize           int // used by constructors that build the PortManager
+	DefaultHeapMB          int
+	MinHeapMB              int
+	StopTimeout            time.Duration // default 30s
+
+	// StartProcess launches a server process. Nil means this build cannot
+	// launch one yet: the operation stays running in STARTING for the
+	// provisioning/readiness integration (P2.5) to finish.
+	StartProcess func(ctx context.Context, inst Instance) (Process, error)
+	// StopProcess stops a launched process. Nil falls back to KillJob.
+	StopProcess func(ctx context.Context, p Process, timeout time.Duration) error
+	// RemoveInstanceDir deletes an instance directory during cleanup. Nil
+	// means os.RemoveAll; the migration/baseline tasks install the safe deleter.
+	RemoveInstanceDir func(path string) error
+}
+
+// Lifecycle drives instance state, operations and reservations.
+type Lifecycle struct {
+	db    *sql.DB
+	ports *PortManager
+	cfg   LifecycleConfig
+
+	mu    sync.Mutex // serializes state-driving calls inside this daemon
+	procs map[string]Process
+}
+
+// NewLifecycle builds a lifecycle over the store, the port manager and cfg.
+func NewLifecycle(db *sql.DB, ports *PortManager, cfg LifecycleConfig) *Lifecycle {
+	if cfg.StopTimeout == 0 {
+		cfg.StopTimeout = 30 * time.Second
+	}
+	if cfg.DefaultHeapMB == 0 {
+		cfg.DefaultHeapMB = 1024
+	}
+	if cfg.MinHeapMB == 0 {
+		cfg.MinHeapMB = 512
+	}
+	if cfg.MaxConcurrentInstances == 0 {
+		cfg.MaxConcurrentInstances = 3
+	}
+	return &Lifecycle{db: db, ports: ports, cfg: cfg, procs: map[string]Process{}}
+}
+
+// queryer is satisfied by *sql.DB and *sql.Tx.
+type queryer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func newID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func nowTS() string { return time.Now().UTC().Format(tsLayout) }
+
+// parseTS reads a stored timestamp; empty means the zero time.
+func parseTS(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	t, _ := time.Parse(tsLayout, s)
+	return t
+}
+
+func nullStr(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+// ---------------------------------------------------------------------------
+// Persistence helpers
+
+func loadInstance(ctx context.Context, q queryer, id string) (Instance, error) {
+	var inst Instance
+	var state, category, policy string
+	var expires, last sql.NullString
+	var credential, session sql.NullString
+	var slot sql.NullInt64
+	var protected int
+	err := q.QueryRowContext(ctx, `SELECT id, state, category, owner, cleanup_policy, ttl_hours,
+			expires_at, last_activity_at, dir, heap_mb, credential_id, session_id,
+			protected_persistent, slot, terminal_intent
+		FROM instances WHERE id = ?`, id).Scan(&inst.ID, &state, &category, &inst.Owner, &policy,
+		&inst.TTLHours, &expires, &last, &inst.Dir, &inst.HeapMB, &credential, &session,
+		&protected, &slot, &inst.TerminalIntent)
+	if err != nil {
+		return Instance{}, err
+	}
+	inst.State = State(state)
+	inst.Category = Category(category)
+	inst.CleanupPolicy = Policy(policy)
+	inst.ExpiresAt = parseTS(expires.String)
+	inst.LastActivity = parseTS(last.String)
+	inst.CredentialID = credential.String
+	inst.SessionID = session.String
+	inst.ProtectedPersistent = protected != 0
+	if slot.Valid {
+		s := Slot{Index: int(slot.Int64), InstanceID: id}
+		err := q.QueryRowContext(ctx, `SELECT game, devmcp, paperws FROM ports WHERE instance_id = ?`, id).
+			Scan(&s.Game, &s.DevMCP, &s.PaperWS)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return Instance{}, err
+		}
+		inst.Slot = s
+	}
+	return inst, nil
+}
+
+func loadOperation(ctx context.Context, q queryer, id string) (Operation, error) {
+	var op Operation
+	var errJSON sql.NullString
+	err := q.QueryRowContext(ctx, `SELECT id, kind, instance_id, state, progress, error_json,
+			desired_terminal_action
+		FROM operations WHERE id = ?`, id).
+		Scan(&op.ID, &op.Kind, &op.InstanceID, &op.State, &op.Progress, &errJSON, &op.TerminalIntent)
+	if err != nil {
+		return Operation{}, err
+	}
+	if errJSON.Valid {
+		var oe OpError
+		if err := json.Unmarshal([]byte(errJSON.String), &oe); err == nil {
+			op.Error = &oe
+		}
+	}
+	return op, nil
+}
+
+func marshalOpError(oe *OpError) any {
+	if oe == nil {
+		return nil
+	}
+	b, err := json.Marshal(oe)
+	if err != nil {
+		return nil
+	}
+	return string(b)
+}
+
+func insertOperation(ctx context.Context, q queryer, op Operation) error {
+	_, err := q.ExecContext(ctx, `INSERT INTO operations(id, kind, instance_id, state, progress,
+			error_json, desired_terminal_action) VALUES (?,?,?,?,?,?,?)`,
+		op.ID, op.Kind, op.InstanceID, op.State, op.Progress, marshalOpError(op.Error), op.TerminalIntent)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return auth.Coded("INVALID_STATE", "another operation is already in progress for instance %s", op.InstanceID)
+		}
+		return err
+	}
+	return nil
+}
+
+func isUniqueViolation(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "UNIQUE constraint failed") ||
+		strings.Contains(err.Error(), "constraint failed: UNIQUE"))
+}
+
+func setState(ctx context.Context, q queryer, id string, st State) error {
+	_, err := q.ExecContext(ctx, `UPDATE instances SET state = ?, updated_at = ? WHERE id = ?`, string(st), nowTS(), id)
+	return err
+}
+
+func setTerminalIntent(ctx context.Context, q queryer, id, intent string) error {
+	_, err := q.ExecContext(ctx, `UPDATE instances SET terminal_intent = ?, cleanup_requested_at = COALESCE(cleanup_requested_at, ?),
+			updated_at = ? WHERE id = ?`, intent, nowTS(), nowTS(), id)
+	return err
+}
+
+func setOpState(ctx context.Context, q queryer, id, st string, opErr *OpError) error {
+	_, err := q.ExecContext(ctx, `UPDATE operations SET state = ?, error_json = ?, updated_at = ? WHERE id = ?`,
+		st, marshalOpError(opErr), nowTS(), id)
+	return err
+}
+
+func setOpIntent(ctx context.Context, q queryer, id, intent string) error {
+	_, err := q.ExecContext(ctx, `UPDATE operations SET desired_terminal_action = ?, updated_at = ? WHERE id = ?`, intent, nowTS(), id)
+	return err
+}
+
+func opError(code string, err error) *OpError {
+	return &OpError{Code: code, Message: err.Error()}
+}
+
+// ---------------------------------------------------------------------------
+// Authorization
+
+func ownerOf(p auth.Principal) string {
+	if p.Class == "agent" && !p.Internal {
+		return "agent:" + p.CredentialID + ":" + p.SessionID
+	}
+	return "user"
+}
+
+// checkPrincipal resolves the authenticated identity and rejects revoked
+// credentials (a principal whose credential row no longer exists).
+func (l *Lifecycle) checkPrincipal(ctx context.Context, q queryer) (auth.Principal, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok {
+		return auth.Principal{}, auth.Coded("FORBIDDEN", "authentication required")
+	}
+	if p.Internal {
+		return p, nil
+	}
+	if p.CredentialID != "" {
+		var one int
+		err := q.QueryRowContext(ctx, `SELECT 1 FROM credentials WHERE id = ?`, p.CredentialID).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return auth.Principal{}, auth.Coded("UNAUTHORIZED", "credential revoked")
+		}
+		if err != nil {
+			return auth.Principal{}, err
+		}
+	}
+	return p, nil
+}
+
+func notFound() error { return auth.Coded("NOT_FOUND", "instance not found") }
+
+// forbiddenOwner is deliberately shaped exactly like notFound: an agent must
+// not learn whether someone else's instance exists.
+func forbiddenOwner() error { return auth.Coded("FORBIDDEN_OWNER", "instance not found") }
+
+func (l *Lifecycle) authorizeInstance(ctx context.Context, id string) (Instance, auth.Principal, error) {
+	p, err := l.checkPrincipal(ctx, l.db)
+	if err != nil {
+		return Instance{}, p, err
+	}
+	inst, err := loadInstance(ctx, l.db, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Instance{}, p, notFound()
+	}
+	if err != nil {
+		return Instance{}, p, err
+	}
+	if p.Internal || p.Class == "admin" {
+		return inst, p, nil
+	}
+	if p.Class != "agent" {
+		return Instance{}, p, auth.Coded("FORBIDDEN_SCOPE", "agent credential required")
+	}
+	if inst.Category != Temporary {
+		return Instance{}, p, auth.Coded("FORBIDDEN_SCOPE", "persistent instances are admin-managed")
+	}
+	if inst.Owner != ownerOf(p) {
+		return Instance{}, p, forbiddenOwner()
+	}
+	return inst, p, nil
+}
+
+// normalizeCreate applies the server-side identity rules: agents can only
+// create temporary instances owned by their own credential/session, and
+// Migration is reserved for the internal migration principal.
+func normalizeCreate(req CreateRequest, p auth.Principal) (CreateRequest, error) {
+	if !p.Internal && p.Class != "admin" && p.Class != "agent" {
+		return req, auth.Coded("FORBIDDEN_SCOPE", "agent credential required")
+	}
+	if !p.Internal && p.Class == "agent" {
+		if req.Category == Persistent || req.Migration || req.Owner != "" ||
+			req.CredentialID != "" || req.SessionID != "" {
+			return req, auth.Coded("FORBIDDEN_SCOPE",
+				"agents may only create temporary instances owned by their own credential and session")
+		}
+		req.Category = Temporary
+		req.Owner = ownerOf(p)
+		req.CredentialID = p.CredentialID
+		req.SessionID = p.SessionID
+		return req, nil
+	}
+	if req.Migration && !p.Internal {
+		return req, auth.Coded("FORBIDDEN_SCOPE", "migration requires the internal migration principal")
+	}
+	if req.Category == "" {
+		req.Category = Temporary
+	}
+	if req.Owner == "" {
+		req.Owner = "user"
+	}
+	return req, nil
+}
+
+// ---------------------------------------------------------------------------
+// Public service API
+
+// Create validates identity, reserves quota+slot+operation atomically and
+// starts the create operation. With autostart=false the instance lands in
+// STOPPED; with autostart=true the operation stays running in PROVISIONING for
+// the provisioning flow (P2.5) to continue.
+func (l *Lifecycle) Create(ctx context.Context, req CreateRequest) (Operation, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	p, err := l.checkPrincipal(ctx, l.db)
+	if err != nil {
+		return Operation{}, err
+	}
+	req, err = normalizeCreate(req, p)
+	if err != nil {
+		return Operation{}, err
+	}
+
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Operation{}, err
+	}
+	defer tx.Rollback()
+
+	res, err := l.ReserveCreateTx(ctx, tx, req, p)
+	if err != nil {
+		return Operation{}, err
+	}
+	if err := setState(ctx, tx, res.InstanceID, PROVISIONING); err != nil {
+		return Operation{}, err
+	}
+	if err := setOpState(ctx, tx, res.OperationID, OpRunning, nil); err != nil {
+		return Operation{}, err
+	}
+	if !req.Autostart {
+		if err := setState(ctx, tx, res.InstanceID, STOPPED); err != nil {
+			return Operation{}, err
+		}
+		if err := setOpState(ctx, tx, res.OperationID, OpSucceeded, nil); err != nil {
+			return Operation{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Operation{}, err
+	}
+	return loadOperation(ctx, l.db, res.OperationID)
+}
+
+// Start starts a stopped (or failed) instance and returns its operation.
+func (l *Lifecycle) Start(ctx context.Context, instanceID string) (Operation, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	inst, _, err := l.authorizeInstance(ctx, instanceID)
+	if err != nil {
+		return Operation{}, err
+	}
+	return l.startLocked(ctx, inst, "start")
+}
+
+// Stop gracefully stops a running instance. It never deletes anything.
+func (l *Lifecycle) Stop(ctx context.Context, instanceID string) (Operation, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	inst, _, err := l.authorizeInstance(ctx, instanceID)
+	if err != nil {
+		return Operation{}, err
+	}
+	switch inst.State {
+	case READY, STARTING:
+	default:
+		return Operation{}, auth.Coded("INVALID_STATE", "cannot stop instance in state %s", inst.State)
+	}
+	op, err := l.beginOperation(ctx, inst.ID, "stop", "none")
+	if err != nil {
+		return Operation{}, err
+	}
+	to, err := Next(inst.State, EvStopReq)
+	if err != nil {
+		return Operation{}, err
+	}
+	if err := setState(ctx, l.db, inst.ID, to); err != nil {
+		return Operation{}, err
+	}
+	if err := l.stopProcessLocked(ctx, inst, op); err != nil {
+		return l.loadOp(ctx, op.ID)
+	}
+	return l.loadOp(ctx, op.ID)
+}
+
+// Restart stops and starts within ONE operation. It never runs cleanup, so a
+// temporary instance's world files survive a restart.
+func (l *Lifecycle) Restart(ctx context.Context, instanceID string) (Operation, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	inst, _, err := l.authorizeInstance(ctx, instanceID)
+	if err != nil {
+		return Operation{}, err
+	}
+	switch inst.State {
+	case READY, STARTING, STOPPED:
+	default:
+		return Operation{}, auth.Coded("INVALID_STATE", "cannot restart instance in state %s", inst.State)
+	}
+	op, err := l.beginOperation(ctx, inst.ID, "restart", "none")
+	if err != nil {
+		return Operation{}, err
+	}
+
+	if inst.State == READY || inst.State == STARTING {
+		to, err := Next(inst.State, EvStopReq)
+		if err != nil {
+			return Operation{}, err
+		}
+		if err := setState(ctx, l.db, inst.ID, to); err != nil {
+			return Operation{}, err
+		}
+		if err := l.stopProcessLocked(ctx, inst, op); err != nil {
+			return l.loadOp(ctx, op.ID)
+		}
+		inst.State = STOPPED
+	}
+
+	started, err := l.startForOperation(ctx, inst, op)
+	if err != nil {
+		return started, err
+	}
+	return started, nil
+}
+
+// Destroy requests destruction. A running instance is stopped first; the
+// durable intent (instance.terminal_intent + operation.desired_terminal_action)
+// makes the sequence resumable after a crash. Cleanup errors are reported on a
+// failed operation and leave CLEANUP_FAILED, never a silent STOPPED orphan.
+func (l *Lifecycle) Destroy(ctx context.Context, instanceID string) (Operation, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	inst, _, err := l.authorizeInstance(ctx, instanceID)
+	if err != nil {
+		return Operation{}, err
+	}
+	if inst.State == DELETED {
+		return l.latestDestroyOp(ctx, instanceID)
+	}
+	if err := setTerminalIntent(ctx, l.db, instanceID, "destroy"); err != nil {
+		return Operation{}, err
+	}
+	op, err := l.ensureDestroyOp(ctx, inst.ID)
+	if err != nil {
+		return Operation{}, err
+	}
+	inst, err = loadInstance(ctx, l.db, instanceID)
+	if err != nil {
+		return Operation{}, err
+	}
+	return l.driveDestroyLocked(ctx, inst, op)
+}
+
+// ResumeDestroy continues a persisted destroy intent after a daemon restart.
+func (l *Lifecycle) ResumeDestroy(ctx context.Context, instanceID string) (Operation, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	inst, _, err := l.authorizeInstance(ctx, instanceID)
+	if err != nil {
+		return Operation{}, err
+	}
+	if inst.State == DELETED {
+		return l.latestDestroyOp(ctx, instanceID)
+	}
+	op, err := l.ensureDestroyOp(ctx, inst.ID)
+	if err != nil {
+		return Operation{}, err
+	}
+	inst, err = loadInstance(ctx, l.db, instanceID)
+	if err != nil {
+		return Operation{}, err
+	}
+	return l.driveDestroyLocked(ctx, inst, op)
+}
+
+// Poll returns one operation to a principal that may see it.
+func (l *Lifecycle) Poll(ctx context.Context, opID string) (Operation, error) {
+	p, err := l.checkPrincipal(ctx, l.db)
+	if err != nil {
+		return Operation{}, err
+	}
+	op, err := loadOperation(ctx, l.db, opID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Operation{}, notFound()
+	}
+	if err != nil {
+		return Operation{}, err
+	}
+	inst, err := loadInstance(ctx, l.db, op.InstanceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Operation{}, notFound()
+	}
+	if err != nil {
+		return Operation{}, err
+	}
+	if p.Internal || p.Class == "admin" {
+		return op, nil
+	}
+	if p.Class != "agent" {
+		return Operation{}, auth.Coded("FORBIDDEN_SCOPE", "agent credential required")
+	}
+	if inst.Owner != ownerOf(p) {
+		return Operation{}, forbiddenOwner()
+	}
+	return op, nil
+}
+
+// Get returns one instance the principal may see.
+func (l *Lifecycle) Get(ctx context.Context, id string) (Instance, error) {
+	inst, _, err := l.authorizeInstance(ctx, id)
+	return inst, err
+}
+
+// List returns instances: all for admins, only the agent's own temporary ones
+// otherwise.
+func (l *Lifecycle) List(ctx context.Context) ([]Instance, error) {
+	p, err := l.checkPrincipal(ctx, l.db)
+	if err != nil {
+		return nil, err
+	}
+	query := `SELECT id FROM instances WHERE state <> 'DELETED'`
+	var args []any
+	if !p.Internal && p.Class != "admin" {
+		if p.Class != "agent" {
+			return nil, auth.Coded("FORBIDDEN_SCOPE", "agent credential required")
+		}
+		query += ` AND owner = ? AND category = 'temporary'`
+		args = append(args, ownerOf(p))
+	}
+	query += ` ORDER BY created_at, id`
+	rows, err := l.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	out := make([]Instance, 0, len(ids))
+	for _, id := range ids {
+		inst, err := loadInstance(ctx, l.db, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, inst)
+	}
+	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// Driving operations
+
+func (l *Lifecycle) loadOp(ctx context.Context, id string) (Operation, error) {
+	return loadOperation(ctx, l.db, id)
+}
+
+func (l *Lifecycle) beginOperation(ctx context.Context, instanceID, kind, intent string) (Operation, error) {
+	id, err := newID()
+	if err != nil {
+		return Operation{}, err
+	}
+	op := Operation{ID: id, Kind: kind, InstanceID: instanceID, State: OpRunning, TerminalIntent: intent}
+	if err := insertOperation(ctx, l.db, op); err != nil {
+		return Operation{}, err
+	}
+	return op, nil
+}
+
+func (l *Lifecycle) ensureDestroyOp(ctx context.Context, instanceID string) (Operation, error) {
+	var id string
+	err := l.db.QueryRowContext(ctx, `SELECT id FROM operations WHERE instance_id = ? AND state IN ('queued','running')`,
+		instanceID).Scan(&id)
+	if err == nil {
+		if err := setOpIntent(ctx, l.db, id, "destroy"); err != nil {
+			return Operation{}, err
+		}
+		return loadOperation(ctx, l.db, id)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Operation{}, err
+	}
+	return l.beginOperation(ctx, instanceID, "destroy", "destroy")
+}
+
+func (l *Lifecycle) latestDestroyOp(ctx context.Context, instanceID string) (Operation, error) {
+	var id string
+	err := l.db.QueryRowContext(ctx, `SELECT id FROM operations WHERE instance_id = ? AND kind = 'destroy'
+		ORDER BY created_at DESC, rowid DESC LIMIT 1`, instanceID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Operation{}, auth.Coded("INVALID_STATE", "instance %s is already deleted", instanceID)
+	}
+	if err != nil {
+		return Operation{}, err
+	}
+	return loadOperation(ctx, l.db, id)
+}
+
+// driveDestroyLocked moves an instance toward DELETED according to its state.
+func (l *Lifecycle) driveDestroyLocked(ctx context.Context, inst Instance, op Operation) (Operation, error) {
+	switch inst.State {
+	case READY, STARTING, STOPPING:
+		if err := l.stopForDestroyLocked(ctx, inst, op); err != nil {
+			return l.loadOp(ctx, op.ID)
+		}
+		inst.State = STOPPED
+		fallthrough
+	case STOPPED:
+		if err := l.transitionLocked(ctx, inst.ID, STOPPED, EvDestroyIntent); err != nil {
+			return Operation{}, err
+		}
+		fallthrough
+	case CLEANUP, CLEANUP_FAILED, CREATED, PROVISIONING, FAILED:
+		return l.cleanupLocked(ctx, inst.ID, op)
+	default:
+		return Operation{}, auth.Coded("INVALID_STATE", "cannot destroy instance in state %s", inst.State)
+	}
+}
+
+// stopForDestroyLocked stops the process (if any) and waits for exit, but does
+// not clean up yet.
+func (l *Lifecycle) stopForDestroyLocked(ctx context.Context, inst Instance, op Operation) error {
+	if inst.State != STOPPING {
+		to, err := Next(inst.State, EvDestroy)
+		if err != nil {
+			return err
+		}
+		if err := setState(ctx, l.db, inst.ID, to); err != nil {
+			return err
+		}
+	}
+	l.stopTrackedProcess(ctx, inst.ID)
+	to, err := Next(STOPPING, EvExited)
+	if err != nil {
+		return err
+	}
+	return setState(ctx, l.db, inst.ID, to)
+}
+
+// stopProcessLocked handles a plain stop operation (no cleanup unless a
+// persisted destroy intent says otherwise).
+func (l *Lifecycle) stopProcessLocked(ctx context.Context, inst Instance, op Operation) error {
+	l.stopTrackedProcess(ctx, inst.ID)
+	to, err := Next(STOPPING, EvExited)
+	if err != nil {
+		return err
+	}
+	if err := setState(ctx, l.db, inst.ID, to); err != nil {
+		return err
+	}
+	if inst.TerminalIntent == "destroy" {
+		if err := l.transitionLocked(ctx, inst.ID, STOPPED, EvDestroyIntent); err != nil {
+			return err
+		}
+		_, err := l.cleanupLocked(ctx, inst.ID, op)
+		return err
+	}
+	return setOpState(ctx, l.db, op.ID, OpSucceeded, nil)
+}
+
+func (l *Lifecycle) stopTrackedProcess(ctx context.Context, instanceID string) {
+	p, ok := l.procs[instanceID]
+	if !ok {
+		return
+	}
+	if l.cfg.StopProcess != nil {
+		_ = l.cfg.StopProcess(ctx, p, l.cfg.StopTimeout)
+	} else {
+		_ = p.WaitExit(l.cfg.StopTimeout)
+		_ = p.KillJob()
+	}
+	p.Close()
+	delete(l.procs, instanceID)
+}
+
+func (l *Lifecycle) transitionLocked(ctx context.Context, instanceID string, from State, ev Event) error {
+	to, err := Next(from, ev)
+	if err != nil {
+		return err
+	}
+	return setState(ctx, l.db, instanceID, to)
+}
+
+// cleanupLocked releases ports and the reservation, deletes the instance
+// directory, then marks the instance DELETED. Any failure becomes
+// CLEANUP_FAILED with the error persisted on the operation.
+func (l *Lifecycle) cleanupLocked(ctx context.Context, instanceID string, op Operation) (Operation, error) {
+	inst, err := loadInstance(ctx, l.db, instanceID)
+	if err != nil {
+		return Operation{}, err
+	}
+	if inst.State != CLEANUP {
+		to, err := Next(inst.State, EvDestroy)
+		if err != nil {
+			to, err = Next(inst.State, EvRetryCleanup)
+		}
+		if err != nil {
+			return Operation{}, err
+		}
+		if err := setState(ctx, l.db, instanceID, to); err != nil {
+			return Operation{}, err
+		}
+	}
+
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Operation{}, err
+	}
+	defer tx.Rollback()
+
+	if err := l.ports.ReleaseTx(ctx, tx, instanceID); err != nil {
+		return Operation{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE reservations SET state = 'released', released_at = ?
+		WHERE instance_id = ? AND released_at IS NULL`, nowTS(), instanceID); err != nil {
+		return Operation{}, err
+	}
+	remove := l.cfg.RemoveInstanceDir
+	if remove == nil {
+		remove = os.RemoveAll
+	}
+	if inst.Dir != "" {
+		if err := remove(inst.Dir); err != nil {
+			tx.Rollback()
+			return l.failCleanup(ctx, instanceID, op, err)
+		}
+	}
+	if err := setState(ctx, tx, instanceID, DELETED); err != nil {
+		return Operation{}, err
+	}
+	if err := setOpState(ctx, tx, op.ID, OpSucceeded, nil); err != nil {
+		return Operation{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Operation{}, err
+	}
+	return l.loadOp(ctx, op.ID)
+}
+
+func (l *Lifecycle) failCleanup(ctx context.Context, instanceID string, op Operation, cause error) (Operation, error) {
+	to, err := Next(CLEANUP, EvCleanupErr)
+	if err != nil {
+		return Operation{}, err
+	}
+	if err := setState(ctx, l.db, instanceID, to); err != nil {
+		return Operation{}, err
+	}
+	oe := opError("CLEANUP_FAILED", cause)
+	if err := setOpState(ctx, l.db, op.ID, OpFailed, oe); err != nil {
+		return Operation{}, err
+	}
+	return l.loadOp(ctx, op.ID)
+}
+
+func (l *Lifecycle) startLocked(ctx context.Context, inst Instance, kind string) (Operation, error) {
+	switch inst.State {
+	case STOPPED, FAILED:
+	default:
+		return Operation{}, auth.Coded("INVALID_STATE", "cannot start instance in state %s", inst.State)
+	}
+	op, err := l.beginOperation(ctx, inst.ID, kind, "none")
+	if err != nil {
+		return Operation{}, err
+	}
+	return l.startForOperation(ctx, inst, op)
+}
+
+// startForOperation re-checks resources inside the operation, occupies ports,
+// launches the process and waits for readiness.
+func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Operation) (Operation, error) {
+	var ev Event
+	switch inst.State {
+	case STOPPED:
+		ev = EvStart
+	case FAILED:
+		ev = EvRetryStart
+	default:
+		return Operation{}, auth.Coded("INVALID_STATE", "cannot start instance in state %s", inst.State)
+	}
+
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Operation{}, err
+	}
+	defer tx.Rollback()
+	if err := l.RecheckStartTx(ctx, tx, inst.ID); err != nil {
+		tx.Rollback() // free the single writer connection before touching the DB again
+		_ = setOpState(ctx, l.db, op.ID, OpFailed, opError(auth.CodeOf(err), err))
+		return l.loadOp(ctx, op.ID)
+	}
+	to, err := Next(inst.State, ev)
+	if err != nil {
+		return Operation{}, err
+	}
+	if err := setState(ctx, tx, inst.ID, to); err != nil {
+		return Operation{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Operation{}, err
+	}
+
+	if err := l.ports.OccupyStart(ctx, inst.ID); err != nil {
+		return l.failStarting(ctx, inst.ID, op, err)
+	}
+	if l.cfg.StartProcess == nil {
+		// No launcher in this build: the operation stays running in STARTING
+		// until the readiness integration (P2.5) finishes it.
+		return l.loadOp(ctx, op.ID)
+	}
+	proc, err := l.cfg.StartProcess(ctx, inst)
+	if err != nil {
+		return l.failStarting(ctx, inst.ID, op, err)
+	}
+	l.procs[inst.ID] = proc
+
+	// P1.5 has no readiness probe; a successful launch is treated as READY.
+	if err := l.transitionLocked(ctx, inst.ID, STARTING, EvReadinessOK); err != nil {
+		return Operation{}, err
+	}
+	if err := setOpState(ctx, l.db, op.ID, OpSucceeded, nil); err != nil {
+		return Operation{}, err
+	}
+	return l.loadOp(ctx, op.ID)
+}
+
+func (l *Lifecycle) failStarting(ctx context.Context, instanceID string, op Operation, cause error) (Operation, error) {
+	_ = l.transitionLocked(ctx, instanceID, STARTING, EvExit)
+	oe := opError(auth.CodeOf(cause), cause)
+	if oe.Code == "" {
+		oe.Code = "START_FAILED"
+	}
+	if err := setOpState(ctx, l.db, op.ID, OpFailed, oe); err != nil {
+		return Operation{}, err
+	}
+	return l.loadOp(ctx, op.ID)
+}

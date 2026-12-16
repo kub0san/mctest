@@ -1,0 +1,294 @@
+package instance
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"mctest/internal/daemon/auth"
+	"mctest/internal/store"
+)
+
+func newTestDB(t *testing.T) (*sql.DB, string) {
+	t.Helper()
+	dir := t.TempDir()
+	s, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s.DB(), dir
+}
+
+func testLifecycle(t *testing.T, db *sql.DB, cfg LifecycleConfig) *Lifecycle {
+	t.Helper()
+	if cfg.PortPoolSize == 0 {
+		cfg.PortPoolSize = 8
+	}
+	if cfg.RAMBudgetMB == 0 {
+		cfg.RAMBudgetMB = 8192
+	}
+	if cfg.DiskBudgetBytes == 0 {
+		cfg.DiskBudgetBytes = 20 << 30
+	}
+	if cfg.MaxConcurrentInstances == 0 {
+		cfg.MaxConcurrentInstances = 3
+	}
+	if cfg.DefaultHeapMB == 0 {
+		cfg.DefaultHeapMB = 1024
+	}
+	if cfg.MinHeapMB == 0 {
+		cfg.MinHeapMB = 512
+	}
+	pm, err := NewPorts(cfg.PortPoolSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewLifecycle(db, pm, cfg)
+}
+
+func internalCtx() context.Context {
+	return auth.WithInternalPrincipal(context.Background(), "test")
+}
+
+func seedInstance(t *testing.T, db *sql.DB, id string, st State, cat Category, owner string, pol Policy, dir string) {
+	t.Helper()
+	_, err := db.Exec(`INSERT INTO instances(id, state, category, owner, cleanup_policy, heap_mb, dir)
+		VALUES (?,?,?,?,?,?,?)`, id, string(st), string(cat), owner, string(pol), 1024, dir)
+	if err != nil {
+		t.Fatalf("seed instance %s: %v", id, err)
+	}
+}
+
+func seedOperation(t *testing.T, db *sql.DB, id, kind, instanceID, state, intent string) {
+	t.Helper()
+	_, err := db.Exec(`INSERT INTO operations(id, kind, instance_id, state, desired_terminal_action)
+		VALUES (?,?,?,?,?)`, id, kind, instanceID, state, intent)
+	if err != nil {
+		t.Fatalf("seed operation %s: %v", id, err)
+	}
+}
+
+func countRows(t *testing.T, db *sql.DB, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(query, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func instanceState(t *testing.T, db *sql.DB, id string) State {
+	t.Helper()
+	var s string
+	if err := db.QueryRow(`SELECT state FROM instances WHERE id=?`, id).Scan(&s); err != nil {
+		t.Fatal(err)
+	}
+	return State(s)
+}
+
+func operationState(t *testing.T, db *sql.DB, id string) string {
+	t.Helper()
+	var s string
+	if err := db.QueryRow(`SELECT state FROM operations WHERE id=?`, id).Scan(&s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+type fakeProcess struct{}
+
+func (fakeProcess) PID() uint32            { return 4242 }
+func (fakeProcess) WaitExit(time.Duration) error { return nil }
+func (fakeProcess) KillJob() error         { return nil }
+func (fakeProcess) Close()                {}
+
+func fakeHooks(cfg *LifecycleConfig) {
+	cfg.StartProcess = func(context.Context, Instance) (Process, error) { return fakeProcess{}, nil }
+	cfg.StopProcess = func(context.Context, Process, time.Duration) error { return nil }
+}
+
+func TestTransitionTable(t *testing.T) {
+	cases := []struct {
+		from State
+		ev   Event
+		to   State
+		ok   bool
+	}{
+		{STOPPED, EvStart, STARTING, true},
+		{READY, EvStopReq, STOPPING, true},
+		{READY, EvDestroy, STOPPING, true}, // durable intent: stop first
+		{READY, EvCleanup, CLEANUP, false}, // no shortcut from READY
+		{STOPPING, EvExited, STOPPED, true},
+		{STOPPED, EvDestroyIntent, CLEANUP, true}, // intent applied after exit
+		{CLEANUP, EvCleanupErr, CLEANUP_FAILED, true},
+		{CLEANUP_FAILED, EvRetryCleanup, CLEANUP, true},
+		{STARTING, EvReadinessOK, READY, true},
+		{READY, EvCrash, FAILED, true},
+		{FAILED, EvRetryStart, STARTING, true},
+	}
+	for _, c := range cases {
+		got, err := Next(c.from, c.ev)
+		if c.ok {
+			if err != nil {
+				t.Errorf("Next(%s, %s) error: %v", c.from, c.ev, err)
+				continue
+			}
+			if got != c.to {
+				t.Errorf("Next(%s, %s) = %s, want %s", c.from, c.ev, got, c.to)
+			}
+		} else if err == nil {
+			t.Errorf("Next(%s, %s) = %s, want refusal", c.from, c.ev, got)
+		} else if auth.CodeOf(err) != "INVALID_STATE" {
+			t.Errorf("Next(%s, %s) error code = %q, want INVALID_STATE", c.from, c.ev, auth.CodeOf(err))
+		}
+	}
+}
+
+func TestOneMutatingOperationPerInstance(t *testing.T) {
+	db, _ := newTestDB(t)
+	seedInstance(t, db, "inst-1", STOPPED, Temporary, "user", Immediate, "")
+	seedOperation(t, db, "op-1", "start", "inst-1", "queued", "none")
+
+	if _, err := db.Exec(`INSERT INTO operations(id, kind, instance_id, state) VALUES ('op-2','start','inst-1','running')`); err == nil {
+		t.Fatal("a second mutating operation for the same instance must be rejected by the partial unique index")
+	}
+
+	if _, err := db.Exec(`UPDATE operations SET state='succeeded' WHERE id='op-1'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO operations(id, kind, instance_id, state) VALUES ('op-2','start','inst-1','running')`); err != nil {
+		t.Fatalf("after the first operation finished a new one must be allowed: %v", err)
+	}
+}
+
+func TestDestroyIntentSurvivesCrash(t *testing.T) {
+	db, root := newTestDB(t)
+	l := testLifecycle(t, db, LifecycleConfig{})
+	ctx := internalCtx()
+
+	dir := filepath.Join(root, "instances", "inst-1")
+	world := filepath.Join(dir, "server", "world", "level.dat")
+	if err := os.MkdirAll(filepath.Dir(world), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(world, []byte("world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "inst-1", READY, Temporary, "user", Immediate, dir)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ports.AllocateTx(ctx, tx, "inst-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	// The daemon crashed mid-stop: the instance is STOPPING with the durable
+	// destroy intent persisted on both rows.
+	seedOperation(t, db, "op-1", "destroy", "inst-1", "running", "destroy")
+	if _, err := db.Exec(`UPDATE instances SET state='STOPPING', terminal_intent='destroy' WHERE id='inst-1'`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart: a fresh lifecycle over the same database resumes the intent.
+	l2 := testLifecycle(t, db, LifecycleConfig{})
+	op, err := l2.ResumeDestroy(ctx, "inst-1")
+	if err != nil {
+		t.Fatalf("ResumeDestroy: %v", err)
+	}
+	if op.State != OpSucceeded {
+		t.Fatalf("operation state = %q, want succeeded", op.State)
+	}
+	if got := instanceState(t, db, "inst-1"); got != DELETED {
+		t.Fatalf("instance state = %s, want DELETED", got)
+	}
+	if _, err := os.Stat(world); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("world file must be gone after destroy, stat err = %v", err)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM ports WHERE instance_id='inst-1'`); n != 0 {
+		t.Fatalf("port row left after destroy: %d", n)
+	}
+
+	// A cleanup error is reported on a failed operation, never a silent
+	// STOPPED orphan.
+	dir2 := filepath.Join(root, "instances", "inst-2")
+	if err := os.MkdirAll(dir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "inst-2", CLEANUP, Temporary, "user", Immediate, dir2)
+	seedOperation(t, db, "op-2", "destroy", "inst-2", "running", "destroy")
+	l3 := testLifecycle(t, db, LifecycleConfig{
+		RemoveInstanceDir: func(string) error { return fmt.Errorf("locked by another process") },
+	})
+	op2, err := l3.ResumeDestroy(ctx, "inst-2")
+	if err != nil {
+		t.Fatalf("ResumeDestroy cleanup error must be carried by the operation, got %v", err)
+	}
+	if op2.State != OpFailed || op2.Error == nil {
+		t.Fatalf("cleanup failure must produce a failed operation with a report, got %+v", op2)
+	}
+	if got := instanceState(t, db, "inst-2"); got != CLEANUP_FAILED {
+		t.Fatalf("instance state = %s, want CLEANUP_FAILED (never a silent STOPPED orphan)", got)
+	}
+	if !strings.Contains(op2.Error.Message, "locked by another process") {
+		t.Fatalf("report must carry the cleanup error, got %q", op2.Error.Message)
+	}
+}
+
+func TestRestartNeverRunsSessionCleanup(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	world := filepath.Join(dir, "server", "world", "level.dat")
+	if err := os.MkdirAll(filepath.Dir(world), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(world, []byte("world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "inst-1", READY, Temporary, "user", Immediate, dir)
+
+	cfg := LifecycleConfig{}
+	fakeHooks(&cfg)
+	l := testLifecycle(t, db, cfg)
+	ctx := internalCtx()
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ports.AllocateTx(ctx, tx, "inst-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	op, err := l.Restart(ctx, "inst-1")
+	if err != nil {
+		t.Fatalf("Restart: %v", err)
+	}
+	if op.Kind != "restart" || op.State != OpSucceeded {
+		t.Fatalf("operation = kind %q state %q, want restart/succeeded", op.Kind, op.State)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM operations WHERE instance_id='inst-1'`); n != 1 {
+		t.Fatalf("restart produced %d operations, want exactly 1", n)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM operations WHERE instance_id='inst-1' AND kind='cleanup'`); n != 0 {
+		t.Fatalf("restart ran %d cleanup operations, want 0", n)
+	}
+	if _, err := os.Stat(world); err != nil {
+		t.Fatalf("restart must not touch world files: %v", err)
+	}
+	if got := instanceState(t, db, "inst-1"); got != READY {
+		t.Fatalf("instance state after restart = %s, want READY", got)
+	}
+}

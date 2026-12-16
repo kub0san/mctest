@@ -1,0 +1,239 @@
+package instance
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+	"mctest/internal/daemon/auth"
+)
+
+// Reservation is one create's held quota: its slot, RAM and disk estimate.
+// It stays counted by later creates until ReleaseReservationTx.
+type Reservation struct {
+	ID                string
+	InstanceID        string
+	OperationID       string
+	HeapMB            int
+	NonHeapMB         int
+	DiskEstimateBytes int64
+	Slot              int
+}
+
+// ReserveCreateTx performs the whole create admission inside the caller's
+// transaction: quota check (instance cap, RAM, disk), slot allocation, and the
+// instance, operation and reservation rows. Any failure leaves the caller's
+// transaction clean; the caller rolls it back.
+func (l *Lifecycle) ReserveCreateTx(ctx context.Context, tx *sql.Tx, req CreateRequest, p auth.Principal) (Reservation, error) {
+	req, err := normalizeCreate(req, p)
+	if err != nil {
+		return Reservation{}, err
+	}
+	if req.HeapMB == 0 {
+		req.HeapMB = l.cfg.DefaultHeapMB
+	}
+	if req.HeapMB < l.cfg.MinHeapMB {
+		return Reservation{}, auth.Coded("INVALID_STATE", "heap_mb %d below min_heap_mb %d", req.HeapMB, l.cfg.MinHeapMB)
+	}
+	countsRAM := req.Autostart
+	needRAM := 0
+	if countsRAM {
+		needRAM = req.HeapMB + NonHeapPerInstanceMB
+	}
+
+	active, err := activeCountTx(ctx, tx)
+	if err != nil {
+		return Reservation{}, err
+	}
+	if active+1 > l.cfg.MaxConcurrentInstances {
+		return Reservation{}, auth.Coded("QUOTA_EXCEEDED",
+			"instance limit reached: %d active of %d", active, l.cfg.MaxConcurrentInstances)
+	}
+
+	ramUsed, err := ramUsedTx(ctx, tx, "")
+	if err != nil {
+		return Reservation{}, err
+	}
+	if ramUsed+needRAM > l.cfg.RAMBudgetMB {
+		return Reservation{}, auth.Coded("QUOTA_EXCEEDED",
+			"RAM quota exceeded: %d MB used + %d MB requested > %d MB budget",
+			ramUsed, needRAM, l.cfg.RAMBudgetMB)
+	}
+
+	diskUsed, err := diskUsedTx(ctx, tx, "")
+	if err != nil {
+		return Reservation{}, err
+	}
+	if diskUsed+DiskEstimatePerInstanceBytes > l.cfg.DiskBudgetBytes {
+		return Reservation{}, auth.Coded("QUOTA_EXCEEDED",
+			"disk quota exceeded: %d bytes used + %d estimated > %d bytes budget",
+			diskUsed, DiskEstimatePerInstanceBytes, l.cfg.DiskBudgetBytes)
+	}
+
+	instanceID, err := newID()
+	if err != nil {
+		return Reservation{}, err
+	}
+	opID, err := newID()
+	if err != nil {
+		return Reservation{}, err
+	}
+	resID, err := newID()
+	if err != nil {
+		return Reservation{}, err
+	}
+
+	slot, err := l.ports.AllocateTx(ctx, tx, instanceID)
+	if err != nil {
+		return Reservation{}, err
+	}
+
+	var expires any
+	if req.TTLHours > 0 {
+		expires = time.Now().Add(time.Duration(req.TTLHours) * time.Hour).UTC().Format(tsLayout)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO instances(id, state, category, owner, credential_id,
+			session_id, cleanup_policy, ttl_hours, expires_at, heap_mb, dir)
+		VALUES (?,?,?,?,?,?,?,?,?,?, '')`,
+		instanceID, string(CREATED), string(req.Category), req.Owner, nullStr(req.CredentialID),
+		nullStr(req.SessionID), string(req.CleanupPolicy), req.TTLHours, expires, req.HeapMB); err != nil {
+		return Reservation{}, err
+	}
+	if err := insertOperation(ctx, tx, Operation{
+		ID: opID, Kind: "create", InstanceID: instanceID, State: OpQueued, TerminalIntent: "none",
+	}); err != nil {
+		return Reservation{}, err
+	}
+	counts := 0
+	if countsRAM {
+		counts = 1
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO reservations(id, instance_id, operation_id, heap_mb,
+			non_heap_mb, disk_estimate_bytes, slot, counts_ram) VALUES (?,?,?,?,?,?,?,?)`,
+		resID, instanceID, opID, req.HeapMB, NonHeapPerInstanceMB, DiskEstimatePerInstanceBytes, slot.Index, counts); err != nil {
+		return Reservation{}, err
+	}
+	return Reservation{
+		ID:                resID,
+		InstanceID:        instanceID,
+		OperationID:       opID,
+		HeapMB:            req.HeapMB,
+		NonHeapMB:         NonHeapPerInstanceMB,
+		DiskEstimateBytes: DiskEstimatePerInstanceBytes,
+		Slot:              slot.Index,
+	}, nil
+}
+
+// ReleaseReservationTx frees a reservation and its port slot. It is
+// idempotent: releasing twice (or an unknown id) is a no-op, never a double
+// free.
+func (l *Lifecycle) ReleaseReservationTx(ctx context.Context, tx *sql.Tx, reservationID string) error {
+	var instanceID string
+	var released sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT instance_id, released_at FROM reservations WHERE id = ?`,
+		reservationID).Scan(&instanceID, &released)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if released.Valid {
+		return nil // already released: never free the slot twice
+	}
+	if err := l.ports.ReleaseTx(ctx, tx, instanceID); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE reservations SET state = 'released', released_at = ?
+		WHERE id = ? AND released_at IS NULL`, nowTS(), reservationID)
+	return err
+}
+
+// RecheckStartTx re-validates resources inside the start operation, after a
+// reservation may have been made with autostart=false: RAM now counts for the
+// process and the slot must still be held. Bind-testing the ports happens in
+// OccupyStart immediately before the launch.
+func (l *Lifecycle) RecheckStartTx(ctx context.Context, tx *sql.Tx, instanceID string) error {
+	inst, err := loadInstance(ctx, tx, instanceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return notFound()
+	}
+	if err != nil {
+		return err
+	}
+	if inst.State != STOPPED && inst.State != FAILED {
+		return auth.Coded("INVALID_STATE", "cannot start instance in state %s", inst.State)
+	}
+	ramUsed, err := ramUsedTx(ctx, tx, instanceID)
+	if err != nil {
+		return err
+	}
+	if ramUsed+inst.HeapMB+NonHeapPerInstanceMB > l.cfg.RAMBudgetMB {
+		return auth.Coded("QUOTA_EXCEEDED",
+			"RAM quota exceeded at start: %d MB used + %d MB requested > %d MB budget",
+			ramUsed, inst.HeapMB+NonHeapPerInstanceMB, l.cfg.RAMBudgetMB)
+	}
+	var slot int
+	err = tx.QueryRowContext(ctx, `SELECT slot FROM ports WHERE instance_id = ?`, instanceID).Scan(&slot)
+	if errors.Is(err, sql.ErrNoRows) {
+		return auth.Coded("PORT_UNAVAILABLE", "no port reservation held for %s", instanceID)
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE reservations SET counts_ram = 1
+		WHERE instance_id = ? AND released_at IS NULL`, instanceID)
+	return err
+}
+
+// activeCountTx counts distinct instances that hold or will hold resources:
+// live instance rows, pending create operations and held reservations.
+func activeCountTx(ctx context.Context, tx *sql.Tx) (int, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (
+			SELECT id AS ref FROM instances WHERE state <> 'DELETED'
+			UNION
+			SELECT instance_id FROM operations WHERE kind = 'create' AND state IN ('queued','running')
+			UNION
+			SELECT instance_id FROM reservations WHERE released_at IS NULL)`).Scan(&n)
+	return n, err
+}
+
+// ramUsedTx is the RAM already committed: the daemon reserve plus running
+// instances plus held reservations that count RAM. A running instance is not
+// double-counted with its own reservation. exclude drops one instance's
+// reservation (used by RecheckStartTx).
+func ramUsedTx(ctx context.Context, tx *sql.Tx, exclude string) (int, error) {
+	var running int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(i.heap_mb + ?), 0) FROM instances i
+			WHERE i.state IN ('STARTING','READY','STOPPING')
+			  AND NOT EXISTS (SELECT 1 FROM reservations r WHERE r.instance_id = i.id AND r.released_at IS NULL)`,
+		NonHeapPerInstanceMB).Scan(&running); err != nil {
+		return 0, err
+	}
+	var reserved int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(heap_mb + non_heap_mb), 0)
+		FROM reservations WHERE released_at IS NULL AND counts_ram = 1 AND instance_id <> ?`,
+		exclude).Scan(&reserved); err != nil {
+		return 0, err
+	}
+	return DaemonReserveMB + running + reserved, nil
+}
+
+// diskUsedTx is the disk already committed: held reservations plus estimated
+// footprint of instances without a held reservation.
+func diskUsedTx(ctx context.Context, tx *sql.Tx, exclude string) (int64, error) {
+	var reserved int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(disk_estimate_bytes), 0)
+		FROM reservations WHERE released_at IS NULL AND instance_id <> ?`, exclude).Scan(&reserved); err != nil {
+		return 0, err
+	}
+	var instances int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM instances i
+		WHERE i.state <> 'DELETED'
+		  AND NOT EXISTS (SELECT 1 FROM reservations r WHERE r.instance_id = i.id AND r.released_at IS NULL)`).Scan(&instances); err != nil {
+		return 0, err
+	}
+	return reserved + int64(instances)*DiskEstimatePerInstanceBytes, nil
+}
