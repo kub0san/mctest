@@ -49,9 +49,23 @@ export function RecoveredDialog({ client, isAdmin, onConfirmed }: RecoveredDialo
     };
   }, [client]);
 
+  const conflicts = report?.conflicts ?? [];
   const copy = report ? MODE_COPY[report.mode] : undefined;
-  // A failed fetch keeps the gate closed: never assume the daemon is healthy.
-  const open = !report || (copy !== undefined && !report.confirmed);
+  const title = !report
+    ? "Checking recovery state"
+    : (copy?.title ??
+      (report.mode === "NORMAL"
+        ? "Port conflicts block starting"
+        : "Recovery state requires review"));
+  const explanation =
+    copy?.explanation ??
+    (report?.mode === "NORMAL"
+      ? "The daemon found ports held by another process; starts are refused until the conflicts are resolved."
+      : "The daemon reported a recovery mode this UI does not know. Review the report and conflicts before starting anything.");
+  // Fail closed: a failed fetch, an unconfirmed recovery, an unknown mode or
+  // any unresolved port conflict keeps starts blocked (the daemon's Gate agrees).
+  const open =
+    !report || conflicts.length > 0 || (!report.confirmed && report.mode !== "NORMAL");
 
   useEffect(() => {
     if (!open && !notified.current) {
@@ -84,17 +98,16 @@ export function RecoveredDialog({ client, isAdmin, onConfirmed }: RecoveredDialo
     }
   };
 
-  const conflicts = report?.conflicts ?? [];
   const blocked = report?.blocked_instances ?? [];
 
   return (
     <div role="dialog" aria-modal="true" aria-labelledby="recovery-title" data-testid="recovery-dialog" style={backdrop}>
       <div style={panel}>
         <h2 id="recovery-title" data-testid="recovery-title" style={{ marginTop: 0 }}>
-          {copy?.title ?? "Checking recovery state"}
+          {title}
         </h2>
-        {copy ? (
-          <p data-testid="recovery-explanation">{copy.explanation}</p>
+        {report ? (
+          <p data-testid="recovery-explanation">{explanation}</p>
         ) : (
           <p role="status">Checking recovery state...</p>
         )}

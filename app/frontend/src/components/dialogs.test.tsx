@@ -186,6 +186,53 @@ describe("RecoveredDialog", () => {
     expect(screen.getByRole("alert").textContent).toMatch(/conflict/i);
   });
 
+  it("fails closed for a NORMAL report that still has port conflicts", async () => {
+    const onConfirmed = vi.fn();
+    const client = recoveryClient(
+      async () =>
+        recoveryReport({
+          mode: "NORMAL",
+          conflicts: [{ instance_id: "i-9", port: 25570, role: "game" }],
+        }),
+      async () => recoveryReport(),
+    );
+    render(<RecoveredDialog client={client} isAdmin onConfirmed={onConfirmed} />);
+
+    // A held port blocks starts even without a recovery, so the dialog must not
+    // treat NORMAL as "all clear" while the conflict list is non-empty.
+    expect(await screen.findByTestId("recovery-conflict")).toBeTruthy();
+    expect(screen.getByTestId("recovery-conflict").textContent).toContain("25570");
+    expect(screen.getByTestId("recovery-dialog")).toBeTruthy();
+    expect(onConfirmed).not.toHaveBeenCalled();
+  });
+
+  it("fails closed for an unknown recovery mode", async () => {
+    const onConfirmed = vi.fn();
+    const client = recoveryClient(
+      async () => recoveryReport({ mode: "SOMETHING_NEW" }),
+      async () => recoveryReport(),
+    );
+    render(<RecoveredDialog client={client} isAdmin onConfirmed={onConfirmed} />);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("recovery-title").textContent).toMatch(/review/i),
+    );
+    expect(screen.getByTestId("recovery-dialog")).toBeTruthy();
+    expect(onConfirmed).not.toHaveBeenCalled();
+  });
+
+  it("opens the gate for a clean NORMAL report", async () => {
+    const onConfirmed = vi.fn();
+    const client = recoveryClient(
+      async () => recoveryReport({ mode: "NORMAL" }),
+      async () => recoveryReport(),
+    );
+    render(<RecoveredDialog client={client} isAdmin onConfirmed={onConfirmed} />);
+
+    await waitFor(() => expect(onConfirmed).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId("recovery-dialog")).toBeNull();
+  });
+
   it("hides Confirm from agent credentials", async () => {
     render(
       <RecoveredDialog
