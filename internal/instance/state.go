@@ -1,6 +1,7 @@
 package instance
 
 import (
+	"path/filepath"
 	"time"
 
 	"mctest/internal/daemon/auth"
@@ -146,6 +147,16 @@ type Instance struct {
 	SessionID           string
 	TerminalIntent      string
 	ProtectedPersistent bool
+}
+
+// WorkingDir is the instance's Minecraft server root. Before provisioning
+// records Dir it falls back to the canonical data-root layout.
+func (i Instance) WorkingDir(dataRoot string) string {
+	root := i.Dir
+	if root == "" && dataRoot != "" {
+		root = filepath.Join(dataRoot, "instances", i.ID)
+	}
+	return filepath.Join(root, "server")
 }
 
 // CreateRequest is the create call's input. Owner, CredentialID, SessionID and

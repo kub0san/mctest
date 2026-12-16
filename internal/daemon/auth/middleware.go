@@ -5,20 +5,31 @@ import (
 	"strings"
 )
 
-// Middleware authenticates every request: loopback Host, sane Origin, bearer
-// token -> Principal in the request context. It never reads identity from
-// client-supplied headers; such headers are simply ignored.
-func Middleware(a *Authenticator, port int) func(http.Handler) http.Handler {
+// Protect enforces the loopback Host and Origin policy without requiring a
+// credential. /health and ticket-authenticated WebSocket upgrades use it; the
+// WS ticket itself is presented in the first frame, never in a header or URL.
+func Protect(port int) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !allowedHost(r.Host) {
 				http.Error(w, "FORBIDDEN_HOST", http.StatusForbidden)
 				return
 			}
-			if origin := r.Header.Get("Origin"); origin != "" && !allowedOrigin(origin, port) {
+			if origin := r.Header.Get("Origin"); !AllowedOrigin(origin, port) {
 				http.Error(w, "FORBIDDEN_ORIGIN", http.StatusForbidden)
 				return
 			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// Middleware authenticates every request: loopback Host, sane Origin, bearer
+// token -> Principal in the request context. It never reads identity from
+// client-supplied headers; such headers are simply ignored.
+func Middleware(a *Authenticator, port int) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return Protect(port)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 			if !ok || token == "" {
 				http.Error(w, "UNAUTHORIZED: bearer token required", http.StatusUnauthorized)
@@ -32,7 +43,7 @@ func Middleware(a *Authenticator, port int) func(http.Handler) http.Handler {
 			}
 			p := Principal{CredentialID: cred.ID, Class: cred.Class, AllowBuild: cred.AllowBuild}
 			next.ServeHTTP(w, r.WithContext(WithPrincipal(r.Context(), p)))
-		})
+		}))
 	}
 }
 
@@ -46,14 +57,21 @@ func allowedHost(host string) bool {
 	return h == "127.0.0.1" || h == "localhost" || h == "[::1]"
 }
 
-// allowedOrigin permits the local UI/dev origins plus the Wails app origin.
-// Requests without an Origin (CLI, MCP) were already allowed by the check.
-func allowedOrigin(origin string, port int) bool {
+// AllowedOrigin is the single origin policy for HTTP and WS. An absent Origin
+// (CLI/MCP) is allowed; loopback on the daemon port is the browser fallback;
+// the Wails runtime origins are allowed for the desktop app.
+func AllowedOrigin(origin string, port int) bool {
 	switch origin {
+	case "":
+		return true // non-browser clients send no Origin
+	case "http://127.0.0.1:" + itoa(port), "http://localhost:" + itoa(port):
+		return true // local browser fallback
+	case "http://localhost:34115":
+		return true // VERIFY-AT-P3: Wails v3 dev-server origin
 	case "wails://wails", "http://wails.localhost":
-		return true
+		return true // VERIFY-AT-P3: Wails v3 production runtime origin
 	}
-	return origin == "http://127.0.0.1:"+itoa(port) || origin == "http://localhost:"+itoa(port)
+	return false
 }
 
 func itoa(n int) string {

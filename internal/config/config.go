@@ -34,6 +34,8 @@ type Config struct {
 	JavaSearchPaths        []string `toml:"java_search_paths"`
 	DBBackupIntervalHours  int      `toml:"db_backup_interval_hours"`
 	DBBackupRetention      int      `toml:"db_backup_retention"`
+	// EventRetention bounds the events/activity table (cursor replay window).
+	EventRetention int `toml:"event_retention"`
 
 	// CleanupPlayerRecheckSeconds is the re-check interval while a destroy is
 	// deferred by online players (default 30).
@@ -66,6 +68,7 @@ func Default() Config {
 		JavaSearchPaths:        []string{`C:\Tools\Java`},
 		DBBackupIntervalHours:  6,
 		DBBackupRetention:      10,
+		EventRetention:         1000,
 
 		CleanupPlayerRecheckSeconds: 30,
 		IdlePlayerPollSeconds:       60,
@@ -95,6 +98,9 @@ func (c Config) Validate() error {
 	}
 	if c.DBBackupRetention < 1 {
 		return fmt.Errorf("db_backup_retention must be >= 1")
+	}
+	if c.EventRetention < 1 {
+		return fmt.Errorf("event_retention must be >= 1")
 	}
 	if c.CleanupPlayerRecheckSeconds < 1 {
 		return fmt.Errorf("cleanup_player_recheck_seconds must be >= 1")

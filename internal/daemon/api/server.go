@@ -1,0 +1,152 @@
+// Package api hosts the daemon's HTTP handlers and the v1 server. The route
+// table is owned by the plan's route matrix: only registered groups exist.
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"syscall"
+	"time"
+
+	"mctest/internal/buildinfo"
+	"mctest/internal/daemon/auth"
+	"mctest/internal/daemon/sessions"
+	"mctest/internal/daemon/ws"
+	"mctest/internal/instance"
+)
+
+const (
+	// MaxBodyBytes bounds every HTTP request body (1 MiB).
+	MaxBodyBytes = 1 << 20
+	// MaxConsoleCommandBytes bounds one console command (4 KiB).
+	MaxConsoleCommandBytes = 4 << 10
+)
+
+// Server is the v1 daemon API composition root: one struct wires the services,
+// the WS transport and the settings file together.
+type Server struct {
+	Auth       *auth.Authenticator
+	Sessions   *sessions.SessionManager
+	Lifecycle  *instance.Lifecycle
+	Tickets    *ws.TicketIssuer
+	Events     *ws.EventBus
+	ConfigPath string
+	DataRoot   string
+	Port       int
+	StartedAt  time.Time
+	Version    string
+	Commit     string
+}
+
+// Handler builds the full route table.
+func (s *Server) Handler() http.Handler { return s.routes() }
+
+func (s *Server) version() string {
+	if s.Version != "" {
+		return s.Version
+	}
+	return buildinfo.Version
+}
+
+func (s *Server) commit() string {
+	if s.Commit != "" {
+		return s.Commit
+	}
+	return buildinfo.Commit
+}
+
+func (s *Server) uptime() time.Duration {
+	start := s.StartedAt
+	if start.IsZero() {
+		start = time.Now()
+	}
+	return time.Since(start)
+}
+
+// ListenAndServe binds 127.0.0.1:<port> (the singleton mechanism) and serves
+// until ctx is canceled. A busy port means another daemon: the error says so
+// and points at the health check instead of pretending the port is free.
+func (s *Server) ListenAndServe(ctx context.Context) error {
+	addr := fmt.Sprintf("127.0.0.1:%d", s.Port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		if isAddrInUse(err) {
+			return fmt.Errorf("mctest daemon already running on %s: check GET http://%s/api/v1/health", addr, addr)
+		}
+		return err
+	}
+	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ln) }()
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		return nil
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
+
+func isAddrInUse(err error) bool {
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "only one usage of each socket address") ||
+		strings.Contains(msg, "address already in use")
+}
+
+// Health is GET /health's body.
+type Health struct {
+	Status        string `json:"status"`
+	Version       string `json:"version"`
+	Commit        string `json:"commit"`
+	UptimeSeconds int64  `json:"uptime_seconds"`
+	Time          string `json:"time"`
+}
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, Health{
+		Status:        "ok",
+		Version:       s.version(),
+		Commit:        s.commit(),
+		UptimeSeconds: int64(s.uptime().Seconds()),
+		Time:          time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+// decodeJSON reads one bounded JSON body. Over the 1 MiB cap is 413, a malformed
+// body is 400; it returns false after writing the error.
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
+	if err := dec.Decode(v); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "REQUEST_TOO_LARGE: body exceeds 1 MiB", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "INVALID_REQUEST: "+err.Error(), http.StatusBadRequest)
+		}
+		return false
+	}
+	return true
+}
+
+// limitBody caps every request body, including handlers that decode directly.
+func limitBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
+		}
+		next.ServeHTTP(w, r)
+	})
+}

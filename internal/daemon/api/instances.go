@@ -80,6 +80,12 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		status = http.StatusTooManyRequests
 	case "PORT_UNAVAILABLE":
 		status = http.StatusConflict
+	case "PATH_ESCAPE", "INVALID_REQUEST", "VALIDATION":
+		status = http.StatusBadRequest
+	case "TOO_LARGE":
+		status = http.StatusRequestEntityTooLarge
+	case "TIMEOUT":
+		status = http.StatusGatewayTimeout
 	}
 	http.Error(w, err.Error(), status)
 }

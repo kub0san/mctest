@@ -620,6 +620,15 @@ func (l *Lifecycle) HasProcess(instanceID string) bool {
 	return ok
 }
 
+// Process returns the tracked process handle for an instance, if any. The
+// console API uses it to write commands to a running server.
+func (l *Lifecycle) Process(instanceID string) (Process, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	p, ok := l.procs[instanceID]
+	return p, ok
+}
+
 // RecordActivity resets the instance's idle clock. Console command execution
 // calls it; player presence calls it from the cleanup sweeper. Log reads and
 // session-lease activity never do.

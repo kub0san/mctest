@@ -2,16 +2,23 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"mctest/internal/daemon/auth"
 	"mctest/internal/daemon/sessions"
+	"mctest/internal/daemon/ws"
+	"mctest/internal/instance"
 	"mctest/internal/store"
 )
 
@@ -95,5 +102,413 @@ func TestAgentCredentialAndSessionFlow(t *testing.T) {
 	// Close it, then it no longer validates.
 	if rr := do(t, h, http.MethodPost, "/api/v1/sessions/"+sess.ID+"/close", created.Token, nil); rr.Code != http.StatusNoContent {
 		t.Fatalf("close: %d %s", rr.Code, rr.Body)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Full daemon harness: real store, auth, sessions, lifecycle, WS transport and
+// the v1 server behind an httptest listener.
+
+type fakeProc struct {
+	mu     sync.Mutex
+	lines  []string
+	killed bool
+}
+
+func (p *fakeProc) PID() uint32                  { return 4242 }
+func (p *fakeProc) WaitExit(time.Duration) error { return nil }
+func (p *fakeProc) KillJob() error               { p.mu.Lock(); p.killed = true; p.mu.Unlock(); return nil }
+func (p *fakeProc) Close()                       {}
+func (p *fakeProc) ConsoleWrite(line string) error {
+	p.mu.Lock()
+	p.lines = append(p.lines, line)
+	p.mu.Unlock()
+	return nil
+}
+
+type testDaemon struct {
+	t         *testing.T
+	dir       string
+	DataRoot  string
+	Store     *store.Store
+	Auth      *auth.Authenticator
+	Sessions  *sessions.SessionManager
+	Lifecycle *instance.Lifecycle
+	Tickets   *ws.TicketIssuer
+	Events    *ws.EventBus
+	S         *Server
+	HTTP      *httptest.Server
+	Admin     string
+	Proc      *fakeProc
+
+	mu        sync.Mutex
+	now       time.Time
+	lastWSURL string
+}
+
+func newAPIDaemon(t *testing.T) *testDaemon {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	a, err := auth.NewAuthenticator(st.DB(), filepath.Join(dir, "credentials"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &testDaemon{
+		t:        t,
+		dir:      dir,
+		DataRoot: dir,
+		Store:    st,
+		Auth:     a,
+		Sessions: sessions.NewSessionManager(st.DB(), 10),
+		Proc:     &fakeProc{},
+		now:      time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC),
+	}
+	clock := func() time.Time {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.now
+	}
+	ports, err := instance.NewPorts(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Lifecycle = instance.NewLifecycle(st.DB(), ports, instance.LifecycleConfig{
+		MaxConcurrentInstances: 10,
+		RAMBudgetMB:            64 * 1024,
+		DiskBudgetBytes:        1 << 40,
+		StartProcess: func(context.Context, instance.Instance) (instance.Process, error) {
+			return d.Proc, nil
+		},
+	})
+	d.Tickets = ws.NewTicketIssuer()
+	d.Tickets.Clock = clock
+	d.Events = ws.NewEventBus(st.DB())
+	d.Events.Clock = clock
+	d.S = &Server{
+		Auth:       a,
+		Sessions:   d.Sessions,
+		Lifecycle:  d.Lifecycle,
+		Tickets:    d.Tickets,
+		Events:     d.Events,
+		ConfigPath: filepath.Join(dir, "config.toml"),
+		DataRoot:   dir,
+		Port:       24817,
+		StartedAt:  time.Now(),
+	}
+	d.HTTP = httptest.NewServer(d.S.Handler())
+	t.Cleanup(d.HTTP.Close)
+
+	tok, err := os.ReadFile(filepath.Join(dir, "credentials", "ui.token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Admin = strings.TrimSpace(string(tok))
+	return d
+}
+
+func (d *testDaemon) request(t *testing.T, method, path, token, session string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := httptest.NewRequest(method, d.HTTP.URL+path, &buf)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if session != "" {
+		req.Header.Set("X-Mctest-Session", session)
+	}
+	rr := httptest.NewRecorder()
+	d.S.Handler().ServeHTTP(rr, req)
+	return rr
+}
+
+func (d *testDaemon) mintAgent(t *testing.T, name string, allowBuild bool) string {
+	t.Helper()
+	tok, err := d.Auth.MintAgent(name, allowBuild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
+func (d *testDaemon) openSession(t *testing.T, token string) string {
+	t.Helper()
+	rr := d.request(t, http.MethodPost, "/api/v1/sessions", token, "", map[string]string{"external_id": "ext"})
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("open session: %d %s", rr.Code, rr.Body)
+	}
+	var sess sessions.Session
+	if err := json.Unmarshal(rr.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+	return sess.ID
+}
+
+func (d *testDaemon) createInstance(t *testing.T, token, session string) string {
+	t.Helper()
+	rr := d.request(t, http.MethodPost, "/api/v1/instances", token, session, map[string]any{"Autostart": false})
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("create instance: %d %s", rr.Code, rr.Body)
+	}
+	var op instance.Operation
+	if err := json.Unmarshal(rr.Body.Bytes(), &op); err != nil {
+		t.Fatal(err)
+	}
+	return op.InstanceID
+}
+
+func (d *testDaemon) PostTicket(t *testing.T, scope string) (string, error) {
+	t.Helper()
+	rr := d.request(t, http.MethodPost, "/api/v1/ws-ticket", d.Admin, "", map[string]string{"scope": scope})
+	if rr.Code != http.StatusOK {
+		return "", fmt.Errorf("ws-ticket: %d %s", rr.Code, rr.Body)
+	}
+	var tk ws.Ticket
+	if err := json.Unmarshal(rr.Body.Bytes(), &tk); err != nil {
+		return "", err
+	}
+	return tk.Value, nil
+}
+
+func (d *testDaemon) AdvanceClock(dt time.Duration) {
+	d.mu.Lock()
+	d.now = d.now.Add(dt)
+	d.mu.Unlock()
+}
+
+func (d *testDaemon) LastWSURL() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastWSURL
+}
+
+// freePort reserves and releases one loopback port.
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	return port
+}
+
+func TestSecondDaemonAlreadyRunning(t *testing.T) {
+	d := newAPIDaemon(t)
+	port := freePort(t)
+	d.S.Port = port
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- d.S.ListenAndServe(ctx) }()
+
+	healthURL := fmt.Sprintf("http://127.0.0.1:%d/api/v1/health", port)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := http.Get(healthURL)
+		if err == nil {
+			resp.Body.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("first daemon never became healthy: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	err := d.S.ListenAndServe(context.Background())
+	if err == nil {
+		t.Fatal("second daemon must fail to bind")
+	}
+	for _, want := range []string{"already running", "/api/v1/health"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("second daemon error %q must contain %q", err, want)
+		}
+	}
+	cancel()
+	select {
+	case <-errCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first daemon did not shut down")
+	}
+}
+
+// TestHTTPPermissionMatrix covers the instance-scoped P1.7 routes for every
+// principal class: admin, agent-own, agent-other, revoked, missing.
+func TestHTTPPermissionMatrix(t *testing.T) {
+	d := newAPIDaemon(t)
+	agentA := d.mintAgent(t, "a", false)
+	sessA := d.openSession(t, agentA)
+	agentB := d.mintAgent(t, "b", false)
+	sessB := d.openSession(t, agentB)
+	idA := d.createInstance(t, agentA, sessA)
+
+	root := filepath.Join(d.DataRoot, "instances", idA, "server")
+	if err := os.MkdirAll(filepath.Join(root, "logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "server.properties"), []byte("motd=test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	revoked := d.mintAgent(t, "gone", false)
+	if err := d.Auth.Revoke("agent-gone"); err != nil {
+		t.Fatal(err)
+	}
+
+	routes := []struct {
+		name   string
+		method string
+		path   string
+		body   any
+	}{
+		{"console", http.MethodPost, "/api/v1/instances/" + idA + "/console", map[string]string{"command": "list"}},
+		{"logs", http.MethodGet, "/api/v1/instances/" + idA + "/logs", nil},
+		{"files", http.MethodGet, "/api/v1/instances/" + idA + "/files?path=.", nil},
+		{"files-content", http.MethodGet, "/api/v1/instances/" + idA + "/files/content?path=server.properties", nil},
+	}
+	for _, tc := range routes {
+		t.Run(tc.name, func(t *testing.T) {
+			if rr := d.request(t, tc.method, tc.path, d.Admin, "", tc.body); rr.Code == http.StatusUnauthorized || rr.Code == http.StatusForbidden || rr.Code == http.StatusNotFound {
+				t.Fatalf("admin denied: %d %s", rr.Code, rr.Body)
+			}
+			if rr := d.request(t, tc.method, tc.path, agentA, sessA, tc.body); rr.Code == http.StatusUnauthorized || rr.Code == http.StatusForbidden || rr.Code == http.StatusNotFound {
+				t.Fatalf("own agent denied: %d %s", rr.Code, rr.Body)
+			}
+			if rr := d.request(t, tc.method, tc.path, agentB, sessB, tc.body); rr.Code != http.StatusNotFound {
+				t.Fatalf("other agent: %d, want 404 (blended with NOT_FOUND): %s", rr.Code, rr.Body)
+			}
+			if rr := d.request(t, tc.method, tc.path, revoked, "", tc.body); rr.Code != http.StatusUnauthorized {
+				t.Fatalf("revoked credential: %d, want 401: %s", rr.Code, rr.Body)
+			}
+			if rr := d.request(t, tc.method, tc.path, "", "", tc.body); rr.Code != http.StatusUnauthorized {
+				t.Fatalf("missing principal: %d, want 401", rr.Code)
+			}
+		})
+	}
+
+	// The console ticket is scoped to the instance the principal may access.
+	t.Run("ws-ticket console scope", func(t *testing.T) {
+		body := map[string]string{"scope": "console:" + idA}
+		if rr := d.request(t, http.MethodPost, "/api/v1/ws-ticket", agentA, sessA, body); rr.Code != http.StatusOK {
+			t.Fatalf("own console ticket: %d %s", rr.Code, rr.Body)
+		}
+		if rr := d.request(t, http.MethodPost, "/api/v1/ws-ticket", agentB, sessB, body); rr.Code != http.StatusNotFound {
+			t.Fatalf("other console ticket: %d, want 404", rr.Code)
+		}
+		if rr := d.request(t, http.MethodPost, "/api/v1/ws-ticket", "", "", body); rr.Code != http.StatusUnauthorized {
+			t.Fatalf("missing principal ticket: %d, want 401", rr.Code)
+		}
+		if rr := d.request(t, http.MethodPost, "/api/v1/ws-ticket", revoked, "", body); rr.Code != http.StatusUnauthorized {
+			t.Fatalf("revoked ticket: %d, want 401", rr.Code)
+		}
+	})
+}
+
+// TestAdminOnlyRoutes: settings read/write are admin-only.
+func TestAdminOnlyRoutes(t *testing.T) {
+	d := newAPIDaemon(t)
+	agent := d.mintAgent(t, "a", false)
+	revoked := d.mintAgent(t, "gone", false)
+	if err := d.Auth.Revoke("agent-gone"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, "/api/v1/settings", nil},
+		{http.MethodPatch, "/api/v1/settings", map[string]any{"DaemonPort": 24817}},
+	} {
+		if rr := d.request(t, tc.method, tc.path, d.Admin, "", tc.body); rr.Code != http.StatusOK {
+			t.Fatalf("%s %s admin: %d %s", tc.method, tc.path, rr.Code, rr.Body)
+		}
+		if rr := d.request(t, tc.method, tc.path, agent, "", tc.body); rr.Code != http.StatusForbidden {
+			t.Fatalf("%s %s agent: %d, want 403", tc.method, tc.path, rr.Code)
+		}
+		if rr := d.request(t, tc.method, tc.path, revoked, "", tc.body); rr.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s revoked: %d, want 401", tc.method, tc.path, rr.Code)
+		}
+		if rr := d.request(t, tc.method, tc.path, "", "", tc.body); rr.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s missing: %d, want 401", tc.method, tc.path, rr.Code)
+		}
+	}
+}
+
+// TestAnyPrincipalRoutes: system info, events tickets and activity accept any
+// authenticated principal; activity is filtered to the agent's own rows.
+func TestAnyPrincipalRoutes(t *testing.T) {
+	d := newAPIDaemon(t)
+	agentA := d.mintAgent(t, "a", false)
+	sessA := d.openSession(t, agentA)
+	revoked := d.mintAgent(t, "gone", false)
+	if err := d.Auth.Revoke("agent-gone"); err != nil {
+		t.Fatal(err)
+	}
+	ownerA := "agent:agent-a:" + sessA
+	if _, err := d.Events.Publish(ws.Event{Type: "activity", Owner: ownerA, Action: "mine"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Events.Publish(ws.Event{Type: "activity", Owner: "agent:agent-b:other", Action: "theirs"}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, "/api/v1/system/info", nil},
+		{http.MethodPost, "/api/v1/ws-ticket", map[string]string{"scope": "events"}},
+		{http.MethodGet, "/api/v1/activity", nil},
+	} {
+		if rr := d.request(t, tc.method, tc.path, d.Admin, "", tc.body); rr.Code != http.StatusOK {
+			t.Fatalf("%s %s admin: %d %s", tc.method, tc.path, rr.Code, rr.Body)
+		}
+		if rr := d.request(t, tc.method, tc.path, agentA, sessA, tc.body); rr.Code != http.StatusOK {
+			t.Fatalf("%s %s agent: %d %s", tc.method, tc.path, rr.Code, rr.Body)
+		}
+		if rr := d.request(t, tc.method, tc.path, revoked, "", tc.body); rr.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s revoked: %d, want 401", tc.method, tc.path, rr.Code)
+		}
+		if rr := d.request(t, tc.method, tc.path, "", "", tc.body); rr.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s missing: %d, want 401", tc.method, tc.path, rr.Code)
+		}
+	}
+
+	var page ActivityPage
+	rr := d.request(t, http.MethodGet, "/api/v1/activity", agentA, sessA, nil)
+	if err := json.Unmarshal(rr.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Items[0].Owner != ownerA {
+		t.Fatalf("agent activity page = %+v, want only its own row", page.Items)
+	}
+}
+
+// TestHealthWithoutPrincipal: /health is unauthenticated but Host/Origin checked.
+func TestHealthWithoutPrincipal(t *testing.T) {
+	d := newAPIDaemon(t)
+	if rr := d.request(t, http.MethodGet, "/api/v1/health", "", "", nil); rr.Code != http.StatusOK {
+		t.Fatalf("health: %d", rr.Code)
+	}
+	req := httptest.NewRequest(http.MethodGet, d.HTTP.URL+"/api/v1/health", nil)
+	req.Header.Set("Origin", "http://evil.com")
+	rr := httptest.NewRecorder()
+	d.S.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("foreign origin health: %d, want 403", rr.Code)
 	}
 }

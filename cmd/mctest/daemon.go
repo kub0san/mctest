@@ -1,0 +1,303 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/windows"
+
+	"mctest/internal/config"
+	"mctest/internal/daemon/api"
+	"mctest/internal/daemon/auth"
+	"mctest/internal/daemon/sessions"
+	"mctest/internal/daemon/ws"
+	"mctest/internal/instance"
+	"mctest/internal/store"
+)
+
+func runDaemon(args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("daemon: run|start|stop|status required")
+	}
+	switch args[0] {
+	case "run":
+		return daemonRun(args[1:], stdout)
+	case "start":
+		return daemonStart(args[1:], stdout)
+	case "stop":
+		return daemonStop(args[1:], stdout)
+	case "status":
+		return daemonStatus(args[1:], stdout)
+	default:
+		return fmt.Errorf("daemon: unknown subcommand %q", args[0])
+	}
+}
+
+func daemonRun(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("daemon run", flag.ContinueOnError)
+	e := &cliEnv{}
+	addGlobalFlags(fs, e)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	root, err := resolveDataRoot(e.dataRoot)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	return daemonServe(ctx, root, stdout)
+}
+
+// daemonServe builds the daemon from the data root and serves until ctx ends.
+// It is the one place the process graph is wired, so tests drive the same
+// path as `mctest daemon run`.
+func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
+	cfgPath := configPath(dataRoot)
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
+		if err := config.Save(cfgPath, cfg); err != nil {
+			return err
+		}
+	}
+	st, err := store.Open(filepath.Join(dataRoot, "db.sqlite"))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	a, err := auth.NewAuthenticator(st.DB(), filepath.Join(dataRoot, "credentials"))
+	if err != nil {
+		return err
+	}
+	sm := sessions.NewSessionManager(st.DB(), 10)
+	events := ws.NewEventBus(st.DB())
+	events.Retention = cfg.EventRetention
+	ports, err := instance.NewPorts(cfg.PortPoolSize)
+	if err != nil {
+		return err
+	}
+	lc := instance.NewLifecycle(st.DB(), ports, instance.LifecycleConfig{
+		MaxConcurrentInstances: cfg.MaxConcurrentInstances,
+		PortPoolSize:           cfg.PortPoolSize,
+		DefaultHeapMB:          cfg.DefaultHeapMB,
+		MinHeapMB:              cfg.MinHeapMB,
+		TempTTLHours:           cfg.TempTTLHours,
+		// StartProcess stays nil in P1.7: provisioning/readiness (P2.5)
+		// installs the real Java launcher.
+	})
+	srv := &api.Server{
+		Auth:       a,
+		Sessions:   sm,
+		Lifecycle:  lc,
+		Tickets:    ws.NewTicketIssuer(),
+		Events:     events,
+		ConfigPath: cfgPath,
+		DataRoot:   dataRoot,
+		Port:       cfg.DaemonPort,
+		StartedAt:  time.Now(),
+	}
+	fmt.Fprintf(stdout, "mctest daemon listening on 127.0.0.1:%d\n", cfg.DaemonPort)
+	return srv.ListenAndServe(ctx)
+}
+
+func pidFilePath(root string) string { return filepath.Join(root, "daemon.pid") }
+
+// daemonUp reports whether something answers the health check at base.
+func daemonUp(base string) bool {
+	c := &http.Client{Timeout: 500 * time.Millisecond}
+	resp, err := c.Get(base + "/api/v1/health")
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+// daemonStart launches `daemon run` detached, records its pid and waits for
+// health. An already-healthy daemon is reported instead of spawning a second
+// one (the port bind would refuse it anyway).
+func daemonStart(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("daemon start", flag.ContinueOnError)
+	e := &cliEnv{}
+	addGlobalFlags(fs, e)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	root, err := resolveDataRoot(e.dataRoot)
+	if err != nil {
+		return err
+	}
+	base := e.baseURL(root)
+	if daemonUp(base) {
+		fmt.Fprintln(stdout, "daemon already running")
+		return nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(root, "logs"), 0o755); err != nil {
+		return err
+	}
+	logf, err := os.OpenFile(filepath.Join(root, "logs", "daemon.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer logf.Close()
+	cmd := exec.Command(exe, "daemon", "run", "--data-root", root)
+	cmd.Stdout = logf
+	cmd.Stderr = logf
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP,
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pid := cmd.Process.Pid
+	if err := writePIDFile(root, pid); err != nil {
+		return err
+	}
+	_ = cmd.Process.Release()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if daemonUp(base) {
+			fmt.Fprintf(stdout, "daemon started (pid %d)\n", pid)
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("daemon did not become healthy at %s", base)
+}
+
+// processAlive checks a pid without assuming it is our child.
+func processAlive(pid int) bool {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(h)
+	var code uint32
+	if err := windows.GetExitCodeProcess(h, &code); err != nil {
+		return false
+	}
+	return code == 259 // STILL_ACTIVE
+}
+
+// processStartTime reads a process's creation time. A stale pid file is only
+// trusted when the pid still names the same process (no PID reuse).
+func processStartTime(pid int) (time.Time, bool) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer windows.CloseHandle(h)
+	var creation, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(0, creation.Nanoseconds()), true
+}
+
+// writePIDFile records pid + creation time so a later stop cannot kill an
+// unrelated process that reused the pid.
+func writePIDFile(root string, pid int) error {
+	started, ok := processStartTime(pid)
+	if !ok {
+		return fmt.Errorf("cannot read start time of process %d", pid)
+	}
+	return os.WriteFile(pidFilePath(root), []byte(fmt.Sprintf("%d %d", pid, started.UnixNano())), 0o644)
+}
+
+// readPIDFile parses "<pid> <unix-nano start>".
+func readPIDFile(root string) (int, time.Time, error) {
+	b, err := os.ReadFile(pidFilePath(root))
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	var pid int
+	var started int64
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d %d", &pid, &started); err != nil {
+		return 0, time.Time{}, fmt.Errorf("daemon pid file is corrupt: %w", err)
+	}
+	return pid, time.Unix(0, started), nil
+}
+
+// daemonStop terminates the daemon recorded in the pid file. P1.7 stops the
+// process (its Job Objects take the servers with it); graceful console-stop
+// shutdown is the P1.8 daemon shutdown path, so --force is accepted but has
+// nothing extra to skip yet.
+func daemonStop(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("daemon stop", flag.ContinueOnError)
+	e := &cliEnv{}
+	addGlobalFlags(fs, e)
+	_ = fs.Bool("force", false, "skip the graceful shutdown wait (P1.8)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	root, err := resolveDataRoot(e.dataRoot)
+	if err != nil {
+		return err
+	}
+	pid, started, err := readPIDFile(root)
+	if errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintln(stdout, "daemon is not running")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if cur, ok := processStartTime(pid); ok && cur.Equal(started) {
+		proc, err := os.FindProcess(pid)
+		if err != nil {
+			return err
+		}
+		if err := proc.Kill(); err != nil {
+			return err
+		}
+		for i := 0; i < 100 && processAlive(pid); i++ {
+			time.Sleep(50 * time.Millisecond)
+		}
+		fmt.Fprintln(stdout, "daemon stopped")
+	} else {
+		fmt.Fprintln(stdout, "daemon is not running (stale pid file)")
+	}
+	if err := os.Remove(pidFilePath(root)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func daemonStatus(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("daemon status", flag.ContinueOnError)
+	e := &cliEnv{}
+	addGlobalFlags(fs, e)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	root, err := resolveDataRoot(e.dataRoot)
+	if err != nil {
+		return err
+	}
+	base := e.baseURL(root)
+	if !daemonUp(base) {
+		fmt.Fprintln(stdout, "daemon is not running")
+		return nil
+	}
+	fmt.Fprintf(stdout, "daemon running at %s\n", base)
+	return nil
+}
