@@ -11,8 +11,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-
-	"golang.org/x/sys/windows"
 )
 
 func main() {
@@ -27,13 +25,13 @@ func main() {
 	}
 
 	marker := ""
-	var probeHandle uint64
+	var probeWrite uint64
 	for _, a := range os.Args[1:] {
 		if v, ok := strings.CutPrefix(a, "--marker="); ok {
 			marker = v
 		}
-		if v, ok := strings.CutPrefix(a, "--probe-handle="); ok {
-			probeHandle, _ = strconv.ParseUint(v, 10, 64)
+		if v, ok := strings.CutPrefix(a, "--probe-write-handle="); ok {
+			probeWrite, _ = strconv.ParseUint(v, 10, 64)
 		}
 	}
 
@@ -59,11 +57,14 @@ func main() {
 		}
 	}
 
-	if probeHandle != 0 {
-		if _, err := windows.WaitForSingleObject(windows.Handle(probeHandle), 0); err != nil {
+	if probeWrite != 0 {
+		f := os.NewFile(uintptr(probeWrite), "probe")
+		if f == nil {
+			fmt.Println("handle-not-inherited")
+		} else if _, err := f.Write([]byte("LEAKED")); err != nil {
 			fmt.Println("handle-not-inherited")
 		} else {
-			fmt.Println("handle-inherited")
+			fmt.Println("handle-write-ok")
 		}
 	}
 

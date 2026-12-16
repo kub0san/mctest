@@ -128,23 +128,23 @@ func TestImmediateDescendantInJobBeforeResume(t *testing.T) {
 
 func TestStdioInheritanceAndHandleList(t *testing.T) {
 	// Stdio round-trips, and an inheritable handle NOT in the attribute list is
-	// not inherited.
+	// not inherited. Collision-proof probe: the child tries to WRITE to the
+	// excluded pipe end; we only fail if the secret actually arrives on it.
 	exe := buildHelper(t)
-	event, err := windows.CreateEvent(nil, 0, 0, nil)
+	pr, pw, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer windows.CloseHandle(event)
-	if err := windows.SetHandleInformation(event, windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
+	defer pr.Close()
+	if err := windows.SetHandleInformation(windows.Handle(pw.Fd()), windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
 		t.Fatal(err)
 	}
 
-	p := launchHelper(t, exe, fmt.Sprintf("--probe-handle=%d", uint64(event)))
+	p := launchHelper(t, exe, fmt.Sprintf("--probe-write-handle=%d", pw.Fd()))
 	out := bufio.NewReader(p.Stdout)
 	readLine(t, out) // child=<pid>
-
 	if got := readLine(t, out); got != "handle-not-inherited" {
-		t.Fatalf("unrelated inheritable handle leaked into the child: %q", got)
+		t.Fatalf("probe handle report = %q", got)
 	}
 
 	if _, err := io.WriteString(p.Stdin, "ping\n"); err != nil {
@@ -155,6 +155,24 @@ func TestStdioInheritanceAndHandleList(t *testing.T) {
 	}
 	if got := readLine(t, bufio.NewReader(p.Stderr)); got != "err:ping" {
 		t.Fatalf("stderr round trip: %q", got)
+	}
+
+	// The child wrote to the probe handle (or failed); the excluded pipe must
+	// never receive the secret.
+	pw.Close()
+	leaked := make(chan []byte, 1)
+	go func() {
+		buf := make([]byte, 64)
+		n, _ := pr.Read(buf)
+		leaked <- buf[:n]
+	}()
+	select {
+	case b := <-leaked:
+		if len(b) > 0 {
+			t.Fatalf("excluded handle leaked into the child: %q", b)
+		}
+	case <-time.After(300 * time.Millisecond):
+		// nothing arrived: the handle was not inherited
 	}
 }
 

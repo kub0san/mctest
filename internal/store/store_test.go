@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,8 +49,20 @@ func TestWALAndMigrations(t *testing.T) {
 	if err := s.DB().QueryRow("SELECT COALESCE(MAX(version),0) FROM schema_migrations").Scan(&max); err != nil {
 		t.Fatal(err)
 	}
-	if max != 1 {
-		t.Errorf("schema version = %d, want 1", max)
+	entries, err := migrationsFS.ReadDir("migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 0
+	for _, e := range entries {
+		var v int
+		fmt.Sscanf(e.Name(), "%04d_", &v)
+		if v > want {
+			want = v
+		}
+	}
+	if max != want {
+		t.Errorf("schema version = %d, want %d (latest embedded migration)", max, want)
 	}
 }
 
