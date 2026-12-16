@@ -21,6 +21,7 @@ import (
 	"mctest/internal/daemon"
 	"mctest/internal/daemon/api"
 	"mctest/internal/daemon/auth"
+	"mctest/internal/daemon/eula"
 	"mctest/internal/daemon/ws"
 	"mctest/internal/instance"
 )
@@ -73,6 +74,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 			return err
 		}
 	}
+	eu := eula.New(filepath.Join(dataRoot, "eula-acceptance.json"), eula.Text)
 	rec, err := daemon.NewRecovery(daemon.RecoveryConfig{
 		DataRoot:     dataRoot,
 		PortPoolSize: cfg.PortPoolSize,
@@ -82,6 +84,16 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 			DefaultHeapMB:          cfg.DefaultHeapMB,
 			MinHeapMB:              cfg.MinHeapMB,
 			TempTTLHours:           cfg.TempTTLHours,
+			EulaGate: func() error {
+				ok, err := eu.Accepted()
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return auth.Coded("EULA_NOT_ACCEPTED", "accept the Minecraft EULA first (mctest eula accept)")
+				}
+				return nil
+			},
 			// StartProcess stays nil in P1.7: provisioning/readiness (P2.5)
 			// installs the real Java launcher.
 		},
@@ -119,6 +131,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		DataRoot:   dataRoot,
 		Port:       cfg.DaemonPort,
 		StartedAt:  time.Now(),
+		Eula:       eu,
 	}
 	// Periodic verified backups along the same path the recovery test uses.
 	if cfg.DBBackupIntervalHours > 0 {

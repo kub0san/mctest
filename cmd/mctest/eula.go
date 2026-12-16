@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,7 +43,16 @@ func runEula(args []string, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "Minecraft EULA: https://aka.ms/MinecraftEULA\nstatus: %s\n", status)
 		return nil
 	case "accept":
-		return fmt.Errorf("eula accept is wired in P2.4: the daemon's admin-only POST /eula/accept owns it")
+		c, err := e.client()
+		if err != nil {
+			return err
+		}
+		var out map[string]any
+		if err := c.do(http.MethodPost, "/api/v1/eula/accept", nil, &out); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Minecraft EULA accepted: %v\n", out)
+		return nil
 	default:
 		return fmt.Errorf("eula: unknown subcommand %q", sub)
 	}

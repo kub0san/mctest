@@ -16,6 +16,7 @@ import (
 	"mctest/internal/buildinfo"
 	"mctest/internal/daemon"
 	"mctest/internal/daemon/auth"
+	"mctest/internal/daemon/eula"
 	"mctest/internal/daemon/sessions"
 	"mctest/internal/daemon/ws"
 	"mctest/internal/instance"
@@ -35,6 +36,7 @@ type Server struct {
 	Sessions   *sessions.SessionManager
 	Lifecycle  *instance.Lifecycle
 	Recovery   *daemon.Recovery
+	Eula       *eula.Eula
 	Tickets    *ws.TicketIssuer
 	Events     *ws.EventBus
 	ConfigPath string

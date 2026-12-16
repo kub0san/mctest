@@ -67,6 +67,9 @@ type LifecycleConfig struct {
 	// StartGate runs before every start attempt. Startup recovery installs it
 	// to block starts after a RECOVERED restore until an admin confirms.
 	StartGate func(instanceID string) error
+	// EulaGate runs before every create. It returns EULA_NOT_ACCEPTED until
+	// the admin has accepted the Minecraft EULA (see daemon/eula).
+	EulaGate func() error
 }
 
 // Lifecycle drives instance state, operations and reservations.
@@ -388,6 +391,11 @@ func (l *Lifecycle) Create(ctx context.Context, req CreateRequest) (Operation, e
 	req, err = normalizeCreate(req, p)
 	if err != nil {
 		return Operation{}, err
+	}
+	if l.cfg.EulaGate != nil {
+		if err := l.cfg.EulaGate(); err != nil {
+			return Operation{}, err
+		}
 	}
 
 	tx, err := l.db.BeginTx(ctx, nil)
