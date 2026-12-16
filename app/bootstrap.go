@@ -226,6 +226,17 @@ func (b *Bootstrapper) ensureToken() error {
 	return nil
 }
 
+// Token returns the ui.token bearer the daemon generated. It is only handed
+// to the UI through the APIConfig binding: never logged, never in a URL.
+func (b *Bootstrapper) Token() (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.ensureToken(); err != nil {
+		return "", err
+	}
+	return b.token, nil
+}
+
 // Credential returns the UI identity implied by ui.token.
 func (b *Bootstrapper) Credential() (auth.Credential, error) {
 	b.mu.Lock()

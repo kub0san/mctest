@@ -1,36 +1,48 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { DaemonService } from "../bindings/mctest/app";
-import { EVENTS_PATH, openWS, wsURL } from "./api/ws";
-import type { Event } from "./api/types";
+import { createClient, type Client } from "./api/client";
+import { Dashboard } from "./pages/Dashboard";
+import { Instances } from "./pages/Instances";
+import { AgentActivity } from "./pages/AgentActivity";
+import { useEventStream } from "./ui/events";
 
 type Status = "starting" | "ready" | "stale" | "error";
+type Tab = "dashboard" | "instances" | "activity";
 
-// The UI holds no bearer token: the Go binding keeps ui.token and mints the
-// short-lived WS ticket, which the socket sends as its first frame. Socket
-// plumbing lives in api/ws.ts so screens share one typed layer.
+interface APIConfig {
+  baseURL: string;
+  token: string;
+}
+
+// Templates, Testing, Performance and Tests tabs are hidden until scheduled:
+// they are simply not rendered.
+const TABS: { id: Tab; label: string }[] = [
+  { id: "dashboard", label: "Dashboard" },
+  { id: "instances", label: "Instances" },
+  { id: "activity", label: "Agent Activity" },
+];
+
+// The UI builds its typed client from the Go-owned APIConfig binding. The
+// token stays in memory: never hardcoded, logged or put in a URL.
 function App() {
   const [status, setStatus] = useState<Status>("starting");
   const [message, setMessage] = useState("Locating the daemon...");
-  const [socketURL, setSocketURL] = useState("");
-  const [events, setEvents] = useState<Event[]>([]);
+  const [config, setConfig] = useState<APIConfig | null>(null);
+  const [tab, setTab] = useState<Tab>("dashboard");
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    let socket: WebSocket | undefined;
     let cancelled = false;
 
     const connect = async () => {
       try {
-        const baseURL = await DaemonService.EnsureDaemon();
-        const ticket = await DaemonService.Ticket("events");
-        const url = wsURL(baseURL, EVENTS_PATH);
-        setSocketURL(url);
+        await DaemonService.EnsureDaemon();
+        const cfg = await DaemonService.APIConfig();
+        if (!cfg) throw new Error("the daemon returned no API configuration");
+        if (cancelled) return;
+        setConfig({ baseURL: cfg.BaseURL, token: cfg.Token });
         setStatus("ready");
-        setMessage("Connected to the events stream");
-        socket = openWS(url, ticket, {
-          onEvent: (event) => setEvents((prev) => [event, ...prev].slice(0, 20)),
-          onError: () => setMessage("Events socket error"),
-        });
+        setMessage("Connected");
       } catch (err) {
         if (cancelled) return;
         const text = err instanceof Error ? err.message : String(err);
@@ -59,9 +71,17 @@ function App() {
     void connect();
     return () => {
       cancelled = true;
-      socket?.close();
     };
   }, [attempt]);
+
+  const client: Client | null = useMemo(
+    () => (config ? createClient(config.baseURL, config.token) : null),
+    [config],
+  );
+  const { stale, resyncCount } = useEventStream(
+    config?.baseURL ?? null,
+    config?.token ?? null,
+  );
 
   return (
     <main
@@ -74,23 +94,42 @@ function App() {
       }}
     >
       <h1 style={{ fontSize: "1.1rem", margin: 0 }}>mctest desktop</h1>
-      <p data-testid="status">
-        [{status}] {message}
-      </p>
-      {socketURL && (
-        <p style={{ color: "#7f8bb5" }}>
-          events socket: <code>{socketURL}</code> (no token, no ticket)
-        </p>
-      )}
-      <h2 style={{ fontSize: "0.9rem" }}>Recent events</h2>
-      <ul>
-        {events.length === 0 && <li style={{ color: "#7f8bb5" }}>none yet</li>}
-        {events.map((event, i) => (
-          <li key={i}>
-            <code>{JSON.stringify(event)}</code>
-          </li>
+      <nav style={{ display: "flex", gap: "0.5rem", margin: "1rem 0" }}>
+        {TABS.map((t) => (
+          <button
+            key={t.id}
+            onClick={() => setTab(t.id)}
+            aria-pressed={tab === t.id}
+            style={{
+              background: tab === t.id ? "#253052" : "transparent",
+              color: "inherit",
+              border: "1px solid #253052",
+              borderRadius: 4,
+              padding: "0.3rem 0.7rem",
+              cursor: "pointer",
+            }}
+          >
+            {t.label}
+          </button>
         ))}
-      </ul>
+      </nav>
+      {status !== "ready" || !client ? (
+        <p data-testid="status">
+          [{status}] {message}
+        </p>
+      ) : (
+        <>
+          {tab === "dashboard" && (
+            <Dashboard client={client} stale={stale} refreshKey={resyncCount} />
+          )}
+          {tab === "instances" && (
+            <Instances client={client} stale={stale} refreshKey={resyncCount} />
+          )}
+          {tab === "activity" && (
+            <AgentActivity client={client} stale={stale} refreshKey={resyncCount} />
+          )}
+        </>
+      )}
     </main>
   );
 }

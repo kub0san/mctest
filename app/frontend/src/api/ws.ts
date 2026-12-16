@@ -17,6 +17,9 @@ export interface EventHandlers {
   onOpen?: () => void;
   onError?: (event: unknown) => void;
   onClose?: () => void;
+  /** onResync fires when the daemon's replay cursor is stale: drop it and
+   * refetch full state. The socket itself stays open. */
+  onResync?: () => void;
 }
 
 /** openWS opens a socket and authenticates it with ticket in the first frame. */
@@ -28,7 +31,14 @@ export function openWS(url: string, ticket: string, handlers: EventHandlers = {}
     handlers.onOpen?.();
   };
   socket.onmessage = (msg: MessageEvent) => {
-    handlers.onEvent?.(JSON.parse(String(msg.data)) as Event);
+    const frame = JSON.parse(String(msg.data)) as Event | { type?: string };
+    if (typeof (frame as Event).seq !== "number") {
+      // Control frames carry no seq: "ready" after auth, "resync" when the
+      // replay cursor fell out of the retention window.
+      if (frame.type === "resync") handlers.onResync?.();
+      return;
+    }
+    handlers.onEvent?.(frame as Event);
   };
   socket.onerror = (event) => handlers.onError?.(event);
   socket.onclose = () => handlers.onClose?.();
@@ -55,28 +65,41 @@ export async function openTicketWS(
   const client = createClient(baseURL, token);
   let lastEventSeq = 0;
   let socket: WebSocket | undefined;
-
-  const tracked: EventHandlers = {
-    ...handlers,
-    onEvent: (event) => {
-      if (typeof event.seq === "number" && event.seq > lastEventSeq) lastEventSeq = event.seq;
-      handlers.onEvent?.(event);
-    },
-  };
+  // generation silences the close of a socket we replaced on purpose; closed
+  // silences every close after close().
+  let generation = 0;
+  let closed = false;
 
   const connect = async (cursor?: number): Promise<void> => {
     const { ticket } = await client.wsTicket(scope);
-    socket = openWS(wsURL(baseURL, EVENTS_PATH, cursor), ticket, tracked);
+    const gen = ++generation;
+    socket = openWS(wsURL(baseURL, EVENTS_PATH, cursor), ticket, {
+      ...handlers,
+      onEvent: (event) => {
+        if (typeof event.seq === "number" && event.seq > lastEventSeq) lastEventSeq = event.seq;
+        handlers.onEvent?.(event);
+      },
+      onResync: () => {
+        lastEventSeq = 0;
+        handlers.onResync?.();
+      },
+      onClose: () => {
+        if (gen === generation && !closed) handlers.onClose?.();
+      },
+    });
   };
 
   await connect();
 
   return {
     async reconnect(useLastCursor: boolean): Promise<void> {
+      generation++;
       socket?.close();
-      await connect(useLastCursor ? lastEventSeq : undefined);
+      // A cleared cursor (0 after a resync) reconnects without a cursor.
+      await connect(useLastCursor && lastEventSeq > 0 ? lastEventSeq : undefined);
     },
     close(): void {
+      closed = true;
       socket?.close();
     },
   };

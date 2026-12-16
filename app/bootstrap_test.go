@@ -244,6 +244,41 @@ func TestTicketOverAuthenticatedHTTP(t *testing.T) {
 	}
 }
 
+// TestAPIConfigReturnsBaseURLAndToken is the binding the frontend uses to build
+// its typed client: the daemon address plus the ui.token bearer.
+func TestAPIConfigReturnsBaseURLAndToken(t *testing.T) {
+	b := testBootstrapper(t, "http://127.0.0.1:24817")
+	cfg, err := (&DaemonService{Boot: b}).APIConfig()
+	if err != nil {
+		t.Fatalf("APIConfig: %v", err)
+	}
+	if cfg.BaseURL != "http://127.0.0.1:24817" {
+		t.Errorf("BaseURL = %q", cfg.BaseURL)
+	}
+	if cfg.Token != "secret-ui-token" {
+		t.Errorf("Token = %q, want the ui.token contents", cfg.Token)
+	}
+	if strings.Contains(cfg.BaseURL, cfg.Token) {
+		t.Error("token leaked into the base URL")
+	}
+}
+
+// A missing ui.token is an error the UI can show, never a panic or an empty
+// token it would send as a bearer.
+func TestAPIConfigMissingTokenIsAnError(t *testing.T) {
+	b := &Bootstrapper{DataRoot: t.TempDir(), BaseURL: "http://127.0.0.1:1"}
+	cfg, err := (&DaemonService{Boot: b}).APIConfig()
+	if err == nil {
+		t.Fatal("missing ui.token: want an error")
+	}
+	if cfg != nil {
+		t.Fatalf("missing ui.token: got %+v, want nil", cfg)
+	}
+	if !strings.Contains(err.Error(), "ui.token") {
+		t.Errorf("error %q does not name ui.token", err)
+	}
+}
+
 // TestConcurrentEnsureDaemonStartsOnce is the StrictMode double-effect case: two
 // EnsureDaemon calls race while the daemon is down, and exactly one
 // `daemon start` may run - a second child would overwrite the real pid file.

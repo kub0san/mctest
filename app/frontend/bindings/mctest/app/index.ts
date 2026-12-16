@@ -5,3 +5,7 @@ import * as DaemonService from "./daemonservice.js";
 export {
     DaemonService
 };
+
+export type {
+    APIConfigResult
+} from "./models.js";

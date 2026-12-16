@@ -18,9 +18,9 @@ import (
 	"mctest/internal/daemon/auth"
 )
 
-// DaemonService is the thin Wails binding over the Bootstrapper. The bearer
-// token never crosses into the frontend: the UI only receives the base URL and
-// short-lived WS tickets.
+// DaemonService is the thin Wails binding over the Bootstrapper. The UI gets
+// the daemon address and (via APIConfig only) the ui.token bearer, which it
+// never logs and never puts in a URL; WS sockets still use short-lived tickets.
 type DaemonService struct{ Boot *Bootstrapper }
 
 // ServiceName keeps the generated binding stable across renames.
@@ -53,6 +53,22 @@ func (d *DaemonService) Ticket(scope string) (string, error) {
 
 // BaseURL is the daemon address the UI connects to.
 func (d *DaemonService) BaseURL() string { return d.Boot.baseURL() }
+
+// APIConfigResult is what the UI needs to build its typed client: the daemon
+// base URL and the ui.token bearer. The token never appears in a URL or a log.
+type APIConfigResult struct {
+	BaseURL string
+	Token   string
+}
+
+// APIConfig hands the UI its daemon address and bearer token at startup.
+func (d *DaemonService) APIConfig() (*APIConfigResult, error) {
+	token, err := d.Boot.Token()
+	if err != nil {
+		return nil, err
+	}
+	return &APIConfigResult{BaseURL: d.Boot.baseURL(), Token: token}, nil
+}
 
 func main() {
 	dataRoot, err := defaultDataRoot()
