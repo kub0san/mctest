@@ -3,6 +3,7 @@ package daemon_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -48,12 +49,14 @@ type harness struct {
 	proc *fakeProc
 	// heldPorts models foreign listeners for the injected BindTest.
 	heldPorts map[int]bool
+	// players is the injected player-presence view (cleanup deferral).
+	players map[string]int
 }
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	h := &harness{t: t, dir: t.TempDir(), ctx: auth.WithInternalPrincipal(context.Background(), "test"),
-		heldPorts: map[int]bool{}}
+		heldPorts: map[int]bool{}, players: map[string]int{}}
 	h.proc = &fakeProc{pids: []uint32{4242}}
 	h.restart()
 	t.Cleanup(h.crash)
@@ -80,6 +83,9 @@ func (h *harness) newRecovery() *daemon.Recovery {
 		},
 		SessionLeaseMinutes: 10,
 		Clock:               func() time.Time { return fixedNow },
+		CleanupConfig: instance.CleanupConfig{
+			Players: func(id string) (int, error) { return h.players[id], nil },
+		},
 		BindTest: func(port int) error {
 			if h.heldPorts[port] {
 				return fmt.Errorf("port %d held by a foreign listener", port)
@@ -138,6 +144,11 @@ func (h *harness) count(query string, args ...any) int {
 
 func (h *harness) instanceExists(id string) bool {
 	return h.count(`SELECT COUNT(*) FROM instances WHERE id = ?`, id) == 1
+}
+
+// instanceLive is true while the row is not DELETED (destroy keeps the row).
+func (h *harness) instanceLive(id string) bool {
+	return h.count(`SELECT COUNT(*) FROM instances WHERE id = ? AND state <> 'DELETED'`, id) == 1
 }
 
 func (h *harness) instanceState(id string) (string, string) {
@@ -419,6 +430,8 @@ func TestRecoveryMatrix(t *testing.T) {
 		}
 		ma.State = instance.FAILED
 		ma.Owner = "ghost"
+		ma.BaselineID = "keep-baseline"
+		ma.ArtifactPath = "server/keep.jar"
 		if err := instance.WriteMirror(rootA, ma); err != nil {
 			t.Fatal(err)
 		}
@@ -451,6 +464,9 @@ func TestRecoveryMatrix(t *testing.T) {
 		}
 		if rewritten.State != instance.STOPPED || rewritten.Owner != "user" {
 			t.Fatalf("mirror not rewritten from DB: %+v", rewritten)
+		}
+		if rewritten.BaselineID != "keep-baseline" || rewritten.ArtifactPath != "server/keep.jar" {
+			t.Fatalf("baseline/artifact references dropped on rewrite: %+v", rewritten)
 		}
 		var recovered string
 		if err := h.st.DB().QueryRow(`SELECT recovered_mode FROM instances WHERE id = 'mirror-only-c'`).Scan(&recovered); err != nil {
@@ -610,6 +626,167 @@ func TestInterruptedOperationsReconciled(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(h.dir, "instances", id, instance.MirrorName)); !os.IsNotExist(err) {
 			t.Fatalf("mirror of destroyed instance %s survived", id)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1
+
+// Finding 1: a marker-present but empty (truncated) db.sqlite must enter
+// recovery, never open as a fresh empty DB.
+func TestEmptyExistingDBEntersRecovery(t *testing.T) {
+	t.Run("restores a backup", func(t *testing.T) {
+		h := newHarness(t)
+		id := h.create(instance.CreateRequest{Category: instance.Temporary})
+		h.st.RunBackupTimerOnce()
+
+		h.crash()
+		if err := os.WriteFile(h.dbPath(), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res := h.restart()
+		if res.Mode != daemon.ModeRecovered {
+			t.Fatalf("mode = %q, want RECOVERED (an empty DB is not a first run)", res.Mode)
+		}
+		if !h.instanceExists(id) {
+			t.Fatal("the restored backup lost the instance")
+		}
+	})
+
+	t.Run("rebuilds from mirrors without a backup", func(t *testing.T) {
+		h := newHarness(t)
+		id := h.create(instance.CreateRequest{Category: instance.Temporary})
+
+		h.crash()
+		if err := os.WriteFile(h.dbPath(), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res := h.restart()
+		if res.Mode != daemon.ModeRebuild {
+			t.Fatalf("mode = %q, want RECOVERED_REBUILD", res.Mode)
+		}
+		if !h.instanceExists(id) {
+			t.Fatal("the mirror rebuild did not re-add the instance")
+		}
+	})
+}
+
+// Finding 2: rewriting the mirror must never recreate a missing instance dir,
+// and an unreadable old mirror is reported as lost instead of silently
+// forgotten.
+func TestMissingInstanceDirNotRecreated(t *testing.T) {
+	h := newHarness(t)
+	id := h.create(instance.CreateRequest{Category: instance.Temporary})
+	root := filepath.Join(h.dir, "instances", id)
+	m, err := instance.ReadMirror(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.BaselineID = "base-1"
+	m.ArtifactPath = "server/server.jar"
+	if err := instance.WriteMirror(root, m); err != nil {
+		t.Fatal(err)
+	}
+	h.st.RunBackupTimerOnce()
+
+	// The instance directory (and with it the mirror) vanished while the DB
+	// still knows the instance.
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	h.crash()
+	h.corruptDB()
+	res := h.restart()
+
+	if !contains(res.MissingDirs, root) {
+		t.Fatalf("missing dir %s not reported: %v", root, res.MissingDirs)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("recovery recreated %s just to write a mirror", root)
+	}
+	if !strings.Contains(strings.Join(res.LostMirrorData, "\n"), id) {
+		t.Fatalf("lost mirror data for %s not reported: %v", id, res.LostMirrorData)
+	}
+}
+
+// Finding 3: a salvaged instance keeps its mirror's credential/session link,
+// so an ended session's cleanup policy reaches it - and the destroy is still
+// player-deferred.
+func TestSalvagedInstanceGetsEndedSessionCleanup(t *testing.T) {
+	h := newHarness(t)
+	a := h.authenticator()
+	agentTok, err := a.MintAgent("opencode", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred, err := a.Verify(agentTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := h.sm.Register(cred, "ext-salvage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.st.RunBackupTimerOnce()
+
+	// Mirrors written after the backup: only salvage can bring these rows back.
+	salvage := func(id string, policy instance.Policy) string {
+		dir := filepath.Join(h.dir, "instances", id)
+		if err := instance.WriteMirror(dir, instance.Mirror{
+			ID: id, State: instance.STOPPED, Category: instance.Temporary, Owner: "user",
+			HeapMB: 1024, Dir: dir, CleanupPolicy: policy,
+			CredentialID: cred.ID, SessionID: sess.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	immediate := salvage("salvage-immediate", instance.Immediate)
+	deferred := salvage("salvage-timeout", instance.Timeout)
+
+	h.crash()
+	h.corruptDB()
+	res := h.restart()
+	if res.Mode != daemon.ModeRecovered {
+		t.Fatalf("mode = %q", res.Mode)
+	}
+
+	// The immediate instance's ended session ran its cleanup policy.
+	if h.instanceLive(immediate) {
+		state, reason := h.instanceState(immediate)
+		var policy string
+		h.st.DB().QueryRow(`SELECT cleanup_policy FROM instances WHERE id = ?`, immediate).Scan(&policy)
+		t.Fatalf("immediate-policy salvaged instance was not cleaned up on session end (state %s/%s policy %s errors %v)",
+			state, reason, policy, res.Errors)
+	}
+	// The other one kept the session link from its mirror.
+	var sessionID, credentialID sql.NullString
+	if err := h.st.DB().QueryRow(`SELECT session_id, credential_id FROM instances WHERE id = ?`, deferred).
+		Scan(&sessionID, &credentialID); err != nil {
+		t.Fatalf("salvaged instance not re-added: %v", err)
+	}
+	if sessionID.String != sess.ID || credentialID.String != cred.ID {
+		t.Fatalf("salvaged links = session %q credential %q, want %q/%q",
+			sessionID.String, credentialID.String, sess.ID, cred.ID)
+	}
+
+	// Player deferral: while a player is online the ended session's destroy is
+	// deferred; once the server is empty it runs.
+	h.st.DB().Exec(`UPDATE instances SET state = 'READY', cleanup_policy = 'immediate' WHERE id = ?`, deferred)
+	ended := sessions.Session{ID: sess.ID, CredentialID: cred.ID, Owner: "someone-else"}
+	h.players[deferred] = 1
+	if err := h.rec.Cleanup().ApplyForSession(h.ctx, ended); err != nil {
+		t.Fatal(err)
+	}
+	if !h.instanceLive(deferred) {
+		t.Fatal("destroyed while a player was online")
+	}
+	h.players[deferred] = 0
+	if err := h.rec.Cleanup().ApplyForSession(h.ctx, ended); err != nil {
+		t.Fatal(err)
+	}
+	if h.instanceLive(deferred) {
+		t.Fatal("not destroyed after the players left")
 	}
 }
 

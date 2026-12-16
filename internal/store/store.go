@@ -21,6 +21,10 @@ var ErrNeedsRecovery = errors.New("database missing or corrupt but previously in
 
 const markerName = "db.initialized"
 
+// sqliteMinHeaderBytes is the SQLite file header length: anything shorter
+// cannot be a database (a real one is at least one page).
+const sqliteMinHeaderBytes = 100
+
 // SQLiteDSN builds the connection string from net/url so Windows paths with
 // spaces, '#' or '?' are percent-encoded instead of corrupting the URI.
 func SQLiteDSN(path string) string {
@@ -83,6 +87,15 @@ func open(path string, refuseMissing bool) (*Store, error) {
 	_, statErr := os.Stat(path)
 	existed := statErr == nil
 	marker := filepath.Join(filepath.Dir(path), markerName)
+	if existed && refuseMissing {
+		// SQLite happily treats an existing 0-byte (or truncated) file as a
+		// brand-new database. The initialized marker proves it is not.
+		if fi, err := os.Stat(path); err == nil && fi.Size() < sqliteMinHeaderBytes {
+			if _, err := os.Stat(marker); err == nil {
+				return nil, fmt.Errorf("%w (db: %s is empty or truncated)", ErrNeedsRecovery, path)
+			}
+		}
+	}
 	if !existed && refuseMissing {
 		if _, err := os.Stat(marker); err == nil {
 			return nil, fmt.Errorf("%w (db: %s)", ErrNeedsRecovery, path)

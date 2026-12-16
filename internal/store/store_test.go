@@ -86,3 +86,32 @@ func TestMissingExistingDBRequiresRecovery(t *testing.T) {
 		t.Fatalf("expected a recovery error, got %v", err)
 	}
 }
+
+// An existing but truncated DB is indistinguishable from a brand-new one to
+// SQLite; the initialized marker is what proves it held state.
+func TestTruncatedExistingDBRequiresRecovery(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "db.sqlite")
+	s, err := Open(db)
+	if err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	s.Close()
+	if err := os.WriteFile(db, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(db); err == nil {
+		t.Fatal("Open treated a truncated, previously initialized DB as a fresh one")
+	} else if !strings.Contains(err.Error(), "recovery") {
+		t.Fatalf("expected a recovery error, got %v", err)
+	}
+	// Deliberate rebuild is still possible.
+	s2, err := OpenRebuild(db)
+	if err != nil {
+		t.Fatalf("OpenRebuild: %v", err)
+	}
+	defer s2.Close()
+	if err := s2.IntegrityCheck(); err != nil {
+		t.Fatalf("rebuilt DB integrity: %v", err)
+	}
+}

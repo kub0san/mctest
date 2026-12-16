@@ -57,7 +57,10 @@ type RecoveryResult struct {
 	MissingReferences []string       `json:"missing_references"`
 	OrphanDirs        []string       `json:"orphaned_provisioning_dirs"`
 	FailedOperations  []string       `json:"failed_operations"`
-	Errors            []string       `json:"errors"`
+	// LostMirrorData names mirrors that could not be read, so their
+	// baseline/artifact references are explicitly lost rather than masked.
+	LostMirrorData []string `json:"lost_mirror_data"`
+	Errors         []string `json:"errors"`
 }
 
 // RecoveryConfig is the startup reconciler's wiring.
@@ -134,6 +137,7 @@ func emptyResult(m Mode) RecoveryResult {
 		MissingReferences: []string{},
 		OrphanDirs:        []string{},
 		FailedOperations:  []string{},
+		LostMirrorData:    []string{},
 		Errors:            []string{},
 	}
 }
@@ -275,6 +279,16 @@ func (r *Recovery) addMissingDir(path string) {
 		}
 	}
 	r.result.MissingDirs = append(r.result.MissingDirs, path)
+}
+
+func (r *Recovery) addLostMirror(id, root string) {
+	msg := fmt.Sprintf("instance %s: mirror unreadable at %s (baseline/artifact references lost)", id, root)
+	for _, s := range r.result.LostMirrorData {
+		if s == msg {
+			return
+		}
+	}
+	r.result.LostMirrorData = append(r.result.LostMirrorData, msg)
 }
 
 // ---------------------------------------------------------------------------
@@ -523,12 +537,27 @@ func (r *Recovery) salvage(ctx context.Context, m instance.Mirror, dir string) {
 	if terminal == "" {
 		terminal = "none"
 	}
+	// Keep the mirror's ownership links when the referenced rows survived,
+	// so the ended-session cleanup can still reach the re-added instance.
+	var credID, sessID any
+	if m.CredentialID != "" {
+		var one int
+		if tx.QueryRowContext(ctx, `SELECT 1 FROM credentials WHERE id = ?`, m.CredentialID).Scan(&one) == nil {
+			credID = m.CredentialID
+		}
+	}
+	if m.SessionID != "" {
+		var one int
+		if tx.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, m.SessionID).Scan(&one) == nil {
+			sessID = m.SessionID
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO instances(id, state, category, owner, cleanup_policy,
 			ttl_hours, expires_at, last_activity_at, heap_mb, dir, protected_persistent, terminal_intent,
-			recovered_mode)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			credential_id, session_id, recovered_mode)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, string(state), string(category), owner, string(m.CleanupPolicy), m.TTLHours, expires, last,
-		m.HeapMB, instDir, m.ProtectedPersistent, terminal, string(ModeRebuild)); err != nil {
+		m.HeapMB, instDir, m.ProtectedPersistent, terminal, credID, sessID, string(ModeRebuild)); err != nil {
 		r.errf("salvage %s: insert instance: %v", id, err)
 		return
 	}
@@ -593,9 +622,17 @@ func (r *Recovery) rewriteMirror(ctx context.Context, id string) {
 	}
 	root := instance.InstanceRoot(r.cfg.DataRoot, id, dir)
 	if _, err := os.Stat(root); err != nil {
+		// Never recreate an instance directory just to write its mirror: the
+		// missing dir stays reported on every startup, and the old mirror's
+		// references are explicitly marked lost instead of silently dropped.
 		r.addMissingDir(root)
+		r.addLostMirror(id, root)
+		return
 	}
-	old, _ := instance.ReadMirror(root)
+	old, oldErr := instance.ReadMirror(root)
+	if oldErr != nil && !os.IsNotExist(oldErr) {
+		r.addLostMirror(id, root)
+	}
 	m := instance.Mirror{
 		ID:                  id,
 		State:               instance.State(state),
