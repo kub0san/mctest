@@ -1,4 +1,4 @@
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import wails from "@wailsio/runtime/plugins/vite";
 
@@ -10,4 +10,9 @@ export default defineConfig({
     strictPort: true,
   },
   plugins: [react(), wails("./bindings")],
+  // Unit tests are pure modules (fetch and WebSocket are stubbed per test), so
+  // the node environment is enough; no browser globals are relied on.
+  test: {
+    environment: "node",
+  },
 });

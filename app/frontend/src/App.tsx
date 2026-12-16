@@ -1,30 +1,18 @@
 import { useEffect, useState } from "react";
 import { DaemonService } from "../bindings/mctest/app";
-
-// wsEventsURL turns the daemon base URL into the events socket URL. Credentials
-// never go in a URL: the socket authenticates with a one-time ticket sent as
-// its first frame (the daemon's ticket flow).
-export function wsEventsURL(baseURL: string): string {
-  return baseURL.replace(/^http/, "ws") + "/api/v1/events";
-}
-
-// assertNoSecretInURL is the client-side guard for the ticket flow: the URL
-// must never carry a token or a ticket.
-export function assertNoSecretInURL(url: string, ...secrets: string[]): void {
-  for (const secret of secrets) {
-    if (secret && url.includes(secret)) {
-      throw new Error("credential leaked into the WebSocket URL");
-    }
-  }
-}
+import { EVENTS_PATH, openWS, wsURL } from "./api/ws";
+import type { Event } from "./api/types";
 
 type Status = "starting" | "ready" | "stale" | "error";
 
+// The UI holds no bearer token: the Go binding keeps ui.token and mints the
+// short-lived WS ticket, which the socket sends as its first frame. Socket
+// plumbing lives in api/ws.ts so screens share one typed layer.
 function App() {
   const [status, setStatus] = useState<Status>("starting");
   const [message, setMessage] = useState("Locating the daemon...");
   const [socketURL, setSocketURL] = useState("");
-  const [events, setEvents] = useState<string[]>([]);
+  const [events, setEvents] = useState<Event[]>([]);
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
@@ -35,17 +23,14 @@ function App() {
       try {
         const baseURL = await DaemonService.EnsureDaemon();
         const ticket = await DaemonService.Ticket("events");
-        const url = wsEventsURL(baseURL);
-        assertNoSecretInURL(url, ticket);
+        const url = wsURL(baseURL, EVENTS_PATH);
         setSocketURL(url);
         setStatus("ready");
         setMessage("Connected to the events stream");
-
-        socket = new WebSocket(url);
-        socket.onopen = () => socket?.send(JSON.stringify({ type: "auth", ticket }));
-        socket.onmessage = (event) =>
-          setEvents((prev) => [String(event.data), ...prev].slice(0, 20));
-        socket.onerror = () => setMessage("Events socket error");
+        socket = openWS(url, ticket, {
+          onEvent: (event) => setEvents((prev) => [event, ...prev].slice(0, 20)),
+          onError: () => setMessage("Events socket error"),
+        });
       } catch (err) {
         if (cancelled) return;
         const text = err instanceof Error ? err.message : String(err);
@@ -102,7 +87,7 @@ function App() {
         {events.length === 0 && <li style={{ color: "#7f8bb5" }}>none yet</li>}
         {events.map((event, i) => (
           <li key={i}>
-            <code>{event}</code>
+            <code>{JSON.stringify(event)}</code>
           </li>
         ))}
       </ul>
