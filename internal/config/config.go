@@ -18,6 +18,7 @@ type Config struct {
 	DaemonPort             int      `toml:"daemon_port"`
 	MaxConcurrentInstances int      `toml:"max_concurrent_instances"`
 	MaxConcurrentBuilds    int      `toml:"max_concurrent_builds"`
+	PortPoolSize           int      `toml:"port_pool_size"` // TOTAL slots incl. slot 0 (7 ephemeral by default)
 	DiskBudgetGB           int      `toml:"disk_budget_gb"`
 	TempTTLHours           int      `toml:"temp_ttl_hours"`
 	IdleTimeoutMinutes     int      `toml:"idle_timeout_minutes"`
@@ -42,6 +43,7 @@ func Default() Config {
 		DaemonPort:             24817,
 		MaxConcurrentInstances: 3,
 		MaxConcurrentBuilds:    1,
+		PortPoolSize:           8,
 		DiskBudgetGB:           20,
 		TempTTLHours:           8,
 		IdleTimeoutMinutes:     30,
@@ -67,6 +69,10 @@ func (c Config) Validate() error {
 	}
 	if c.MaxConcurrentInstances < 1 {
 		return fmt.Errorf("max_concurrent_instances must be >= 1")
+	}
+	if c.PortPoolSize < 1 || c.PortPoolSize > 9 {
+		// 25566 + size - 1 must stay below the Paper WS base 25575.
+		return fmt.Errorf("port_pool_size must be 1..9 (total slots incl. slot 0), got %d", c.PortPoolSize)
 	}
 	if c.DiskBudgetGB < 1 {
 		return fmt.Errorf("disk_budget_gb must be >= 1")

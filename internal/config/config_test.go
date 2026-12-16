@@ -25,6 +25,9 @@ func TestConfigDefaults(t *testing.T) {
 	if c.DBBackupRetention != 10 {
 		t.Errorf("DBBackupRetention = %d, want 10", c.DBBackupRetention)
 	}
+	if c.PortPoolSize != 8 {
+		t.Errorf("PortPoolSize = %d, want 8 total slots (slot 0 + 7 ephemeral)", c.PortPoolSize)
+	}
 }
 
 func TestLoadRejectsUnknownKeys(t *testing.T) {
