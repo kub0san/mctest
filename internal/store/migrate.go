@@ -33,6 +33,18 @@ func (s *Store) migrate() error {
 	}
 	sort.Strings(names)
 
+	seenVersion := map[int]string{}
+	for _, name := range names {
+		var version int
+		if _, err := fmt.Sscanf(name, "%04d_", &version); err != nil {
+			return fmt.Errorf("migration %q: bad name: %w", name, err)
+		}
+		if prev, dup := seenVersion[version]; dup {
+			return fmt.Errorf("duplicate migration version %d: %q and %q", version, prev, name)
+		}
+		seenVersion[version] = name
+	}
+
 	for _, name := range names {
 		var version int
 		if _, err := fmt.Sscanf(name, "%04d_", &version); err != nil {
