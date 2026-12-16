@@ -151,6 +151,75 @@ func TestTransitionTable(t *testing.T) {
 	}
 }
 
+func TestAgentCreateSucceeds(t *testing.T) {
+	db, _ := newTestDB(t)
+	l := testLifecycle(t, db, LifecycleConfig{})
+	seedCredential(t, db, "agent-1", "agent")
+	seedSession(t, db, "sess-1", "agent-1", "agent:agent-1:sess-1")
+
+	op, err := l.Create(agentCtx("agent-1", "sess-1"), CreateRequest{HeapMB: 1024, Autostart: false})
+	if err != nil {
+		t.Fatalf("legitimate agent create: %v", err)
+	}
+	if op.Kind != "create" || op.State != OpSucceeded {
+		t.Fatalf("operation = kind %q state %q, want create/succeeded", op.Kind, op.State)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM reservations WHERE released_at IS NULL`); n != 1 {
+		t.Fatalf("held reservations = %d, want 1 (the reservation must be committed)", n)
+	}
+	var owner, category, state string
+	if err := db.QueryRow(`SELECT owner, category, state FROM instances WHERE id=?`, op.InstanceID).
+		Scan(&owner, &category, &state); err != nil {
+		t.Fatal(err)
+	}
+	if owner != "agent:agent-1:sess-1" || category != string(Temporary) || state != string(STOPPED) {
+		t.Fatalf("instance = owner %q category %q state %q", owner, category, state)
+	}
+}
+
+func TestStopFailureSurfacesError(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "inst-1", STOPPED, Temporary, "user", Immediate, dir)
+
+	cfg := LifecycleConfig{}
+	fakeHooks(&cfg)
+	l := testLifecycle(t, db, cfg)
+	ctx := internalCtx()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ports.AllocateTx(ctx, tx, "inst-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Start(ctx, "inst-1"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	stopErr := errors.New("console stop failed")
+	l.cfg.StopProcess = func(context.Context, Process, time.Duration) error { return stopErr }
+	op, err := l.Stop(ctx, "inst-1")
+	if err != nil {
+		t.Fatalf("Stop must report the failure on the operation, not as a transport error: %v", err)
+	}
+	if op.State != OpFailed || op.Error == nil {
+		t.Fatalf("failing stop produced %+v, want a failed operation with a report", op)
+	}
+	if !strings.Contains(op.Error.Message, stopErr.Error()) {
+		t.Fatalf("report %q does not carry the stop error", op.Error.Message)
+	}
+	if got := instanceState(t, db, "inst-1"); got != FAILED {
+		t.Fatalf("instance state = %s, want FAILED (never a false success)", got)
+	}
+}
+
 func TestOneMutatingOperationPerInstance(t *testing.T) {
 	db, _ := newTestDB(t)
 	seedInstance(t, db, "inst-1", STOPPED, Temporary, "user", Immediate, "")

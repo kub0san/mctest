@@ -30,7 +30,7 @@ func SQLiteDSN(path string) string {
 	u := url.URL{
 		Scheme:   "file",
 		Path:     p,
-		RawQuery: "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
+		RawQuery: "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate",
 	}
 	return u.String()
 }

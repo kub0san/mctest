@@ -194,6 +194,9 @@ func activeCountTx(ctx context.Context, tx *sql.Tx) (int, error) {
 	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (
 			SELECT id AS ref FROM instances WHERE state <> 'DELETED'
 			UNION
+			SELECT 'global' FROM ports p WHERE p.slot = 0
+				AND NOT EXISTS (SELECT 1 FROM instances i WHERE i.id = p.instance_id)
+			UNION
 			SELECT instance_id FROM operations WHERE kind = 'create' AND state IN ('queued','running')
 			UNION
 			SELECT instance_id FROM reservations WHERE released_at IS NULL)`).Scan(&n)

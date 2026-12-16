@@ -306,13 +306,19 @@ func normalizeCreate(req CreateRequest, p auth.Principal) (CreateRequest, error)
 		return req, auth.Coded("FORBIDDEN_SCOPE", "agent credential required")
 	}
 	if !p.Internal && p.Class == "agent" {
-		if req.Category == Persistent || req.Migration || req.Owner != "" ||
-			req.CredentialID != "" || req.SessionID != "" {
+		own := ownerOf(p)
+		// Idempotent: Create normalizes first and ReserveCreateTx may run the
+		// same request again; only values that conflict with the principal are
+		// escalation.
+		if req.Category == Persistent || req.Migration ||
+			(req.Owner != "" && req.Owner != own) ||
+			(req.CredentialID != "" && req.CredentialID != p.CredentialID) ||
+			(req.SessionID != "" && req.SessionID != p.SessionID) {
 			return req, auth.Coded("FORBIDDEN_SCOPE",
 				"agents may only create temporary instances owned by their own credential and session")
 		}
 		req.Category = Temporary
-		req.Owner = ownerOf(p)
+		req.Owner = own
 		req.CredentialID = p.CredentialID
 		req.SessionID = p.SessionID
 		return req, nil
@@ -671,7 +677,9 @@ func (l *Lifecycle) stopForDestroyLocked(ctx context.Context, inst Instance, op 
 			return err
 		}
 	}
-	l.stopTrackedProcess(ctx, inst.ID)
+	if err := l.stopTrackedProcess(ctx, inst.ID); err != nil {
+		return l.failStop(ctx, inst.ID, op, err)
+	}
 	to, err := Next(STOPPING, EvExited)
 	if err != nil {
 		return err
@@ -679,10 +687,19 @@ func (l *Lifecycle) stopForDestroyLocked(ctx context.Context, inst Instance, op 
 	return setState(ctx, l.db, inst.ID, to)
 }
 
+// failStop records a failed stop: the instance is FAILED with diagnostics and
+// the operation fails, never a false success.
+func (l *Lifecycle) failStop(ctx context.Context, instanceID string, op Operation, cause error) error {
+	_ = l.transitionLocked(ctx, instanceID, STOPPING, EvCrash)
+	return setOpState(ctx, l.db, op.ID, OpFailed, opError("STOP_FAILED", cause))
+}
+
 // stopProcessLocked handles a plain stop operation (no cleanup unless a
 // persisted destroy intent says otherwise).
 func (l *Lifecycle) stopProcessLocked(ctx context.Context, inst Instance, op Operation) error {
-	l.stopTrackedProcess(ctx, inst.ID)
+	if err := l.stopTrackedProcess(ctx, inst.ID); err != nil {
+		return l.failStop(ctx, inst.ID, op, err)
+	}
 	to, err := Next(STOPPING, EvExited)
 	if err != nil {
 		return err
@@ -700,19 +717,24 @@ func (l *Lifecycle) stopProcessLocked(ctx context.Context, inst Instance, op Ope
 	return setOpState(ctx, l.db, op.ID, OpSucceeded, nil)
 }
 
-func (l *Lifecycle) stopTrackedProcess(ctx context.Context, instanceID string) {
+func (l *Lifecycle) stopTrackedProcess(ctx context.Context, instanceID string) error {
 	p, ok := l.procs[instanceID]
 	if !ok {
-		return
+		return nil
 	}
+	var err error
 	if l.cfg.StopProcess != nil {
-		_ = l.cfg.StopProcess(ctx, p, l.cfg.StopTimeout)
+		err = l.cfg.StopProcess(ctx, p, l.cfg.StopTimeout)
 	} else {
 		_ = p.WaitExit(l.cfg.StopTimeout)
-		_ = p.KillJob()
+		err = p.KillJob()
+	}
+	if err != nil {
+		return err // keep the handle: the caller reports FAILED and a retry can still stop it
 	}
 	p.Close()
 	delete(l.procs, instanceID)
+	return nil
 }
 
 func (l *Lifecycle) transitionLocked(ctx context.Context, instanceID string, from State, ev Event) error {

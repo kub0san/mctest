@@ -143,6 +143,67 @@ func TestReserveCreateTxEnforcesDiskAndSlots(t *testing.T) {
 	}
 }
 
+func TestActiveCountIncludesGlobal(t *testing.T) {
+	db, _ := newTestDB(t)
+	l := testLifecycle(t, db, LifecycleConfig{MaxConcurrentInstances: 1})
+	ctx := internalCtx()
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ports.AllocateTx(ctx, tx, "global"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err = db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	_, err = l.ReserveCreateTx(ctx, tx, CreateRequest{HeapMB: 1024, Autostart: false}, adminPrincipal())
+	if auth.CodeOf(err) != "QUOTA_EXCEEDED" {
+		t.Fatalf("reserve with global running = %v, want QUOTA_EXCEEDED (global counts toward the cap)", err)
+	}
+}
+
+func TestProductionCreateUsesImmediateTransaction(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db.sqlite")
+	dsn := store.SQLiteDSN(path)
+	if !strings.Contains(dsn, "_txlock=immediate") {
+		t.Fatalf("production DSN %q must BEGIN IMMEDIATE", dsn)
+	}
+
+	s, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	// A production transaction must hold the write lock from BEGIN: an idle
+	// deferred transaction would let the second writer in.
+	tx, err := s.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	other, err := sql.Open("sqlite", strings.Split(dsn, "?")[0]+"?_pragma=busy_timeout(100)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	other.SetMaxOpenConns(1)
+	if _, err := other.ExecContext(ctx, `INSERT INTO app_meta(key, value) VALUES ('race', 'loser')`); err == nil {
+		t.Fatal("production BeginTx did not take the write lock at BEGIN: the second writer got in")
+	}
+}
+
 func TestReleaseReservationIdempotent(t *testing.T) {
 	db, _ := newTestDB(t)
 	l := testLifecycle(t, db, LifecycleConfig{})
