@@ -29,6 +29,9 @@ func (s *Server) routes() http.Handler {
 	(&FilesAPI{S: s}).RegisterRoutes(authed)
 	(&ActivityAPI{S: s}).RegisterRoutes(authed)
 	(&SettingsAPI{S: s}).RegisterRoutes(authed)
+	if s.Recovery != nil {
+		(&RecoveryAPI{Recovery: s.Recovery}).RegisterRoutes(authed)
+	}
 	authed.HandleFunc("POST /api/v1/ws-ticket", (&ws.TicketHandler{Tickets: s.Tickets, Instances: s.Lifecycle}).Serve)
 
 	mux.Handle("/api/v1/", auth.Middleware(s.Auth, s.Port)(s.withSession(authed)))

@@ -18,12 +18,11 @@ import (
 	"golang.org/x/sys/windows"
 
 	"mctest/internal/config"
+	"mctest/internal/daemon"
 	"mctest/internal/daemon/api"
 	"mctest/internal/daemon/auth"
-	"mctest/internal/daemon/sessions"
 	"mctest/internal/daemon/ws"
 	"mctest/internal/instance"
-	"mctest/internal/store"
 )
 
 func runDaemon(args []string, stdout io.Writer) error {
@@ -74,41 +73,56 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 			return err
 		}
 	}
-	st, err := store.Open(filepath.Join(dataRoot, "db.sqlite"))
+	rec, err := daemon.NewRecovery(daemon.RecoveryConfig{
+		DataRoot:     dataRoot,
+		PortPoolSize: cfg.PortPoolSize,
+		LifecycleConfig: instance.LifecycleConfig{
+			MaxConcurrentInstances: cfg.MaxConcurrentInstances,
+			PortPoolSize:           cfg.PortPoolSize,
+			DefaultHeapMB:          cfg.DefaultHeapMB,
+			MinHeapMB:              cfg.MinHeapMB,
+			TempTTLHours:           cfg.TempTTLHours,
+			// StartProcess stays nil in P1.7: provisioning/readiness (P2.5)
+			// installs the real Java launcher.
+		},
+		CleanupConfig: instance.CleanupConfig{
+			TempTTL:        time.Duration(cfg.TempTTLHours) * time.Hour,
+			IdleTimeout:    time.Duration(cfg.IdleTimeoutMinutes) * time.Minute,
+			PlayerRecheck:  time.Duration(cfg.CleanupPlayerRecheckSeconds) * time.Second,
+			IdlePlayerPoll: time.Duration(cfg.IdlePlayerPollSeconds) * time.Second,
+		},
+		SessionLeaseMinutes: 10,
+	})
 	if err != nil {
 		return err
 	}
+	if _, err := rec.Reconcile(ctx); err != nil {
+		return err
+	}
+	st := rec.Store()
 	defer st.Close()
 	a, err := auth.NewAuthenticator(st.DB(), filepath.Join(dataRoot, "credentials"))
 	if err != nil {
 		return err
 	}
-	sm := sessions.NewSessionManager(st.DB(), 10)
 	events := ws.NewEventBus(st.DB())
 	events.Retention = cfg.EventRetention
-	ports, err := instance.NewPorts(cfg.PortPoolSize)
-	if err != nil {
-		return err
-	}
-	lc := instance.NewLifecycle(st.DB(), ports, instance.LifecycleConfig{
-		MaxConcurrentInstances: cfg.MaxConcurrentInstances,
-		PortPoolSize:           cfg.PortPoolSize,
-		DefaultHeapMB:          cfg.DefaultHeapMB,
-		MinHeapMB:              cfg.MinHeapMB,
-		TempTTLHours:           cfg.TempTTLHours,
-		// StartProcess stays nil in P1.7: provisioning/readiness (P2.5)
-		// installs the real Java launcher.
-	})
+	lc := rec.Lifecycle()
 	srv := &api.Server{
 		Auth:       a,
-		Sessions:   sm,
+		Sessions:   rec.Sessions(),
 		Lifecycle:  lc,
+		Recovery:   rec,
 		Tickets:    ws.NewTicketIssuer(),
 		Events:     events,
 		ConfigPath: cfgPath,
 		DataRoot:   dataRoot,
 		Port:       cfg.DaemonPort,
 		StartedAt:  time.Now(),
+	}
+	// Periodic verified backups along the same path the recovery test uses.
+	if cfg.DBBackupIntervalHours > 0 {
+		go st.StartBackupTimer(ctx, time.Duration(cfg.DBBackupIntervalHours)*time.Hour, nil)
 	}
 	fmt.Fprintf(stdout, "mctest daemon listening on 127.0.0.1:%d\n", cfg.DaemonPort)
 	return srv.ListenAndServe(ctx)

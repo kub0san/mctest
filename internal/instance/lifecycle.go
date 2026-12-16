@@ -60,6 +60,13 @@ type LifecycleConfig struct {
 	// RemoveInstanceDir deletes an instance directory during cleanup. Nil
 	// means os.RemoveAll; the migration/baseline tasks install the safe deleter.
 	RemoveInstanceDir func(path string) error
+
+	// DataRoot is where instance directories and their instance.json mirrors
+	// live. Empty disables mirror writes (unit tests that do not care).
+	DataRoot string
+	// StartGate runs before every start attempt. Startup recovery installs it
+	// to block starts after a RECOVERED restore until an admin confirms.
+	StartGate func(instanceID string) error
 }
 
 // Lifecycle drives instance state, operations and reservations.
@@ -67,6 +74,7 @@ type Lifecycle struct {
 	db    *sql.DB
 	ports *PortManager
 	cfg   LifecycleConfig
+	gate  func(instanceID string) error
 
 	mu    sync.Mutex // serializes state-driving calls inside this daemon
 	procs map[string]Process
@@ -90,6 +98,19 @@ func NewLifecycle(db *sql.DB, ports *PortManager, cfg LifecycleConfig) *Lifecycl
 		cfg.TempTTLHours = 8
 	}
 	return &Lifecycle{db: db, ports: ports, cfg: cfg, procs: map[string]Process{}}
+}
+
+// SetStartGate installs the pre-start gate (startup recovery). It must be set
+// before the daemon serves requests.
+func (l *Lifecycle) SetStartGate(gate func(instanceID string) error) { l.gate = gate }
+
+// checkStartGate runs before a start operation is even created, so a refused
+// start leaves no running operation behind.
+func (l *Lifecycle) checkStartGate(instanceID string) error {
+	if l.gate == nil {
+		return nil
+	}
+	return l.gate(instanceID)
 }
 
 // queryer is satisfied by *sql.DB and *sql.Tx.
@@ -396,6 +417,7 @@ func (l *Lifecycle) Create(ctx context.Context, req CreateRequest) (Operation, e
 	if err := tx.Commit(); err != nil {
 		return Operation{}, err
 	}
+	l.writeMirror(ctx, res.InstanceID)
 	return loadOperation(ctx, l.db, res.OperationID)
 }
 
@@ -407,7 +429,12 @@ func (l *Lifecycle) Start(ctx context.Context, instanceID string) (Operation, er
 	if err != nil {
 		return Operation{}, err
 	}
-	return l.startLocked(ctx, inst, "start")
+	if err := l.checkStartGate(instanceID); err != nil {
+		return Operation{}, err
+	}
+	op, err := l.startLocked(ctx, inst, "start")
+	l.writeMirror(ctx, instanceID)
+	return op, err
 }
 
 // Stop gracefully stops a running instance. It never deletes anything.
@@ -435,8 +462,10 @@ func (l *Lifecycle) Stop(ctx context.Context, instanceID string) (Operation, err
 		return Operation{}, err
 	}
 	if err := l.stopProcessLocked(ctx, inst, op); err != nil {
+		l.writeMirror(ctx, instanceID)
 		return l.loadOp(ctx, op.ID)
 	}
+	l.writeMirror(ctx, instanceID)
 	return l.loadOp(ctx, op.ID)
 }
 
@@ -453,6 +482,9 @@ func (l *Lifecycle) Restart(ctx context.Context, instanceID string) (Operation, 
 	case READY, STARTING, STOPPED:
 	default:
 		return Operation{}, auth.Coded("INVALID_STATE", "cannot restart instance in state %s", inst.State)
+	}
+	if err := l.checkStartGate(instanceID); err != nil {
+		return Operation{}, err
 	}
 	op, err := l.beginOperation(ctx, inst.ID, "restart", "none")
 	if err != nil {
@@ -474,6 +506,7 @@ func (l *Lifecycle) Restart(ctx context.Context, instanceID string) (Operation, 
 	}
 
 	started, err := l.startForOperation(ctx, inst, op)
+	l.writeMirror(ctx, instanceID)
 	if err != nil {
 		return started, err
 	}
@@ -505,7 +538,9 @@ func (l *Lifecycle) Destroy(ctx context.Context, instanceID string) (Operation, 
 	if err != nil {
 		return Operation{}, err
 	}
-	return l.driveDestroyLocked(ctx, inst, op)
+	op, err = l.driveDestroyLocked(ctx, inst, op)
+	l.writeMirror(ctx, instanceID)
+	return op, err
 }
 
 // ResumeDestroy continues a persisted destroy intent after a daemon restart.
@@ -527,7 +562,9 @@ func (l *Lifecycle) ResumeDestroy(ctx context.Context, instanceID string) (Opera
 	if err != nil {
 		return Operation{}, err
 	}
-	return l.driveDestroyLocked(ctx, inst, op)
+	op, err = l.driveDestroyLocked(ctx, inst, op)
+	l.writeMirror(ctx, instanceID)
+	return op, err
 }
 
 // Poll returns one operation to a principal that may see it.

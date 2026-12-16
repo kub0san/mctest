@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	_ "modernc.org/sqlite"
 )
@@ -37,20 +38,52 @@ func SQLiteDSN(path string) string {
 
 // Store is the daemon's SQLite handle.
 type Store struct {
-	db             *sql.DB
-	path           string
-	backupDir      string
+	db              *sql.DB
+	path            string
+	backupDir       string
 	backupRetention int
+
+	// opMu makes Close wait for an in-flight backup: the periodic timer's
+	// goroutine may still be running when shutdown closes the handle, and a
+	// nil db field would panic it.
+	opMu sync.Mutex
 }
 
 // Open opens (creating when truly new) the database at path and applies
 // migrations. It refuses to silently recreate a DB whose marker file shows it
 // existed before.
-func Open(path string) (*Store, error) {
+func Open(path string) (*Store, error) { return open(path, true) }
+
+// OpenForRecovery returns a handle for a database that Open refused or that
+// failed integrity_check. Nothing is opened here: Recover/Restore work on the
+// closed handle and reopen the database when they succeed.
+func OpenForRecovery(path string) *Store {
+	return &Store{
+		path:            path,
+		backupDir:       filepath.Join(filepath.Dir(path), "backups"),
+		backupRetention: 10,
+	}
+}
+
+// OpenRebuild deliberately creates a fresh database for the mirror rebuild
+// after no verified backup could be restored. It is never reached silently:
+// the caller has already decided the old file is unusable, so the corrupt file
+// and its WAL sidecars are removed first (the initialized marker stays, so a
+// later missing DB still needs recovery).
+func OpenRebuild(path string) (*Store, error) {
+	for _, f := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Remove(f); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+	return open(path, false)
+}
+
+func open(path string, refuseMissing bool) (*Store, error) {
 	_, statErr := os.Stat(path)
 	existed := statErr == nil
 	marker := filepath.Join(filepath.Dir(path), markerName)
-	if !existed {
+	if !existed && refuseMissing {
 		if _, err := os.Stat(marker); err == nil {
 			return nil, fmt.Errorf("%w (db: %s)", ErrNeedsRecovery, path)
 		}
@@ -89,8 +122,12 @@ func (s *Store) DB() *sql.DB { return s.db }
 func (s *Store) Path() string { return s.path }
 
 // Close closes the pool. Backups and restores must not run concurrently with
-// it; Restore requires the store to be closed first (see its doc).
+// it; an in-flight backup is waited for (the periodic timer may still be
+// running when the daemon shuts down). Restore requires the store to be closed
+// first (see its doc).
 func (s *Store) Close() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if s.db == nil {
 		return nil
 	}

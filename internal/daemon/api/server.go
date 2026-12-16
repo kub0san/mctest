@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"mctest/internal/buildinfo"
+	"mctest/internal/daemon"
 	"mctest/internal/daemon/auth"
 	"mctest/internal/daemon/sessions"
 	"mctest/internal/daemon/ws"
@@ -33,6 +34,7 @@ type Server struct {
 	Auth       *auth.Authenticator
 	Sessions   *sessions.SessionManager
 	Lifecycle  *instance.Lifecycle
+	Recovery   *daemon.Recovery
 	Tickets    *ws.TicketIssuer
 	Events     *ws.EventBus
 	ConfigPath string

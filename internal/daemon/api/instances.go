@@ -78,7 +78,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		status = http.StatusConflict
 	case "QUOTA_EXCEEDED":
 		status = http.StatusTooManyRequests
-	case "PORT_UNAVAILABLE":
+	case "PORT_UNAVAILABLE", "RECOVERY_UNCONFIRMED", "CONFLICT":
 		status = http.StatusConflict
 	case "PATH_ESCAPE", "INVALID_REQUEST", "VALIDATION":
 		status = http.StatusBadRequest

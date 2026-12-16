@@ -42,6 +42,11 @@ func (s *Store) ConfigureBackups(destDir string, retention int) {
 // .sha256 sidecar, then an atomic rename. Old backups beyond the retention
 // count are pruned. On any failure no partial file is left behind.
 func (s *Store) Backup(destDir string) (BackupInfo, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.db == nil {
+		return BackupInfo{}, errors.New("store is closed")
+	}
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return BackupInfo{}, err
 	}
@@ -105,13 +110,18 @@ func (s *Store) StartBackupTimer(ctx context.Context, interval time.Duration, ho
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if info, err := s.Backup(s.backupDir); err == nil && hook != nil {
+				if info, err := s.RunBackupTimerOnce(); err == nil && hook != nil {
 					hook(info)
 				}
 			}
 		}
 	}()
 }
+
+// RunBackupTimerOnce performs exactly the backup the periodic timer performs
+// (same destination and retention). The recovery test uses it so the backup it
+// restores really comes from the timer code path.
+func (s *Store) RunBackupTimerOnce() (BackupInfo, error) { return s.Backup(s.backupDir) }
 
 // Restore replaces the database file with a verified backup. Quiesce contract:
 // the store MUST be closed first (it refuses otherwise), and the caller reopens
@@ -133,19 +143,33 @@ func (s *Store) Restore(backupPath string) error {
 }
 
 // Recover restores the newest verified backup when the database is missing or
-// corrupt. Mirror salvage is layered on top in a later task.
+// corrupt. Mirror salvage is layered on top by the daemon's recovery.
 func (s *Store) Recover() (RecoveryReport, error) {
 	if s.db != nil {
 		s.db.Close()
 		s.db = nil
 	}
-	backups, _ := filepath.Glob(filepath.Join(s.backupDir, "db-*.sqlite"))
-	sort.Slice(backups, func(i, j int) bool { return backups[i] > backups[j] }) // timestamped names: newest last
-	for i := len(backups) - 1; i >= 0; i-- {
-		if verifySQLiteFile(backups[i]) != nil {
+	// Filenames carry a second-resolution timestamp and a random suffix, so
+	// modification time is the only honest creation order.
+	paths, _ := filepath.Glob(filepath.Join(s.backupDir, "db-*.sqlite"))
+	type entry struct {
+		path string
+		mod  time.Time
+	}
+	entries := make([]entry, 0, len(paths))
+	for _, p := range paths {
+		st, err := os.Stat(p)
+		if err != nil {
 			continue
 		}
-		if err := s.Restore(backups[i]); err != nil {
+		entries = append(entries, entry{p, st.ModTime()})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].mod.Before(entries[j].mod) }) // oldest first
+	for i := len(entries) - 1; i >= 0; i-- {
+		if verifySQLiteFile(entries[i].path) != nil {
+			continue // an invalid backup never gets restored
+		}
+		if err := s.Restore(entries[i].path); err != nil {
 			continue
 		}
 		reopened, err := Open(s.path)
@@ -153,7 +177,7 @@ func (s *Store) Recover() (RecoveryReport, error) {
 			return RecoveryReport{}, err
 		}
 		s.db = reopened.db
-		return RecoveryReport{RestoredFrom: backups[i]}, nil
+		return RecoveryReport{RestoredFrom: entries[i].path}, nil
 	}
 	return RecoveryReport{}, errors.New("no verified backup available for recovery")
 }
