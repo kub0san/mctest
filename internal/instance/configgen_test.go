@@ -12,6 +12,7 @@ import (
 func TestServerPropertiesDefaults(t *testing.T) {
 	props := GenerateServerProperties(DefaultProfile())
 	for _, want := range []string{
+		"server-ip=127.0.0.1",
 		"online-mode=false", "enable-rcon=false", "enable-query=false",
 		"view-distance=12", "simulation-distance=5", "max-players=20",
 		"gamemode=creative", "difficulty=easy",

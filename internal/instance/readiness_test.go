@@ -115,22 +115,28 @@ func TestStartupDeadline(t *testing.T) {
 
 func TestEnableThenDisableIsNotReady(t *testing.T) {
 	inst, logPath := readinessInstance(t)
+	mark := mustMark(t, logPath)
 	appendLog(t, logPath, testDoneLine+"\n")
 	appendLog(t, logPath, "[12:00:01] [Server thread/INFO]: [Essentials] Enabling Essentials v2.19.0\n")
-	appendLog(t, logPath, "[12:00:02] [Server thread/INFO]: [Essentials] Disabling Essentials v2.19.0\n")
-	mark := mustMark(t, logPath)
+	// The enable is consumed by a readiness poll first; only then does the
+	// disable land, still inside the stabilization window.
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		appendLog(t, logPath, "[12:00:02] [Server thread/INFO]: [Essentials] Disabling Essentials v2.19.0\n")
+	}()
 
 	r := newTestReadiness(ReadinessConfig{
-		Stabilization: 20 * time.Millisecond,
-		Plugins:       []PluginSpec{{Name: "Essentials", Category: Required}},
+		StartupTimeout: time.Second,
+		Stabilization:  300 * time.Millisecond,
+		Plugins:        []PluginSpec{{Name: "Essentials", Category: Required}},
 	})
 	out, err := r.Assess(context.Background(), inst, mark)
 	if err == nil || Ready(out) {
 		t.Fatalf("enabled-then-disabled plugin must not be READY: ready=%v err=%v", Ready(out), err)
 	}
 	o, ok := findOutcome(out, "plugin:essentials")
-	if !ok || o.Status != StatusFail {
-		t.Fatalf("plugin outcome = %+v, want fail", o)
+	if !ok || o.Status != StatusFail || !strings.Contains(o.Detail, "disabled") {
+		t.Fatalf("plugin outcome = %+v, want fail for the disable (not for missing enable evidence)", o)
 	}
 }
 

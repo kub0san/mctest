@@ -83,23 +83,41 @@ func (p *Provisioner) Create(ctx context.Context, req CreateRequest) (Operation,
 		return op, err
 	}
 	if op.State != OpRunning {
-		return op, nil // autostart=false already provisioned to STOPPED
+		// autostart=false defers only the process start; the server files
+		// are still provisioned so a later start finds a complete server.
+		return p.provisionStopped(ctx, op, req)
 	}
 	return p.provision(ctx, op, req)
 }
 
 // Start reserves, then provisions in the background: the caller gets the
-// running operation immediately and polls it.
+// running operation immediately and polls it. An autostart=false create has
+// no process to wait for, so its file provisioning runs before returning.
 func (p *Provisioner) Start(ctx context.Context, req CreateRequest) (Operation, error) {
 	op, err := p.Lifecycle.Create(ctx, req)
 	if err != nil {
 		return op, err
 	}
 	if op.State != OpRunning {
-		return op, nil
+		return p.provisionStopped(ctx, op, req)
 	}
 	bg := context.WithoutCancel(ctx)
 	go func() { _, _ = p.provision(bg, op, req) }()
+	return op, nil
+}
+
+// provisionStopped provisions the files of a reservation-only create and
+// leaves the instance STOPPED.
+func (p *Provisioner) provisionStopped(ctx context.Context, op Operation, req CreateRequest) (Operation, error) {
+	l := p.Lifecycle
+	inst, err := loadInstance(ctx, l.db, op.InstanceID)
+	if err != nil {
+		return Operation{}, err
+	}
+	if _, err := p.provisionFiles(ctx, inst, req); err != nil {
+		p.failProvision(ctx, inst, op, err)
+		return l.loadOp(ctx, op.ID)
+	}
 	return op, nil
 }
 
@@ -134,6 +152,28 @@ func (p *Provisioner) failProvision(ctx context.Context, inst Instance, op Opera
 	if cur, err := loadInstance(ctx, l.db, inst.ID); err == nil {
 		inst = cur // never drive the transition from a stale state
 	}
+
+	// A failed create never leaves a live server behind.
+	l.mu.Lock()
+	proc, hasProc := l.procs[inst.ID]
+	if hasProc {
+		delete(l.procs, inst.ID)
+	}
+	l.mu.Unlock()
+	if hasProc {
+		_ = proc.KillJob()
+		proc.Close()
+	}
+
+	// Nor does it hold quota: the slot and the reservation are released. The
+	// FAILED row stays for inspection and destroy (releasing again is a no-op).
+	if tx, err := l.db.BeginTx(ctx, nil); err == nil {
+		_ = l.ports.ReleaseTx(ctx, tx, inst.ID)
+		_, _ = tx.ExecContext(ctx, `UPDATE reservations SET state = 'released', released_at = ?
+			WHERE instance_id = ? AND released_at IS NULL`, nowTS(), inst.ID)
+		_ = tx.Commit()
+	}
+
 	code := auth.CodeOf(cause)
 	if code == "" {
 		code = "PROVISIONING_FAILED"
@@ -143,6 +183,10 @@ func (p *Provisioner) failProvision(ctx context.Context, inst Instance, op Opera
 		_ = l.transitionLocked(ctx, inst.ID, PROVISIONING, EvExit)
 	case STARTING:
 		_ = l.transitionLocked(ctx, inst.ID, STARTING, EvExit)
+	case STOPPED:
+		// The reservation-only create had already completed its operation; a
+		// provisioning failure still leaves the instance FAILED for inspection.
+		_ = setState(ctx, l.db, inst.ID, FAILED)
 	}
 	oe := &OpError{Code: code, Message: cause.Error(), Diagnostics: cause.Error()}
 	_ = setOpState(ctx, l.db, op.ID, OpFailed, oe)

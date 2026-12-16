@@ -145,13 +145,14 @@ func (p *fakeServerProcess) ConsoleWrite(cmd string) error {
 }
 
 type testProvEnv struct {
-	db       *sql.DB
-	dataRoot string
-	lc       *Lifecycle
-	prov     *Provisioner
-	paper    *fakeFillHost
-	leaf     *fakeFillHost
+	db        *sql.DB
+	dataRoot  string
+	lc        *Lifecycle
+	prov      *Provisioner
+	paper     *fakeFillHost
+	leaf      *fakeFillHost
 	startDirs []string
+	lastProc  *fakeServerProcess
 }
 
 // newProvisionEnv wires a Provisioner over a real store, a fake Fill host, a
@@ -169,8 +170,14 @@ func newProvisionEnv(t *testing.T, pluginLines []string) *testProvEnv {
 
 	lc := testLifecycle(t, db, LifecycleConfig{
 		DataRoot: dataRoot,
-		StartProcess: func(context.Context, Instance) (Process, error) {
-			return &fakeServerProcess{}, nil
+		StartProcess: func(_ context.Context, inst Instance) (Process, error) {
+			// A start must find a fully provisioned server, even after an
+			// autostart=false create.
+			dir := inst.WorkingDir(dataRoot)
+			if _, err := os.Stat(filepath.Join(dir, "server.jar")); err != nil {
+				return nil, fmt.Errorf("start without a provisioned server: %w", err)
+			}
+			return &fakeServerProcess{dir: dir}, nil
 		},
 	})
 	env.lc = lc
@@ -201,6 +208,7 @@ func newProvisionEnv(t *testing.T, pluginLines []string) *testProvEnv {
 			return nil, err
 		}
 		proc := &fakeServerProcess{dir: dir}
+		env.lastProc = proc
 		proc.console = func(cmd string) {
 			if cmd != "list" {
 				return
@@ -320,8 +328,13 @@ func TestCreateUsesReservationAndAutostartFalse(t *testing.T) {
 	if n := countRows(t, env.db, `SELECT COUNT(*) FROM ports WHERE instance_id = ?`, inst.ID); n != 1 {
 		t.Fatalf("slot reservation = %d rows, want 1", n)
 	}
-	if _, err := os.Stat(filepath.Join(env.dataRoot, "instances", inst.ID, "server")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("autostart=false must not provision files, server dir err = %v", err)
+	// autostart=false defers only the process start: the server directory is
+	// fully provisioned, so a later start finds a real server.
+	serverDir := filepath.Join(env.dataRoot, "instances", inst.ID, "server")
+	for _, rel := range []string{"server.jar", "server.properties", "eula.txt", "plugins", "world", "logs"} {
+		if _, err := os.Stat(filepath.Join(serverDir, rel)); err != nil {
+			t.Errorf("autostart=false must still provision %s: %v", rel, err)
+		}
 	}
 
 	if _, err := env.lc.Start(ctx, inst.ID); err != nil {
@@ -336,6 +349,54 @@ func TestCreateUsesReservationAndAutostartFalse(t *testing.T) {
 	}
 	if st := instanceState(t, env.db, inst.ID); st != READY {
 		t.Fatalf("state after start = %s, want READY", st)
+	}
+}
+
+func TestCreateFailureKillsProcessAndReleasesSlot(t *testing.T) {
+	env := newProvisionEnv(t, nil)
+	ctx := internalCtx()
+
+	var proc *fakeServerProcess
+	env.prov.cfg.StartProcess = func(_ context.Context, inst Instance) (Process, error) {
+		dir := inst.WorkingDir(env.dataRoot)
+		logDir := filepath.Join(dir, "logs")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			return nil, err
+		}
+		// A server that never finishes booting: no Done ( line.
+		if err := os.WriteFile(filepath.Join(logDir, "latest.log"),
+			[]byte("[12:00:00] [Server thread/INFO]: Starting minecraft server version 1.21.11\n"), 0o644); err != nil {
+			return nil, err
+		}
+		proc = &fakeServerProcess{dir: dir}
+		return proc, nil
+	}
+	env.prov.cfg.Readiness.StartupTimeout = 100 * time.Millisecond
+
+	op, err := env.prov.Create(ctx, CreateRequest{
+		Software: "paper", Version: "26.3", HeapMB: 1024, Autostart: true, Category: Temporary,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if op.State != OpFailed {
+		t.Fatalf("operation state = %s, want failed", op.State)
+	}
+	inst := env.instance(t, op.InstanceID)
+	if inst.State != FAILED {
+		t.Fatalf("instance state = %s, want FAILED", inst.State)
+	}
+	if proc == nil || !proc.exit {
+		t.Fatalf("the spawned process was not killed: %+v", proc)
+	}
+	if _, ok := env.lc.procs[inst.ID]; ok {
+		t.Fatal("a failed create must not keep the process handle tracked")
+	}
+	if n := countRows(t, env.db, `SELECT COUNT(*) FROM ports WHERE instance_id = ?`, inst.ID); n != 0 {
+		t.Fatalf("port rows after failed create = %d, want 0 (slot released)", n)
+	}
+	if n := countRows(t, env.db, `SELECT COUNT(*) FROM reservations WHERE instance_id = ? AND released_at IS NULL`, inst.ID); n != 0 {
+		t.Fatalf("held reservations after failed create = %d, want 0", n)
 	}
 }
 
