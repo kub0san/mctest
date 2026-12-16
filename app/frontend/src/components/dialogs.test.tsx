@@ -1,0 +1,201 @@
+// @vitest-environment jsdom
+import { useState, type ReactNode } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { ApiError, type Client } from "../api/client";
+import type { EulaAcceptance, EulaStatus, RecoveryReport } from "../api/types";
+import { EulaDialog } from "./EulaDialog";
+import { RecoveredDialog } from "./RecoveredDialog";
+
+const ACCEPTANCE: EulaAcceptance = {
+  accepted_at: "2026-12-17T10:00:00Z",
+  accepted_by: "ui",
+  eula_text_sha256: "abc",
+};
+
+function eulaClient(status: EulaStatus, accept = vi.fn(async () => ACCEPTANCE)): Client {
+  return { eula: { status: vi.fn(async () => status), accept } } as unknown as Client;
+}
+
+function recoveryReport(over: Partial<RecoveryReport> = {}): RecoveryReport {
+  const base: RecoveryReport = {
+    mode: "RECOVERED",
+    report_path: "C:\\data\\recovery-report-2026.json",
+    confirmed: false,
+    conflicts: [],
+    blocked_instances: [],
+    salvaged_instances: [],
+    missing_instance_dirs: [],
+  };
+  return Object.assign(base, over);
+}
+
+function recoveryClient(
+  get: () => Promise<RecoveryReport>,
+  confirm: () => Promise<RecoveryReport>,
+): Client {
+  return { recovery: { get: vi.fn(get), confirm: vi.fn(confirm) } } as unknown as Client;
+}
+
+/** StartGate models a page: Start stays disabled until a dialog unlocks it. */
+function StartGate({ dialog }: { dialog: (unlock: () => void) => ReactNode }) {
+  const [ready, setReady] = useState(false);
+  return (
+    <>
+      <button disabled={!ready}>Start instance</button>
+      {dialog(() => setReady(true))}
+    </>
+  );
+}
+
+const startButton = () =>
+  screen.getByRole("button", { name: /start instance/i }) as HTMLButtonElement;
+
+describe("EulaDialog", () => {
+  afterEach(cleanup);
+
+  it("blocks start until the EULA is accepted", async () => {
+    const accept = vi.fn(async () => ACCEPTANCE);
+    const client = eulaClient(
+      { Accepted: false, Reason: "EULA_NOT_ACCEPTED", Acceptance: null },
+      accept,
+    );
+    render(
+      <StartGate dialog={(unlock) => <EulaDialog client={client} isAdmin onAccepted={unlock} />} />,
+    );
+    // The client identity is stable across renders: the dialog must not refetch
+    // (and re-block) just because the parent unlocked start.
+
+    expect(startButton().disabled).toBe(true);
+    await screen.findByTestId("eula-dialog");
+    expect(screen.getByTestId("eula-reason").textContent).toContain("EULA_NOT_ACCEPTED");
+    expect(
+      screen.getByRole("link", { name: "https://aka.ms/MinecraftEULA" }).getAttribute("href"),
+    ).toBe("https://aka.ms/MinecraftEULA");
+
+    fireEvent.click(screen.getByRole("button", { name: "Accept EULA" }));
+    await waitFor(() => expect(accept).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(startButton().disabled).toBe(false));
+    expect(screen.queryByTestId("eula-dialog")).toBeNull();
+  });
+
+  it("hides Accept from agent credentials and says why", async () => {
+    render(
+      <EulaDialog
+        client={eulaClient({ Accepted: false, Reason: "EULA_NOT_ACCEPTED", Acceptance: null })}
+        isAdmin={false}
+      />,
+    );
+
+    await screen.findByTestId("eula-dialog");
+    expect(screen.queryByRole("button", { name: /accept/i })).toBeNull();
+    const note = screen.getByTestId("eula-agent-note").textContent ?? "";
+    expect(note).toMatch(/admin/i);
+    expect(note).toMatch(/FORBIDDEN_SCOPE/);
+    expect(screen.getByTestId("eula-reason").textContent).toContain("EULA_NOT_ACCEPTED");
+  });
+
+  it("renders nothing once the EULA is already accepted", async () => {
+    const client = eulaClient({ Accepted: true, Reason: "", Acceptance: ACCEPTANCE });
+    render(<EulaDialog client={client} isAdmin={false} />);
+
+    await waitFor(() => expect(client.eula.status).toHaveBeenCalled());
+    expect(screen.queryByTestId("eula-dialog")).toBeNull();
+  });
+});
+
+describe("RecoveredDialog", () => {
+  afterEach(cleanup);
+
+  it("blocks start until the recovery is confirmed", async () => {
+    const get = vi.fn(async () => recoveryReport());
+    const confirm = vi.fn(async () => recoveryReport({ confirmed: true }));
+    const client = recoveryClient(get, confirm);
+    render(
+      <StartGate
+        dialog={(unlock) => <RecoveredDialog client={client} isAdmin onConfirmed={unlock} />}
+      />,
+    );
+
+    expect(startButton().disabled).toBe(true);
+    expect((await screen.findByTestId("recovery-title")).textContent).toMatch(/backup/i);
+
+    fireEvent.click(screen.getByRole("button", { name: /confirm/i }));
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(startButton().disabled).toBe(false));
+    expect(screen.queryByTestId("recovery-dialog")).toBeNull();
+  });
+
+  it("shows RECOVERED_REBUILD differently from RECOVERED", async () => {
+    const first = render(
+      <RecoveredDialog
+        client={recoveryClient(async () => recoveryReport(), async () => recoveryReport())}
+        isAdmin
+      />,
+    );
+    const recoveredTitle = (await screen.findByTestId("recovery-title")).textContent;
+    const recoveredText = screen.getByTestId("recovery-explanation").textContent ?? "";
+    first.unmount();
+
+    render(
+      <RecoveredDialog
+        client={recoveryClient(
+          async () => recoveryReport({ mode: "RECOVERED_REBUILD" }),
+          async () => recoveryReport(),
+        )}
+        isAdmin
+      />,
+    );
+    const rebuildTitle = (await screen.findByTestId("recovery-title")).textContent;
+    const rebuildText = screen.getByTestId("recovery-explanation").textContent ?? "";
+
+    expect(rebuildTitle).not.toBe(recoveredTitle);
+    expect(recoveredText).not.toBe(rebuildText);
+    expect(recoveredText).toMatch(/backup/i);
+    expect(rebuildText).toMatch(/mirror|rebuild/i);
+  });
+
+  it("lists unresolved port conflicts, keeps start blocked and re-renders on CONFLICT", async () => {
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(
+        recoveryReport({ conflicts: [{ instance_id: "i-1", port: 25566, role: "game" }] }),
+      )
+      .mockResolvedValueOnce(
+        recoveryReport({ conflicts: [{ instance_id: "i-2", port: 25567, role: "game" }] }),
+      );
+    const confirm = vi.fn(async () => {
+      throw new ApiError({ code: "CONFLICT", message: "unresolved port conflicts", status: 409 });
+    });
+    const client = recoveryClient(get, confirm);
+    render(
+      <StartGate
+        dialog={(unlock) => <RecoveredDialog client={client} isAdmin onConfirmed={unlock} />}
+      />,
+    );
+
+    expect(startButton().disabled).toBe(true);
+    await screen.findByTestId("recovery-dialog");
+    expect(screen.getByTestId("recovery-conflict").textContent).toContain("i-1");
+    expect(screen.getByTestId("recovery-conflict").textContent).toContain("25566");
+
+    fireEvent.click(screen.getByRole("button", { name: /confirm/i }));
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByTestId("recovery-conflict").textContent).toContain("i-2"));
+    expect(startButton().disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).toMatch(/conflict/i);
+  });
+
+  it("hides Confirm from agent credentials", async () => {
+    render(
+      <RecoveredDialog
+        client={recoveryClient(async () => recoveryReport(), async () => recoveryReport())}
+        isAdmin={false}
+      />,
+    );
+
+    await screen.findByTestId("recovery-dialog");
+    expect(screen.queryByRole("button", { name: /confirm/i })).toBeNull();
+    expect(screen.getByTestId("recovery-agent-note")).toBeTruthy();
+  });
+});
