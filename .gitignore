@@ -1,0 +1,20 @@
+# mctest runtime data (default data root lives in %LOCALAPPDATA%, this is for local overrides)
+.mctest-data/
+
+# desktop app build output
+app/frontend/node_modules/
+app/frontend/dist/
+app/build/
+
+# Go build output
+mctest.exe
+/app/wails-spike.exe
+*.test
+*.out
+
+# superpowers SDD workspace (scratch)
+.superpowers/
+
+# probe scratch
+docs/probes/**/node_modules/
+docs/probes/**/build/
