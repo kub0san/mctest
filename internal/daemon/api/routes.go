@@ -29,8 +29,8 @@ func (s *Server) routes() http.Handler {
 	(&FilesAPI{S: s}).RegisterRoutes(authed)
 	(&ActivityAPI{S: s}).RegisterRoutes(authed)
 	(&SettingsAPI{S: s}).RegisterRoutes(authed)
-	if s.Plugins != nil || s.Players != nil {
-		(&ProvisioningAPI{Plugins: s.Plugins, Players: s.Players}).RegisterRoutes(authed)
+	if s.Provisioning != nil {
+		s.Provisioning.RegisterRoutes(authed)
 	}
 	if s.Eula != nil {
 		(&EulaAPI{Eula: s.Eula}).RegisterRoutes(authed)

@@ -84,7 +84,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		status = http.StatusUnauthorized
 	case "FORBIDDEN", "FORBIDDEN_SCOPE":
 		status = http.StatusForbidden
-	case "FORBIDDEN_OWNER", "NOT_FOUND":
+	case "FORBIDDEN_OWNER", "NOT_FOUND", "PROV_NOT_FOUND":
 		status = http.StatusNotFound
 	case "INVALID_STATE":
 		status = http.StatusConflict
@@ -98,6 +98,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		status = http.StatusRequestEntityTooLarge
 	case "TIMEOUT":
 		status = http.StatusGatewayTimeout
+	case "PROVISIONING_FAILED":
+		status = http.StatusBadGateway
 	}
 	http.Error(w, err.Error(), status)
 }

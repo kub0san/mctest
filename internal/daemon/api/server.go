@@ -32,22 +32,21 @@ const (
 // Server is the v1 daemon API composition root: one struct wires the services,
 // the WS transport and the settings file together.
 type Server struct {
-	Auth       *auth.Authenticator
-	Sessions   *sessions.SessionManager
-	Lifecycle  *instance.Lifecycle
-	Provisioner *instance.Provisioner
-	Plugins    *instance.PluginSource
-	Players    *instance.PlayerSource
-	Recovery   *daemon.Recovery
-	Eula       *eula.Eula
-	Tickets    *ws.TicketIssuer
-	Events     *ws.EventBus
-	ConfigPath string
-	DataRoot   string
-	Port       int
-	StartedAt  time.Time
-	Version    string
-	Commit     string
+	Auth         *auth.Authenticator
+	Sessions     *sessions.SessionManager
+	Lifecycle    *instance.Lifecycle
+	Provisioner  *instance.Provisioner
+	Provisioning *ProvisioningAPI
+	Recovery     *daemon.Recovery
+	Eula         *eula.Eula
+	Tickets      *ws.TicketIssuer
+	Events       *ws.EventBus
+	ConfigPath   string
+	DataRoot     string
+	Port         int
+	StartedAt    time.Time
+	Version      string
+	Commit       string
 }
 
 // Handler builds the full route table.

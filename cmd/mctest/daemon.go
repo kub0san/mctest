@@ -175,14 +175,14 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 			return "", err
 		}
 		return provision.DownloadFile(ctx, provision.DownloadOpts{
-			URL:           rawURL,
-			DestDir:       pluginCache,
-			AllowedHosts:  []string{u.Hostname()},
-			Headers:       map[string]string{"User-Agent": ua},
-			MaxBytes:      256 << 20,
-			Timeout:       2 * time.Minute,
-			HeaderTimeout: 30 * time.Second,
-			MaxRetries:    2,
+			URL:            rawURL,
+			DestDir:        pluginCache,
+			AllowedHosts:   []string{u.Hostname()},
+			Headers:        map[string]string{"User-Agent": ua},
+			MaxBytes:       256 << 20,
+			Timeout:        2 * time.Minute,
+			HeaderTimeout:  30 * time.Second,
+			MaxRetries:     2,
 			ExpectedSHA256: sha,
 			Client:         httpClient,
 		})
@@ -215,9 +215,15 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		Sessions:    rec.Sessions(),
 		Lifecycle:   lc,
 		Provisioner: prov,
-		Plugins:     &instance.PluginSource{Lifecycle: lc, DataRoot: dataRoot},
-		Players:     &instance.PlayerSource{Lifecycle: lc, DataRoot: dataRoot},
-		Recovery:    rec,
+		Provisioning: &api.ProvisioningAPI{
+			Plugins: &instance.PluginSource{Lifecycle: lc, DataRoot: dataRoot},
+			Players: &instance.PlayerSource{Lifecycle: lc, DataRoot: dataRoot},
+			Providers: map[string]api.ProviderSource{
+				"paper": paperFill,
+				"leaf":  leafFill,
+			},
+		},
+		Recovery:   rec,
 		Tickets:    ws.NewTicketIssuer(),
 		Events:     events,
 		ConfigPath: cfgPath,
