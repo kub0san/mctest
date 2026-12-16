@@ -4,7 +4,9 @@
 # desktop app build output
 app/frontend/node_modules/
 app/frontend/dist/
-app/build/
+app/bin/
+app/.task/
+app/frontend/.bindings-tmp-*/
 
 # Go build output
 mctest.exe

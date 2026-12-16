@@ -49,6 +49,11 @@ type Config struct {
 	// StabilizationSeconds is how long boot/plugin evidence must stay
 	// consistent after Done ( before READY (default 10).
 	StabilizationSeconds int `toml:"stabilization_seconds"`
+
+	// DaemonExe overrides where the desktop app finds mctest.exe (empty = app
+	// directory, then PATH). The daemon ignores it; the zero value is the
+	// default, so Default() does not set it.
+	DaemonExe string `toml:"daemon_exe"`
 }
 
 // Default returns the §17 defaults.
