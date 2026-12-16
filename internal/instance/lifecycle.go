@@ -47,6 +47,9 @@ type LifecycleConfig struct {
 	DefaultHeapMB          int
 	MinHeapMB              int
 	StopTimeout            time.Duration // default 30s
+	// TempTTLHours is the TTL of an agent temporary instance that requests
+	// none (config temp_ttl_hours, default 8).
+	TempTTLHours int
 
 	// StartProcess launches a server process. Nil means this build cannot
 	// launch one yet: the operation stays running in STARTING for the
@@ -82,6 +85,9 @@ func NewLifecycle(db *sql.DB, ports *PortManager, cfg LifecycleConfig) *Lifecycl
 	}
 	if cfg.MaxConcurrentInstances == 0 {
 		cfg.MaxConcurrentInstances = 3
+	}
+	if cfg.TempTTLHours == 0 {
+		cfg.TempTTLHours = 8
 	}
 	return &Lifecycle{db: db, ports: ports, cfg: cfg, procs: map[string]Process{}}
 }

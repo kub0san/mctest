@@ -28,6 +28,13 @@ func TestConfigDefaults(t *testing.T) {
 	if c.PortPoolSize != 8 {
 		t.Errorf("PortPoolSize = %d, want 8 total slots (slot 0 + 7 ephemeral)", c.PortPoolSize)
 	}
+	if c.TempTTLHours != 8 || c.IdleTimeoutMinutes != 30 {
+		t.Errorf("TTL/idle defaults = %d h/%d min, want 8 h/30 min", c.TempTTLHours, c.IdleTimeoutMinutes)
+	}
+	if c.CleanupPlayerRecheckSeconds != 30 || c.IdlePlayerPollSeconds != 60 {
+		t.Errorf("cleanup poll defaults = %d/%d s, want 30/60",
+			c.CleanupPlayerRecheckSeconds, c.IdlePlayerPollSeconds)
+	}
 }
 
 func TestLoadRejectsUnknownKeys(t *testing.T) {

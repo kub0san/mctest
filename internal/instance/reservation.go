@@ -33,6 +33,15 @@ func (l *Lifecycle) ReserveCreateTx(ctx context.Context, tx *sql.Tx, req CreateR
 	if req.HeapMB == 0 {
 		req.HeapMB = l.cfg.DefaultHeapMB
 	}
+	// R29 defaults: agent temp -> timeout, admin temp -> preserve-manual,
+	// persistent -> no automatic policy. A timeout instance always gets a TTL
+	// deadline so the sweeper can honour it without guessing a creation time.
+	if req.CleanupPolicy == "" {
+		req.CleanupPolicy = DefaultPolicy(req.Category, req.Owner)
+	}
+	if req.CleanupPolicy == Timeout && req.TTLHours == 0 {
+		req.TTLHours = l.cfg.TempTTLHours
+	}
 	if req.HeapMB < l.cfg.MinHeapMB {
 		return Reservation{}, auth.Coded("INVALID_STATE", "heap_mb %d below min_heap_mb %d", req.HeapMB, l.cfg.MinHeapMB)
 	}

@@ -34,6 +34,13 @@ type Config struct {
 	JavaSearchPaths        []string `toml:"java_search_paths"`
 	DBBackupIntervalHours  int      `toml:"db_backup_interval_hours"`
 	DBBackupRetention      int      `toml:"db_backup_retention"`
+
+	// CleanupPlayerRecheckSeconds is the re-check interval while a destroy is
+	// deferred by online players (default 30).
+	CleanupPlayerRecheckSeconds int `toml:"cleanup_player_recheck_seconds"`
+	// IdlePlayerPollSeconds is the console `list` cadence while idle is
+	// evaluated (default 60).
+	IdlePlayerPollSeconds int `toml:"idle_player_poll_seconds"`
 }
 
 // Default returns the §17 defaults.
@@ -59,6 +66,9 @@ func Default() Config {
 		JavaSearchPaths:        []string{`C:\Tools\Java`},
 		DBBackupIntervalHours:  6,
 		DBBackupRetention:      10,
+
+		CleanupPlayerRecheckSeconds: 30,
+		IdlePlayerPollSeconds:       60,
 	}
 }
 
@@ -85,6 +95,12 @@ func (c Config) Validate() error {
 	}
 	if c.DBBackupRetention < 1 {
 		return fmt.Errorf("db_backup_retention must be >= 1")
+	}
+	if c.CleanupPlayerRecheckSeconds < 1 {
+		return fmt.Errorf("cleanup_player_recheck_seconds must be >= 1")
+	}
+	if c.IdlePlayerPollSeconds < 1 {
+		return fmt.Errorf("idle_player_poll_seconds must be >= 1")
 	}
 	return nil
 }
