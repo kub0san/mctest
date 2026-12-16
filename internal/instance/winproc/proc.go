@@ -1,0 +1,74 @@
+//go:build windows
+
+// Package winproc launches and contains child processes on Windows: the
+// proven sequence is CreateProcess SUSPENDED -> assign to a kill-on-close Job
+// Object -> resume the retained primary thread -> close the thread handle.
+package winproc
+
+import (
+	"io"
+	"time"
+
+	"golang.org/x/sys/windows"
+)
+
+// LaunchOpts configures one contained launch.
+type LaunchOpts struct {
+	Exe  string
+	Args []string
+	Dir  string
+}
+
+// Proc is a launched, job-contained process with stdio pipes.
+type Proc struct {
+	process windows.Handle
+	job     windows.Handle
+	pid     uint32
+	stdin   io.WriteCloser
+	stdout  io.ReadCloser
+	stderr  io.ReadCloser
+}
+
+// PID is the launched process id (diagnostics and ownership records).
+func (p *Proc) PID() uint32 { return p.pid }
+
+// Stdout/Stderr expose the captured streams.
+func (p *Proc) Stdout() io.ReadCloser { return p.stdout }
+func (p *Proc) Stderr() io.ReadCloser { return p.stderr }
+
+// ConsoleWrite sends one line to the server console (stdin).
+func (p *Proc) ConsoleWrite(line string) error {
+	_, err := io.WriteString(p.stdin, line+"\r\n")
+	return err
+}
+
+// WaitExit blocks for the process to exit, up to timeout.
+func (p *Proc) WaitExit(timeout time.Duration) error {
+	ms := uint32(timeout / time.Millisecond)
+	if timeout < 0 {
+		ms = windows.INFINITE
+	}
+	ev, err := windows.WaitForSingleObject(p.process, ms)
+	if err != nil {
+		return err
+	}
+	if ev == uint32(windows.WAIT_TIMEOUT) {
+		return windows.ERROR_TIMEOUT
+	}
+	return nil
+}
+
+// KillJob terminates every process in the job.
+func (p *Proc) KillJob() error { return windows.TerminateJobObject(p.job, 1) }
+
+// JobPIDs lists the processes currently contained by the job.
+func (p *Proc) JobPIDs() ([]uint32, error) { return jobPIDs(p.job) }
+
+// Close releases handles and pipes.
+func (p *Proc) Close() {
+	windows.CloseHandle(p.process)
+	windows.CloseHandle(p.job)
+	p.stdin.Close()
+	p.stdout.Close()
+	p.stderr.Close()
+}

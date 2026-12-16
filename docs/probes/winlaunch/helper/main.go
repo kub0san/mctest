@@ -11,6 +11,9 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
+
+	"golang.org/x/sys/windows"
 )
 
 func main() {
@@ -26,12 +29,16 @@ func main() {
 
 	marker := ""
 	var probeWrite uint64
+	breakaway := false
 	for _, a := range os.Args[1:] {
 		if v, ok := strings.CutPrefix(a, "--marker="); ok {
 			marker = v
 		}
 		if v, ok := strings.CutPrefix(a, "--probe-write-handle="); ok {
 			probeWrite, _ = strconv.ParseUint(v, 10, 64)
+		}
+		if a == "--try-breakaway" {
+			breakaway = true
 		}
 	}
 
@@ -65,6 +72,17 @@ func main() {
 			fmt.Println("handle-not-inherited")
 		} else {
 			fmt.Println("handle-write-ok")
+		}
+	}
+
+	if breakaway {
+		self, _ := os.Executable()
+		cmd := exec.Command(self, "--child")
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_BREAKAWAY_FROM_JOB}
+		if err := cmd.Start(); err != nil {
+			fmt.Println("breakaway-denied")
+		} else {
+			fmt.Printf("breakaway-ok=%d\n", cmd.Process.Pid)
 		}
 	}
 
