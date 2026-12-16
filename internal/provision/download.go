@@ -1,0 +1,204 @@
+package provision
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"time"
+
+	"golang.org/x/sys/windows"
+)
+
+// DownloadOpts configures one hardened download.
+type DownloadOpts struct {
+	URL            string
+	DestDir        string
+	AllowedHosts   []string
+	Headers        map[string]string
+	MaxBytes       int64
+	Timeout        time.Duration
+	HeaderTimeout  time.Duration
+	MaxRetries     int
+	ExpectedSHA256 string
+	ExpectedSize   int64
+	Client         *http.Client
+	Sleeper        func(time.Duration)
+	DiskFree       func(dir string) (uint64, error)
+}
+
+var errRedirectDenied = errors.New("redirect denied by policy")
+
+// DownloadFile fetches URL over HTTPS into DestDir as <sha256>.jar:
+// host allowlist + redirect policy, overall timeout, streamed .part file,
+// sha256+size verification, atomic rename, bounded retries with backoff, and
+// cleanup on every error path. Returns the final path.
+func DownloadFile(ctx context.Context, o DownloadOpts) (string, error) {
+	u, err := url.Parse(o.URL)
+	if err != nil {
+		return "", fmt.Errorf("INVALID_URL: %w", err)
+	}
+	if u.Scheme != "https" {
+		return "", fmt.Errorf("HTTPS_ONLY: %q", o.URL)
+	}
+	hostAllowed := func(h string) bool {
+		if len(o.AllowedHosts) == 0 {
+			return false
+		}
+		for _, a := range o.AllowedHosts {
+			if h == a {
+				return true
+			}
+		}
+		return false
+	}
+	if !hostAllowed(u.Hostname()) {
+		return "", fmt.Errorf("HOST_NOT_ALLOWED: %q", u.Hostname())
+	}
+
+	final := filepath.Join(o.DestDir, o.ExpectedSHA256+".jar")
+	if _, err := os.Stat(final); err == nil {
+		return final, nil // content-addressed cache hit
+	}
+	if err := os.MkdirAll(o.DestDir, 0o755); err != nil {
+		return "", err
+	}
+
+	diskFree := o.DiskFree
+	if diskFree == nil {
+		diskFree = defaultDiskFree
+	}
+	free, err := diskFree(o.DestDir)
+	if err != nil {
+		return "", err
+	}
+	if free < uint64(o.ExpectedSize)+1<<20 {
+		return "", fmt.Errorf("DISK_SPACE: %d bytes free, need %d", free, o.ExpectedSize)
+	}
+
+	base := o.Client
+	if base == nil {
+		base = &http.Client{}
+	}
+	client := *base
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errRedirectDenied
+		}
+		if req.URL.Scheme != "https" || !hostAllowed(req.URL.Hostname()) {
+			return errRedirectDenied
+		}
+		return nil
+	}
+
+	sleeper := o.Sleeper
+	if sleeper == nil {
+		sleeper = time.Sleep
+	}
+	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
+
+	var lastErr error
+	for attempt := 0; attempt <= o.MaxRetries; attempt++ {
+		if attempt > 0 {
+			sleeper(time.Duration(1<<uint(attempt-1)) * 250 * time.Millisecond)
+		}
+		path, retryable, err := downloadAttempt(ctx, &client, o, final)
+		if err == nil {
+			return path, nil
+		}
+		lastErr = err
+		if !retryable {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("after %d attempts: %w", o.MaxRetries+1, lastErr)
+}
+
+func downloadAttempt(ctx context.Context, client *http.Client, o DownloadOpts, final string) (string, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.URL, nil)
+	if err != nil {
+		return "", false, err
+	}
+	for k, v := range o.Headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, errRedirectDenied) {
+			return "", false, fmt.Errorf("REDIRECT_DENIED: %w", err)
+		}
+		return "", true, err // network error: retryable
+	}
+	defer resp.Body.Close()
+
+	switch {
+	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+		return "", true, fmt.Errorf("HTTP_%d: %s", resp.StatusCode, o.URL)
+	case resp.StatusCode == http.StatusNotFound:
+		return "", false, fmt.Errorf("PROVISIONING_FAILED: HTTP 404 for %s", o.URL)
+	case resp.StatusCode != http.StatusOK:
+		return "", false, fmt.Errorf("HTTP_%d: %s", resp.StatusCode, o.URL)
+	}
+
+	part := final + ".part"
+	f, err := os.Create(part)
+	if err != nil {
+		return "", false, err
+	}
+	cleanup := func() {
+		f.Close()
+		os.Remove(part)
+	}
+
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, o.MaxBytes+1))
+	if err != nil {
+		cleanup()
+		return "", true, err // truncated stream: retryable
+	}
+	if n > o.MaxBytes {
+		cleanup()
+		return "", false, fmt.Errorf("MAX_BYTES: download exceeded %d bytes", o.MaxBytes)
+	}
+	if o.ExpectedSize > 0 && n != o.ExpectedSize {
+		cleanup()
+		return "", false, fmt.Errorf("CHECKSUM_MISMATCH: size %d, expected %d", n, o.ExpectedSize)
+	}
+	if sum := hex.EncodeToString(h.Sum(nil)); o.ExpectedSHA256 != "" && sum != o.ExpectedSHA256 {
+		cleanup()
+		return "", false, fmt.Errorf("CHECKSUM_MISMATCH: sha256 %s, expected %s", sum, o.ExpectedSHA256)
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return "", false, err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(part)
+		return "", false, err
+	}
+	if err := os.Rename(part, final); err != nil {
+		os.Remove(part)
+		return "", false, err
+	}
+	return final, false, nil
+}
+
+// defaultDiskFree reports free bytes on the volume holding dir.
+func defaultDiskFree(dir string) (uint64, error) {
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return 0, err
+	}
+	var free, total, avail uint64
+	if err := windows.GetDiskFreeSpaceEx(p, &free, &total, &avail); err != nil {
+		return 0, err
+	}
+	return avail, nil
+}
