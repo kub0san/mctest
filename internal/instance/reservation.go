@@ -103,10 +103,10 @@ func (l *Lifecycle) ReserveCreateTx(ctx context.Context, tx *sql.Tx, req CreateR
 		expires = time.Now().Add(time.Duration(req.TTLHours) * time.Hour).UTC().Format(tsLayout)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO instances(id, state, category, owner, credential_id,
-			session_id, cleanup_policy, ttl_hours, expires_at, heap_mb, dir)
-		VALUES (?,?,?,?,?,?,?,?,?,?, '')`,
+			session_id, cleanup_policy, ttl_hours, expires_at, heap_mb, dir, last_activity_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?, '', ?)`,
 		instanceID, string(CREATED), string(req.Category), req.Owner, nullStr(req.CredentialID),
-		nullStr(req.SessionID), string(req.CleanupPolicy), req.TTLHours, expires, req.HeapMB); err != nil {
+		nullStr(req.SessionID), string(req.CleanupPolicy), req.TTLHours, expires, req.HeapMB, nowTS()); err != nil {
 		return Reservation{}, err
 	}
 	if err := insertOperation(ctx, tx, Operation{

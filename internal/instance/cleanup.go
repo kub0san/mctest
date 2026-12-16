@@ -126,7 +126,7 @@ func (c *Cleanup) ApplyForSession(ctx context.Context, sess sessions.Session) er
 		}
 		if inst.State == CLEANUP || inst.State == CLEANUP_FAILED {
 			// A destroy is already recorded: resume it, never start another.
-			if err := c.destroy(ctx, inst); err != nil {
+			if err := c.resumeDestroy(ctx, inst); err != nil {
 				return err
 			}
 			continue
@@ -168,7 +168,7 @@ func (c *Cleanup) ApplyDue(ctx context.Context) error {
 			continue
 		}
 		if inst.State == CLEANUP || inst.State == CLEANUP_FAILED {
-			if err := c.destroy(ctx, inst); err != nil {
+			if err := c.resumeDestroy(ctx, inst); err != nil {
 				return err
 			}
 			continue
@@ -260,6 +260,16 @@ func (c *Cleanup) destroy(ctx context.Context, inst Instance) error {
 	return err
 }
 
+// resumeDestroy completes a recorded destroy only once no process is still
+// tracked: a CLEANUP row with a live handle must not delete its files (or the
+// world of a running server).
+func (c *Cleanup) resumeDestroy(ctx context.Context, inst Instance) error {
+	if c.lc != nil && c.lc.HasProcess(inst.ID) {
+		return nil
+	}
+	return c.destroy(ctx, inst)
+}
+
 // timeoutDue reports whether a timeout instance reached its TTL or its idle
 // window. The idle clock is the time since the last console execution or
 // player presence, so presence observed here resets it; an unknown count
@@ -276,8 +286,9 @@ func (c *Cleanup) timeoutDue(ctx context.Context, inst Instance) (bool, error) {
 		return false, nil
 	}
 	if n > 0 {
-		// Presence resets idle, measured on the cleanup clock.
-		if err := setLastActivity(ctx, c.db, inst.ID, c.now()); err != nil {
+		// Presence resets idle. Run as the daemon: the sweeper has no principal.
+		touch := auth.WithInternalPrincipal(ctx, "cleanup-sweeper")
+		if err := c.lc.RecordActivity(touch, inst.ID); err != nil {
 			return false, err
 		}
 		return false, nil

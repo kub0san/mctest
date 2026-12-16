@@ -901,6 +901,10 @@ func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Ope
 	if err := setState(ctx, tx, inst.ID, to); err != nil {
 		return Operation{}, err
 	}
+	// Starting is activity: the idle clock begins at the launch attempt.
+	if err := setLastActivity(ctx, tx, inst.ID, time.Now()); err != nil {
+		return Operation{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return Operation{}, err
 	}

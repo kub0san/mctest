@@ -498,7 +498,7 @@ func TestFailedWithLiveProcessDefersCleanup(t *testing.T) {
 }
 
 func TestPlayerPresenceResetsIdle(t *testing.T) {
-	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	now := time.Now()
 	db, root := newTestDB(t)
 	dir := filepath.Join(root, "instances", "inst-1")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -519,8 +519,8 @@ func TestPlayerPresenceResetsIdle(t *testing.T) {
 	if got := instanceState(t, db, "inst-1"); got != READY {
 		t.Fatalf("state with a player online = %s, want READY (idle must not fire)", got)
 	}
-	if got := lastActivity(t, db, "inst-1"); !got.Equal(now) {
-		t.Fatalf("last activity = %v, want %v (presence resets idle)", got, now)
+	if got := lastActivity(t, db, "inst-1"); got.Before(now.Add(-time.Minute)) {
+		t.Fatalf("last activity = %v, want it reset to ~%v by player presence", got, now)
 	}
 
 	// The player leaves: idle now counts from the last presence.
@@ -556,5 +556,73 @@ func TestRecordActivityResetsIdleClock(t *testing.T) {
 	}
 	if got := lastActivity(t, db, "inst-1"); time.Since(got) > time.Minute {
 		t.Fatalf("last activity = %v, want ~now", got)
+	}
+}
+
+func TestIdleClockIsInitializedAtCreateAndStart(t *testing.T) {
+	db, _ := newTestDB(t)
+	l := testLifecycle(t, db, LifecycleConfig{})
+	seedCredential(t, db, "agent-1", "agent")
+	seedSession(t, db, "sess-1", "agent-1", "agent:agent-1:sess-1")
+
+	op, err := l.Create(agentCtx("agent-1", "sess-1"), CreateRequest{HeapMB: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lastActivity(t, db, op.InstanceID); got.IsZero() {
+		t.Fatal("create left last_activity_at unset: idle timeout can never fire on a fresh instance")
+	}
+
+	// Start resets the idle clock even after a long stop.
+	seedExpiry(t, db, op.InstanceID, time.Time{}, time.Now().Add(-time.Hour))
+	startInstance(t, l, db, op.InstanceID)
+	if got := lastActivity(t, db, op.InstanceID); time.Since(got) > time.Minute {
+		t.Fatalf("start did not reset the idle clock: %v", got)
+	}
+}
+
+func TestResumeDefersWhileProcessTracked(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	world := filepath.Join(dir, "server", "world", "level.dat")
+	writeTestFile(t, world, "world")
+	seedInstance(t, db, "inst-1", STOPPED, Temporary, "agent:cred:sess-1", Immediate, dir)
+
+	cfg := LifecycleConfig{}
+	fakeHooks(&cfg)
+	l := testLifecycle(t, db, cfg)
+	startInstance(t, l, db, "inst-1")
+	if !l.HasProcess("inst-1") {
+		t.Fatal("test needs a tracked process")
+	}
+	// A crash after the destroy intent was recorded: CLEANUP with a running op.
+	seedOperation(t, db, "op-1", "destroy", "inst-1", "running", "destroy")
+	if _, err := db.Exec(`UPDATE instances SET state='CLEANUP', terminal_intent='destroy' WHERE id='inst-1'`); err != nil {
+		t.Fatal(err)
+	}
+
+	c := NewCleanup(db, l, CleanupConfig{Players: func(string) (int, error) { return 0, nil }})
+	ctx := context.Background()
+	sess := sessions.Session{ID: "sess-1", Owner: "agent:cred:sess-1"}
+	if err := c.ApplyForSession(ctx, sess); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ApplyDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := instanceState(t, db, "inst-1"); got != CLEANUP {
+		t.Fatalf("state = %s, want CLEANUP (resume must wait for the process)", got)
+	}
+	if _, err := os.Stat(world); err != nil {
+		t.Fatalf("resume deleted files under a tracked process: %v", err)
+	}
+
+	// The process exits: the recorded destroy resumes and completes.
+	delete(l.procs, "inst-1")
+	if err := c.ApplyDue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := instanceState(t, db, "inst-1"); got != DELETED {
+		t.Fatalf("state after the process exited = %s, want DELETED", got)
 	}
 }
