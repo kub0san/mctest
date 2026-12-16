@@ -14,6 +14,8 @@ export const EVENTS_PATH = "/events";
 /** EventHandlers receives stream callbacks; all are optional. */
 export interface EventHandlers {
   onEvent?: (event: Event) => void;
+  /** onFrame receives every parsed frame, including typed console frames. */
+  onFrame?: (frame: unknown) => void;
   onOpen?: () => void;
   onError?: (event: unknown) => void;
   onClose?: () => void;
@@ -32,6 +34,7 @@ export function openWS(url: string, ticket: string, handlers: EventHandlers = {}
   };
   socket.onmessage = (msg: MessageEvent) => {
     const frame = JSON.parse(String(msg.data)) as Event | { type?: string };
+    handlers.onFrame?.(frame);
     if (typeof (frame as Event).seq !== "number") {
       // Control frames carry no seq: "ready" after auth, "resync" when the
       // replay cursor fell out of the retention window.
