@@ -64,6 +64,10 @@ func nextForward(after Step) Step {
 	return forwardSteps[i+1]
 }
 
+// ForwardSteps returns the forward cutover steps in order. It is the printed
+// plan of `migrate cutover --dry-run`, so the CLI never keeps a second copy.
+func ForwardSteps() []Step { return append([]Step(nil), forwardSteps...) }
+
 // Saga states persisted in migration_saga.state.
 const (
 	sagaRunning    = "running"
@@ -155,6 +159,28 @@ func (s *Saga) activeRow(ctx context.Context) (*sagaRow, error) {
 		return nil, err
 	}
 	return s.loadRow(ctx, id)
+}
+
+// HasActive reports whether a running or awaiting saga exists, so the CLI can
+// tell a resume from a new cutover (a new one refuses a stopped old server).
+func (s *Saga) HasActive(ctx context.Context) (bool, error) {
+	var n int
+	err := s.cfg.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM migration_saga
+		WHERE state IN ('running','awaiting_decision')`).Scan(&n)
+	return n > 0, err
+}
+
+// SetConfirmDelete records or clears --confirm on the active saga (A3:
+// consumed up front, re-checked at S10). The flag only ever comes from the
+// operator's CLI; a dry run clears it so S10 can never run for real.
+func (s *Saga) SetConfirmDelete(ctx context.Context, confirm bool) error {
+	r, err := s.activeRow(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = s.cfg.DB.ExecContext(ctx, `UPDATE migration_saga SET confirm_delete = ?, updated_at = ? WHERE id = ?`,
+		boolInt(confirm), sagaTS(), r.ID)
+	return err
 }
 
 // latestRow is the newest saga in any state (the rollback guard needs a

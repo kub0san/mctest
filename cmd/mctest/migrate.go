@@ -29,13 +29,13 @@ import (
 	"mctest/internal/store"
 )
 
-// runMigrate implements `mctest migrate provision|abort|gates|delete-old`. It
-// works directly on the data root's database (the daemon owns no migration
+// runMigrate implements `mctest migrate provision|abort|gates|cutover|delete-old`.
+// It works directly on the data root's database (the daemon owns no migration
 // route yet), so the daemon must be stopped while the migration slot is
 // managed.
 func runMigrate(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("migrate: provision|abort|gates|delete-old required")
+		return fmt.Errorf("migrate: provision|abort|gates|cutover|delete-old required")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("migrate "+sub, flag.ContinueOnError)
@@ -46,12 +46,17 @@ func runMigrate(args []string, stdout io.Writer) error {
 	qcartConfirmed := fs.Bool("qcart-confirmed", false, "operator confirmed qcart joined (gates)")
 	qcartCount := fs.String("qcart-player-count", "", "console player-count line (gates)")
 	qcartJoin := fs.String("qcart-join-log", "", "join log line (gates)")
-	confirm := fs.Bool("confirm", false, "confirm the irreversible deletion of the old server folder (delete-old)")
+	confirm := fs.Bool("confirm", false, "confirm the irreversible deletion of the old server folder (delete-old, cutover)")
+	dryRun := fs.Bool("dry-run", false, "cutover: run the non-destructive steps and stop before deletion")
+	resume := fs.Bool("resume", false, "cutover: continue the persisted saga")
+	rollback := fs.Bool("rollback", false, "cutover: reverse a cutover that has not deleted the old folder")
+	decide := fs.String("decide", "", "cutover: resolve the pending step (forward|rollback)")
+	gatesOK := fs.Bool("gates-ok", false, "cutover: the §18 gates passed (run mctest migrate gates first)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	switch sub {
-	case "provision", "abort", "gates", "delete-old":
+	case "provision", "abort", "gates", "delete-old", "cutover":
 	default:
 		return fmt.Errorf("migrate: unknown subcommand %q", sub)
 	}
@@ -150,6 +155,24 @@ func runMigrate(args []string, stdout io.Writer) error {
 		return nil
 	case "gates":
 		return runMigrationGates(ctx, stdout, *instanceID, *qcartConfirmed, *qcartCount, *qcartJoin, root, cfg, st, lc, catalog, jarCacheDir)
+	case "cutover":
+		return runCutover(ctx, cutoverEnv{
+			root:   root,
+			cfg:    cfg,
+			st:     st,
+			lc:     lc,
+			ports:  ports,
+			oldDir: *oldDir,
+			stdout: stdout,
+		}, cutoverOptions{
+			confirm:    *confirm,
+			dryRun:     *dryRun,
+			resume:     *resume,
+			rollback:   *rollback,
+			decide:     *decide,
+			instanceID: *instanceID,
+			gatesOK:    *gatesOK,
+		})
 	case "delete-old":
 		m := migration.New(migration.Config{DB: st.DB(), OldServerDir: *oldDir})
 		if !*confirm {

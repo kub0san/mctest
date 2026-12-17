@@ -276,6 +276,29 @@ func (b *Baselines) finishDelete(ctx context.Context, id, dir string) error {
 	return err
 }
 
+// Discard deletes one baseline through the retention delete path. It is
+// idempotent: an absent row is not an error, so a resumed saga rollback can
+// repeat it.
+func (b *Baselines) Discard(ctx context.Context, id string) error {
+	var dir string
+	err := b.DB.QueryRowContext(ctx, `SELECT dir FROM baselines WHERE id = ?`, id).Scan(&dir)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ok, err := b.beginDelete(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		// Not READY (a concurrent deleter owns it): leave it to that deleter.
+		return nil
+	}
+	return b.finishDelete(ctx, id, dir)
+}
+
 // ReconcileDeleting finishes deletes a crash interrupted. Run at startup: for
 // every DELETING row it releases the refs once ("WHERE ref_id = baseline id"),
 // deletes the files once (a missing tree is fine) and removes the row. Safe to
