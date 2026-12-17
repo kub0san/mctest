@@ -7,6 +7,7 @@ package winproc
 
 import (
 	"io"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -21,12 +22,13 @@ type LaunchOpts struct {
 
 // Proc is a launched, job-contained process with stdio pipes.
 type Proc struct {
-	process windows.Handle
-	job     windows.Handle
-	pid     uint32
-	stdin   io.WriteCloser
-	stdout  io.ReadCloser
-	stderr  io.ReadCloser
+	process   windows.Handle
+	job       windows.Handle
+	pid       uint32
+	stdin     io.WriteCloser
+	stdout    io.ReadCloser
+	stderr    io.ReadCloser
+	closeOnce sync.Once
 }
 
 // PID is the launched process id (diagnostics and ownership records).
@@ -77,11 +79,14 @@ func (p *Proc) ExitCode() (int, bool) {
 // JobPIDs lists the processes currently contained by the job.
 func (p *Proc) JobPIDs() ([]uint32, error) { return jobPIDs(p.job) }
 
-// Close releases handles and pipes.
+// Close releases handles and pipes. It is idempotent: a second call is a
+// no-op, so a handle value recycled by another open can never be closed twice.
 func (p *Proc) Close() {
-	windows.CloseHandle(p.process)
-	windows.CloseHandle(p.job)
-	p.stdin.Close()
-	p.stdout.Close()
-	p.stderr.Close()
+	p.closeOnce.Do(func() {
+		windows.CloseHandle(p.process)
+		windows.CloseHandle(p.job)
+		p.stdin.Close()
+		p.stdout.Close()
+		p.stderr.Close()
+	})
 }

@@ -475,6 +475,12 @@ func TestBuildKillFailureIsReported(t *testing.T) {
 	dir := projectDir(t, "pvp-core")
 	p := newProjects(t, dir)
 	base := newFakeProc()
+	oldWait := killWaitTimeout
+	killWaitTimeout = 200 * time.Millisecond
+	t.Cleanup(func() {
+		killWaitTimeout = oldWait
+		base.Close() // release the wait goroutine left behind by the failed kill
+	})
 	p.Launch = func(winproc.LaunchOpts) (BuildProcess, error) { return failingKillProc{base}, nil }
 
 	ctx, cancel := context.WithCancel(adminCtx())

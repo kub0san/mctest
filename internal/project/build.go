@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -208,7 +207,8 @@ func canonicalProjectRoot(dir string) (string, error) {
 }
 
 // killWaitTimeout bounds how long a kill waits for the process to report exit.
-const killWaitTimeout = 10 * time.Second
+// It is a var so tests can shorten it.
+var killWaitTimeout = 10 * time.Second
 
 // runBuild launches the wrapper contained, captures bounded output and kills
 // the whole tree on context cancellation or timeout.
@@ -240,8 +240,21 @@ func (p *Projects) runBuild(ctx context.Context, entry Entry) (string, error) {
 	go copyStream(proc.Stdout())
 	go copyStream(proc.Stderr())
 
-	waitCh := make(chan error, 1)
-	go func() { waitCh <- proc.WaitExit(-1) }()
+	// The wait goroutine owns the process handle: it reads the exit status and
+	// closes exactly once, only after the wait has completed. Self has no other
+	// Close, so a handle is never closed while WaitForSingleObject is using it.
+	type waitResult struct {
+		err   error
+		code  int
+		known bool
+	}
+	waitCh := make(chan waitResult, 1)
+	go func() {
+		err := proc.WaitExit(-1)
+		code, known := proc.ExitCode()
+		proc.Close()
+		waitCh <- waitResult{err: err, code: code, known: known}
+	}()
 	timer := time.NewTimer(entry.Timeout)
 	defer timer.Stop()
 
@@ -249,7 +262,7 @@ func (p *Projects) runBuild(ctx context.Context, entry Entry) (string, error) {
 		killed   bool
 		timedOut bool
 		killErr  error
-		waitErr  error
+		res      waitResult
 	)
 	select {
 	case <-ctx.Done():
@@ -258,53 +271,46 @@ func (p *Projects) runBuild(ctx context.Context, entry Entry) (string, error) {
 	case <-timer.C:
 		killed, timedOut = true, true
 		killErr = proc.KillJob()
-	case waitErr = <-waitCh:
+	case res = <-waitCh:
 	}
 
 	if killed {
-		if killErr != nil {
-			// Closing the job handle triggers kill-on-close and releasing the
-			// process handle unblocks the wait: a failed kill must not hang.
-			proc.Close()
-		}
 		select {
-		case waitErr = <-waitCh:
+		case res = <-waitCh:
 		case <-time.After(killWaitTimeout):
-			proc.Close()
-			select {
-			case waitErr = <-waitCh:
-			case <-time.After(killWaitTimeout):
-				waitErr = errors.New("process wait did not return after closing its handles")
-			}
+			res.err = fmt.Errorf("process did not exit within %s after the kill", killWaitTimeout)
 		}
 	}
 
-	code, known := proc.ExitCode()
-	// Close BEFORE draining: a descendant (a Gradle daemon) may hold the
-	// inherited stdout/stderr handles after the wrapper exits, so the copy
-	// goroutines would never EOF while the pipes stay open.
-	proc.Close()
-	wg.Wait()
+	// Drain boundedly: the wait goroutine closes the pipes once the process
+	// exits, but a descendant (a Gradle daemon) may hold the inherited handles
+	// longer. Never block the build (and its semaphore) on that.
+	drained := make(chan struct{})
+	go func() { wg.Wait(); close(drained) }()
+	select {
+	case <-drained:
+	case <-time.After(killWaitTimeout):
+	}
 	logText := redactLog(ring.String())
 
 	if killed {
 		if killErr != nil {
 			return logText, auth.Coded("BUILD_KILL_FAILED",
-				"could not terminate the build tree: %v (wait: %v): %s", killErr, waitErr, tail(logText, 4096))
+				"could not terminate the build tree: %v (wait: %v): %s", killErr, res.err, tail(logText, 4096))
 		}
 		if timedOut {
 			return logText, auth.Coded("BUILD_TIMEOUT", "build of %s exceeded %s: %s", entry.ID(), entry.Timeout, tail(logText, 4096))
 		}
 		return logText, auth.Coded("BUILD_CANCELED", "build of %s canceled: %s", entry.ID(), tail(logText, 4096))
 	}
-	if waitErr != nil {
-		return logText, auth.Coded("BUILD_FAILED", "wait for gradle: %v: %s", waitErr, tail(logText, 4096))
+	if res.err != nil {
+		return logText, auth.Coded("BUILD_FAILED", "wait for gradle: %v: %s", res.err, tail(logText, 4096))
 	}
-	if !known {
+	if !res.known {
 		return logText, auth.Coded("BUILD_FAILED", "gradle exit code unreadable: %s", tail(logText, 4096))
 	}
-	if code != 0 {
-		return logText, auth.Coded("BUILD_FAILED", "gradle exited %d: %s", code, tail(logText, 4096))
+	if res.code != 0 {
+		return logText, auth.Coded("BUILD_FAILED", "gradle exited %d: %s", res.code, tail(logText, 4096))
 	}
 	return logText, nil
 }
