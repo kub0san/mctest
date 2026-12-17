@@ -88,6 +88,50 @@ func TestCaptureRequiresStopped(t *testing.T) {
 	}
 }
 
+// TestCapturePostCheckRejectsConcurrentStart: a start that flips the state
+// while the copy is running must discard the capture, not register it READY.
+func TestCapturePostCheckRejectsConcurrentStart(t *testing.T) {
+	b, db := newBaselineStore(t)
+	inst := captureFixture(t, b, db)
+	afterCopyHook = func(string) {
+		if _, err := db.Exec(`UPDATE instances SET state = 'STARTING' WHERE id = 'i1'`); err != nil {
+			t.Errorf("flip state: %v", err)
+		}
+	}
+	defer func() { afterCopyHook = nil }()
+
+	_, err := b.CaptureStopped(context.Background(), inst.ID, "snapshot")
+	if auth.CodeOf(err) != "INVALID_STATE" {
+		t.Fatalf("err = %v, want INVALID_STATE", err)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM baselines`); n != 0 {
+		t.Fatalf("baselines=%d, a capture that lost the STOPPED race must not register", n)
+	}
+	entries, err := os.ReadDir(filepath.Join(b.Root, ".staging"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("staging not discarded: %v", entries)
+	}
+}
+
+// TestCaptureRefusesSessionLock: a locked world is in use; capture must refuse
+// instead of silently skipping the lock.
+func TestCaptureRefusesSessionLock(t *testing.T) {
+	b, db := newBaselineStore(t)
+	inst := captureFixture(t, b, db)
+	writeFixtureFile(t, filepath.Join(inst.ServerDir(), "world", "session.lock"), "locked")
+
+	_, err := b.CaptureStopped(context.Background(), inst.ID, "snapshot")
+	if auth.CodeOf(err) != "INVALID_STATE" || !strings.Contains(err.Error(), "session.lock") {
+		t.Fatalf("err = %v, want INVALID_STATE mentioning session.lock", err)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM baselines`); n != 0 {
+		t.Fatalf("baselines=%d, a locked world must not register", n)
+	}
+}
+
 func TestCaptureContentsAndAtomicity(t *testing.T) {
 	b, db := newBaselineStore(t)
 	inst := captureFixture(t, b, db)

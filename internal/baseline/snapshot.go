@@ -101,6 +101,19 @@ func (b *Baselines) CaptureStopped(ctx context.Context, instanceID, kind string)
 		kind:       kind,
 		serverRoot: inst.WorkingDir(b.DataRoot),
 		profile:    b.Profile,
+		// The copy takes a while: a concurrent start can flip the state
+		// after the check above. Re-check before anything is registered.
+		verifyStillStopped: func() error {
+			cur, err := b.loadInstance(ctx, instanceID)
+			if err != nil {
+				return err
+			}
+			if cur.State != instance.STOPPED {
+				return auth.Coded("INVALID_STATE",
+					"instance %s became %s during capture", instanceID, cur.State)
+			}
+			return nil
+		},
 	})
 }
 
@@ -110,6 +123,9 @@ type captureRequest struct {
 	kind       string
 	serverRoot string
 	profile    CaptureProfile
+	// verifyStillStopped runs after the copy, before the capture is
+	// registered. Nil for sources mctest does not supervise.
+	verifyStillStopped func() error
 }
 
 // capture is the one pipeline both entry points share: stage a copy, verify
@@ -162,6 +178,13 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 	if err != nil {
 		return Baseline{}, err
 	}
+	// A world with a session lock is in use: refuse instead of silently
+	// skipping the lock during the copy.
+	for _, dir := range worlds {
+		if _, err := os.Stat(filepath.Join(dir, "session.lock")); err == nil {
+			return Baseline{}, auth.Coded("INVALID_STATE", "world appears to be in use (session.lock)")
+		}
+	}
 	plugins, err := pluginDataDirs(serverRoot)
 	if err != nil {
 		return Baseline{}, err
@@ -190,6 +213,11 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 
 	if afterCopyHook != nil {
 		afterCopyHook(staging)
+	}
+	if req.verifyStillStopped != nil {
+		if err := req.verifyStillStopped(); err != nil {
+			return Baseline{}, err
+		}
 	}
 
 	// Sanitize the STAGED copy. The usercache is input, not snapshot data, so
