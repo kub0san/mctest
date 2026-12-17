@@ -370,12 +370,13 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 }
 
 // pluginCategory maps a catalog set to its readiness severity: bridges and
-// deployed project jars are Required, utility plugins Optional.
+// deployed project jars are Required, utility plugins Optional. Optional is
+// also the set minecraft-mcp-paper was moved to (P6.3: unproven capabilities).
 func pluginCategory(e provision.Entry) CheckCategory {
 	switch strings.ToLower(e.PluginSet) {
 	case "bridges":
 		return Required
-	case "utility":
+	case "utility", "optional":
 		return Optional
 	}
 	return Required
