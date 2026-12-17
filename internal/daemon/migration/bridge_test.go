@@ -410,3 +410,106 @@ func TestRollbackWithNothingToReverse(t *testing.T) {
 		t.Fatalf("record phase = %q, want %q", rec.Phase, bridgePhaseRolledBack)
 	}
 }
+
+// TestSwitchNeverVerifiesANonResumablePhase: only a verified record returns
+// verified. A rolled-back or unknown phase used to fall through as success,
+// which would let the saga delete the old folder with the legacy bridge still
+// running from it.
+func TestSwitchNeverVerifiesANonResumablePhase(t *testing.T) {
+	for _, phase := range []string{bridgePhaseRolledBack, "mystery"} {
+		t.Run(phase, func(t *testing.T) {
+			e := setupBridgeEnv(t)
+			old := e.addLegacy(100)
+			e.writeRecord(bridgeRecord{
+				OldIdentity: &BridgeIdentity{PID: old.PID, Exe: old.Exe, CreateTime: old.CreateTime},
+				Phase:       phase,
+				StartedAt:   e.clock.Now(),
+			})
+			e.echoProbeToInbox()
+
+			res, err := e.bridge().Switch(context.Background())
+			if err == nil {
+				t.Fatalf("Switch accepted phase %q and returned %+v", phase, res)
+			}
+			if res.Verified {
+				t.Fatalf("Switch returned Verified:true for phase %q", phase)
+			}
+		})
+	}
+}
+
+// TestRollbackRefusesReusedCanonicalPID: a canonical-home process whose
+// identity does not match the record is not ours to kill, so rollback refuses
+// to restart the legacy bridge beside it (instead of starting both).
+func TestRollbackRefusesReusedCanonicalPID(t *testing.T) {
+	e := setupBridgeEnv(t)
+	e.writeRecord(bridgeRecord{
+		OldIdentity: &BridgeIdentity{PID: 100, Exe: filepath.Join(e.legacy, "watch_chat.py"), CreateTime: e.clock.Now()},
+		NewIdentity: &BridgeIdentity{PID: 200, Exe: e.canon, CreateTime: e.clock.Now()},
+		Phase:       bridgePhaseNewStarted,
+		StartedAt:   e.clock.Now(),
+	})
+	// Same PID and exe, different creation time (PID reuse): not the recorded bridge.
+	e.table.add(BridgeProcess{PID: 200, Exe: e.canon, CreateTime: e.clock.Now().Add(time.Hour)})
+
+	if err := e.bridge().Rollback(context.Background()); err == nil {
+		t.Fatal("Rollback succeeded while an unidentified canonical process was running")
+	}
+	if len(e.starts) != 0 {
+		t.Fatalf("restarted %v, want nothing: the legacy bridge must not run beside the canonical process", e.starts)
+	}
+	if rec := e.readRecord(); rec.Phase == bridgePhaseRolledBack {
+		t.Fatal("record was marked rolled_back although the canonical home was not empty")
+	}
+}
+
+// TestResumeDoesNotStartASecondBridge: a crash between Start returning and its
+// identity being recorded must be resumed by adopting the running process, not
+// by starting another one.
+func TestResumeDoesNotStartASecondBridge(t *testing.T) {
+	e := setupBridgeEnv(t)
+	e.writeRecord(bridgeRecord{Phase: bridgePhaseOldStopped, StartedAt: e.clock.Now()})
+	// The process from the crashed attempt is running but not in the record.
+	e.table.add(BridgeProcess{PID: 200, Exe: e.canon, CreateTime: e.clock.Now()})
+	e.echoProbeToInbox()
+
+	res, err := e.bridge().Switch(context.Background())
+	if err != nil {
+		t.Fatalf("Switch: %v", err)
+	}
+	if !res.Verified {
+		t.Fatal("Switch result is not verified")
+	}
+	if len(e.starts) != 0 {
+		t.Fatalf("started %v, want nothing: the running process must be adopted", e.starts)
+	}
+	if rec := e.readRecord(); rec.NewIdentity == nil || rec.NewIdentity.PID != 200 {
+		t.Fatalf("record new identity = %+v, want the adopted pid 200", rec.NewIdentity)
+	}
+}
+
+// TestRollbackResumeDoesNotRestartLegacy: the same crash window on the rollback
+// side - an unrecorded restarted legacy process is adopted, never duplicated.
+func TestRollbackResumeDoesNotRestartLegacy(t *testing.T) {
+	e := setupBridgeEnv(t)
+	running := BridgeProcess{PID: 100, Exe: filepath.Join(e.legacy, "launch.ps1"), CreateTime: e.clock.Now()}
+	e.writeRecord(bridgeRecord{
+		OldIdentity: &BridgeIdentity{PID: 99, Exe: running.Exe, CreateTime: e.clock.Now().Add(-time.Hour)},
+		Phase:       bridgePhaseOldStopped,
+		StartedAt:   e.clock.Now(),
+	})
+	e.table.add(running)
+
+	if err := e.bridge().Rollback(context.Background()); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if len(e.starts) != 0 {
+		t.Fatalf("restarted %v, want nothing: the running legacy process must be adopted", e.starts)
+	}
+	if rec := e.readRecord(); rec.OldIdentity == nil || rec.OldIdentity.PID != running.PID {
+		t.Fatalf("record old identity = %+v, want the adopted pid %d", rec.OldIdentity, running.PID)
+	}
+	if rec := e.readRecord(); rec.Phase != bridgePhaseRolledBack {
+		t.Fatalf("record phase = %q, want %q", rec.Phase, bridgePhaseRolledBack)
+	}
+}

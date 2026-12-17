@@ -177,8 +177,18 @@ func (b *ChatBridge) Switch(ctx context.Context) (BridgeSwitchResult, error) {
 	if err != nil {
 		return BridgeSwitchResult{}, err
 	}
-	if rec != nil && rec.Phase == bridgePhaseVerified {
-		return b.verified(), nil
+	if rec != nil {
+		switch rec.Phase {
+		case bridgePhaseVerified:
+			return b.verified(), nil
+		case bridgePhasePlanned, bridgePhaseOldStopped, bridgePhaseNewStarted:
+			// Resumable: continue below.
+		default:
+			// Never fall through as success: a rolled-back or unknown phase
+			// would let the saga delete the old folder while the legacy
+			// bridge still runs from it.
+			return BridgeSwitchResult{}, fmt.Errorf("chat bridge: switch record phase %q is not resumable; only planned/old_stopped/new_started continue, and verified is already done", rec.Phase)
+		}
 	}
 
 	procs := b.ProcessLookup()
@@ -236,14 +246,25 @@ func (b *ChatBridge) Switch(ctx context.Context) (BridgeSwitchResult, error) {
 			return BridgeSwitchResult{}, err
 		}
 		if rec.NewIdentity == nil {
-			proc, err := b.Start(b.canonicalPath())
-			if err != nil {
-				return BridgeSwitchResult{}, fmt.Errorf("chat bridge: start the canonical bridge: %w", err)
-			}
-			id := identityOf(proc)
-			rec.NewIdentity = &id
-			if err := b.saveRecord(rec); err != nil {
-				return BridgeSwitchResult{}, err
+			// A crash between Start returning and its identity being saved
+			// must not start a second bridge: adopt what already runs in the
+			// canonical home.
+			if p := b.findUnder(b.ProcessLookup(), b.canonicalDir()); p != nil {
+				id := identityOf(*p)
+				rec.NewIdentity = &id
+				if err := b.saveRecord(rec); err != nil {
+					return BridgeSwitchResult{}, err
+				}
+			} else {
+				proc, err := b.Start(b.canonicalPath())
+				if err != nil {
+					return BridgeSwitchResult{}, fmt.Errorf("chat bridge: start the canonical bridge: %w", err)
+				}
+				id := identityOf(proc)
+				rec.NewIdentity = &id
+				if err := b.saveRecord(rec); err != nil {
+					return BridgeSwitchResult{}, err
+				}
 			}
 		}
 		// "Started" is not "running": the process table decides.
@@ -285,6 +306,9 @@ func (b *ChatBridge) Switch(ctx context.Context) (BridgeSwitchResult, error) {
 		}
 	}
 
+	if rec.Phase != bridgePhaseVerified {
+		return BridgeSwitchResult{}, fmt.Errorf("chat bridge: the switch ended in phase %q, not verified", rec.Phase)
+	}
 	return b.verified(), nil
 }
 
@@ -323,20 +347,38 @@ func (b *ChatBridge) Rollback(ctx context.Context) error {
 	if err := b.assertAtMostOne(b.ProcessLookup(), "before restarting the legacy bridge"); err != nil {
 		return err
 	}
+	// A canonical-home process that is not the recorded identity (a reused
+	// PID or a second daemon) is not ours to kill, but restarting the legacy
+	// bridge beside it would run both: refuse instead.
+	if err := b.assertCanonicalGone(); err != nil {
+		return err
+	}
 
 	if rec.OldIdentity != nil {
-		if b.findIdentity(b.ProcessLookup(), *rec.OldIdentity) == nil {
-			proc, err := b.Start(filepath.Join(b.LegacyRoot, "launch.ps1"))
-			if err != nil {
-				return fmt.Errorf("chat bridge rollback: restart the legacy bridge: %w", err)
+		procs := b.ProcessLookup()
+		if b.findIdentity(procs, *rec.OldIdentity) == nil {
+			// Resume the crash window after Start returned but before its
+			// identity was saved: adopt the running legacy process instead of
+			// starting a second one.
+			if p := b.findUnder(procs, b.LegacyRoot); p != nil {
+				id := identityOf(*p)
+				rec.OldIdentity = &id
+				if err := b.saveRecord(rec); err != nil {
+					return err
+				}
+			} else {
+				proc, err := b.Start(filepath.Join(b.LegacyRoot, "launch.ps1"))
+				if err != nil {
+					return fmt.Errorf("chat bridge rollback: restart the legacy bridge: %w", err)
+				}
+				id := identityOf(proc)
+				rec.OldIdentity = &id
+				if err := b.saveRecord(rec); err != nil {
+					return err
+				}
 			}
-			id := identityOf(proc)
-			rec.OldIdentity = &id
-			if err := b.saveRecord(rec); err != nil {
-				return err
-			}
-			if b.findIdentity(b.ProcessLookup(), id) == nil {
-				return fmt.Errorf("chat bridge rollback: the restarted legacy bridge (pid %d) is not running", proc.PID)
+			if b.findIdentity(b.ProcessLookup(), *rec.OldIdentity) == nil {
+				return fmt.Errorf("chat bridge rollback: the restarted legacy bridge (pid %d) is not running", rec.OldIdentity.PID)
 			}
 		}
 	}
@@ -449,6 +491,15 @@ func (b *ChatBridge) findUnder(procs []BridgeProcess, dir string) *BridgeProcess
 func (b *ChatBridge) assertLegacyGone() error {
 	if p := b.findUnder(b.ProcessLookup(), b.LegacyRoot); p != nil {
 		return fmt.Errorf("chat bridge: a legacy bridge process (pid %d) is still running; refusing to run two bridges", p.PID)
+	}
+	return nil
+}
+
+// assertCanonicalGone refuses to restart the legacy bridge while anything
+// still runs from the canonical home.
+func (b *ChatBridge) assertCanonicalGone() error {
+	if p := b.findUnder(b.ProcessLookup(), b.canonicalDir()); p != nil {
+		return fmt.Errorf("chat bridge rollback: a canonical bridge process (pid %d) is still running; refusing to run two bridges", p.PID)
 	}
 	return nil
 }
