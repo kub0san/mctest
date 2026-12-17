@@ -28,6 +28,7 @@ import (
 	"mctest/internal/daemon/ws"
 	"mctest/internal/instance"
 	"mctest/internal/instance/winproc"
+	"mctest/internal/project"
 	"mctest/internal/provision"
 )
 
@@ -233,11 +234,24 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		},
 	})
 
+	projects := project.NewProjects(project.Config{
+		DB:                  st.DB(),
+		Refs:                &baseline.ArtifactRefs{DB: st.DB()},
+		Lifecycle:           lc,
+		DataRoot:            dataRoot,
+		Registry:            project.NewRegistry(cfg.ProjectRegistry),
+		MaxConcurrentBuilds: cfg.MaxConcurrentBuilds,
+		Java:                javaMgr,
+		ApprovedRoots:       cfg.ApprovedRoots,
+		CacheDir:            filepath.Join(jarCacheDir, "custom"),
+	})
+
 	srv := &api.Server{
 		Auth:        a,
 		Sessions:    rec.Sessions(),
 		Lifecycle:   lc,
 		Provisioner: prov,
+		Projects:    projects,
 		Provisioning: &api.ProvisioningAPI{
 			Plugins: &instance.PluginSource{Lifecycle: lc, DataRoot: dataRoot},
 			Players: &instance.PlayerSource{Lifecycle: lc, DataRoot: dataRoot},

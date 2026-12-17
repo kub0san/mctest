@@ -1,0 +1,298 @@
+package project
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"mctest/internal/daemon/auth"
+	"mctest/internal/fsutil"
+	"mctest/internal/instance"
+	"mctest/internal/provision"
+)
+
+// Deploy installs a built jar into an instance: provenance and bytecode checks,
+// atomic replace with a .bak, full restart, required plugin enable
+// verification, and rollback on failure. The principal comes from ctx; the
+// instance service enforces ownership (FORBIDDEN_OWNER/FORBIDDEN_SCOPE).
+func (p *Projects) Deploy(ctx context.Context, instanceID, jarPath string) error {
+	if p.Lifecycle == nil {
+		return auth.Coded("INVALID_STATE", "instance service is not configured")
+	}
+	inst, err := p.Lifecycle.Get(ctx, instanceID)
+	if err != nil {
+		return err
+	}
+
+	jar, err := p.resolveDeployJar(ctx, jarPath)
+	if err != nil {
+		return err
+	}
+
+	major, err := p.instanceRuntimeMajor(inst)
+	if err != nil {
+		return err
+	}
+	maxMajor, err := provision.EffectiveMaxClassMajor(jar, major)
+	if err != nil {
+		return auth.Coded("BYTECODE_INCOMPATIBLE", "scan %s: %v", jar, err)
+	}
+	if !provision.Compatible(maxMajor, major) {
+		return auth.Coded("BYTECODE_INCOMPATIBLE",
+			"jar %s needs class major %d, Java %d supports at most %d", jar, maxMajor, major, major+44)
+	}
+
+	pluginsDir := filepath.Join(inst.WorkingDir(p.DataRoot), "plugins")
+	if err := os.MkdirAll(pluginsDir, 0o755); err != nil {
+		return err
+	}
+	target := pluginTarget(pluginsDir, filepath.Base(jar))
+	bak := target + ".bak"
+	tmp := target + ".tmp-" + newID()
+
+	if err := copyFileSync(jar, tmp); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+
+	hadPrev := false
+	if _, err := os.Stat(target); err == nil {
+		hadPrev = true
+		if err := os.Remove(bak); err != nil && !errors.Is(err, os.ErrNotExist) {
+			os.Remove(tmp)
+			return auth.Coded("DEPLOY_FAILED", "remove old backup %s: %v", bak, err)
+		}
+		if err := p.rename(target, bak); err != nil {
+			os.Remove(tmp)
+			return auth.Coded("DEPLOY_FAILED", "move previous jar %s to %s: %v", target, bak, err)
+		}
+		if bakSum, err := fileSHA256(bak); err == nil {
+			if err := p.recordRef(bakSum, "plugin_bak", instanceID+"/"+filepath.Base(target)); err != nil {
+				_ = p.rename(bak, target)
+				os.Remove(tmp)
+				return err
+			}
+		}
+	}
+	if err := p.rename(tmp, target); err != nil {
+		os.Remove(tmp)
+		if hadPrev {
+			_ = p.rename(bak, target)
+		}
+		return auth.Coded("DEPLOY_FAILED", "install %s: %v", target, err)
+	}
+
+	pluginName := instance.NormalizePluginName(strings.TrimSuffix(filepath.Base(target), filepath.Ext(target)))
+	if err := p.restartAndVerify(ctx, inst, pluginName); err != nil {
+		return p.rollback(ctx, inst, target, bak, hadPrev, err)
+	}
+	return nil
+}
+
+// resolveDeployJar accepts only a jar whose sha256 is a recorded build output,
+// or one the approved custom-JAR route copies into the cache.
+func (p *Projects) resolveDeployJar(ctx context.Context, jarPath string) (string, error) {
+	canon, err := fsutil.CanonicalPath(jarPath)
+	if err != nil {
+		return "", auth.Coded("FORBIDDEN_PATH", "%v", err)
+	}
+	if fi, err := os.Stat(canon); err != nil || fi.IsDir() {
+		return "", auth.Coded("FORBIDDEN_PATH", "%s is not a readable file", jarPath)
+	}
+	sum, err := fileSHA256(canon)
+	if err != nil {
+		return "", err
+	}
+	ok, err := p.artifactRecorded(ctx, sum)
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		return canon, nil
+	}
+	if p.CacheDir != "" && len(p.ApprovedRoots) > 0 {
+		resolved, rerr := provision.ResolveCustomJar(canon, p.ApprovedRoots, p.CacheDir)
+		if rerr != nil {
+			return "", auth.Coded("FORBIDDEN_PATH",
+				"jar %s is not a recorded build output and the custom-JAR route rejected it: %v", canon, rerr)
+		}
+		return resolved, nil
+	}
+	return "", auth.Coded("FORBIDDEN_PATH", "jar %s (sha256 %s) was not produced by a registered build", canon, sum)
+}
+
+// pluginTarget returns the existing jar for the same plugin name (so a rename
+// replaces instead of duplicating), else a stable <plugin>.jar path.
+func pluginTarget(pluginsDir, jarBase string) string {
+	name := instance.NormalizePluginName(strings.TrimSuffix(jarBase, filepath.Ext(jarBase)))
+	entries, _ := os.ReadDir(pluginsDir)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".jar") {
+			continue
+		}
+		if instance.NormalizePluginName(strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))) == name {
+			return filepath.Join(pluginsDir, e.Name())
+		}
+	}
+	if name == "" {
+		name = strings.TrimSuffix(jarBase, filepath.Ext(jarBase))
+	}
+	return filepath.Join(pluginsDir, name+".jar")
+}
+
+// instanceRuntimeMajor is the instance's Java major for the bytecode floor.
+// shortcut: instances do not persist a Java major yet, so the default resolves
+// the highest installed runtime >= 21; per-instance selection replaces this.
+func (p *Projects) instanceRuntimeMajor(inst instance.Instance) (int, error) {
+	if p.RuntimeMajor != nil {
+		return p.RuntimeMajor(inst)
+	}
+	if p.Java == nil {
+		return 0, auth.Coded("JAVA_MISSING", "no Java manager configured")
+	}
+	rt, err := p.Java.Resolve(21)
+	if err != nil {
+		return 0, err
+	}
+	return rt.Major, nil
+}
+
+func (p *Projects) restartAndVerify(ctx context.Context, inst instance.Instance, pluginName string) error {
+	if err := p.restart(ctx, inst.ID); err != nil {
+		return err
+	}
+	return p.verifyEnabled(ctx, inst, pluginName)
+}
+
+// restart performs the full restart (never a plugin hot-reload).
+func (p *Projects) restart(ctx context.Context, instanceID string) error {
+	var op instance.Operation
+	var err error
+	if p.Restart != nil {
+		op, err = p.Restart(ctx, instanceID)
+	} else if p.Lifecycle != nil {
+		op, err = p.Lifecycle.Restart(ctx, instanceID)
+	} else {
+		return auth.Coded("INVALID_STATE", "instance service is not configured")
+	}
+	if err != nil {
+		return err
+	}
+	if op.State == instance.OpFailed {
+		msg := "restart failed"
+		if op.Error != nil {
+			msg = op.Error.Code + ": " + op.Error.Message
+		}
+		return auth.Coded("DEPLOY_RESTART_FAILED", "%s", msg)
+	}
+	return nil
+}
+
+// verifyEnabled checks the required plugin enable evidence after the restart.
+func (p *Projects) verifyEnabled(ctx context.Context, inst instance.Instance, pluginName string) error {
+	if p.VerifyEnabled != nil {
+		return p.VerifyEnabled(ctx, inst, pluginName)
+	}
+	if p.Lifecycle == nil {
+		return auth.Coded("INVALID_STATE", "instance service is not configured")
+	}
+	src := &instance.PluginSource{Lifecycle: p.Lifecycle, DataRoot: p.DataRoot}
+	statuses, err := src.List(ctx, inst.ID)
+	if err != nil {
+		return err
+	}
+	for _, st := range statuses {
+		if st.Name != pluginName {
+			continue
+		}
+		if st.Enabled {
+			return nil
+		}
+		return auth.Coded("PLUGIN_NOT_ENABLED", "plugin %s did not enable: %s", pluginName, st.Detail)
+	}
+	return auth.Coded("PLUGIN_NOT_ENABLED", "plugin %s has no readiness evidence", pluginName)
+}
+
+// rollback restores the previous state after a failed deploy. A rollback that
+// cannot complete is reported as DEPLOY_ROLLBACK_FAILED with exact paths and
+// the instance state, never hidden.
+func (p *Projects) rollback(ctx context.Context, inst instance.Instance, target, bak string, hadPrev bool, cause error) error {
+	if hadPrev {
+		if err := p.rename(bak, target); err != nil {
+			return p.rollbackFailed(ctx, inst, target, bak, cause, err)
+		}
+		if err := p.restart(ctx, inst.ID); err != nil {
+			return p.rollbackFailed(ctx, inst, target, bak, cause, err)
+		}
+		return cause
+	}
+	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return p.rollbackFailed(ctx, inst, target, bak, cause, err)
+	}
+	if err := p.restart(ctx, inst.ID); err != nil {
+		return p.rollbackFailed(ctx, inst, target, bak, cause, err)
+	}
+	return cause
+}
+
+func (p *Projects) rollbackFailed(ctx context.Context, inst instance.Instance, target, bak string, cause, rbErr error) error {
+	state := string(inst.State)
+	if p.DB != nil {
+		var s string
+		if err := p.DB.QueryRowContext(ctx, `SELECT state FROM instances WHERE id = ?`, inst.ID).Scan(&s); err == nil {
+			state = s
+		}
+	}
+	return auth.Coded("DEPLOY_ROLLBACK_FAILED",
+		"deploy of %s failed (%v); rollback (backup %s) also failed (%v); instance %s is %s",
+		target, cause, bak, rbErr, inst.ID, state)
+}
+
+func (p *Projects) rename(oldpath, newpath string) error {
+	if p.Rename != nil {
+		return p.Rename(oldpath, newpath)
+	}
+	return os.Rename(oldpath, newpath)
+}
+
+// recordRef records that the .bak artifact is still needed.
+func (p *Projects) recordRef(sha, refType, refID string) error {
+	if p.Refs == nil || p.DB == nil {
+		return nil
+	}
+	tx, err := p.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := p.Refs.Add(tx, sha, refType, refID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// copyFileSync copies src to a new dst and flushes it before the atomic rename.
+func copyFileSync(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return fmt.Errorf("copy %s to %s: %w", src, dst, err)
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}

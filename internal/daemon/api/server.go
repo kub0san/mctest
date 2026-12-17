@@ -21,6 +21,7 @@ import (
 	"mctest/internal/daemon/sessions"
 	"mctest/internal/daemon/ws"
 	"mctest/internal/instance"
+	"mctest/internal/project"
 )
 
 const (
@@ -39,6 +40,7 @@ type Server struct {
 	Provisioner  *instance.Provisioner
 	Provisioning *ProvisioningAPI
 	Baselines    *baseline.Baselines
+	Projects     *project.Projects
 	Recovery     *daemon.Recovery
 	Eula         *eula.Eula
 	Tickets      *ws.TicketIssuer

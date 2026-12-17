@@ -1,0 +1,306 @@
+package project
+
+import (
+	"archive/zip"
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"mctest/internal/baseline"
+	"mctest/internal/daemon/auth"
+	"mctest/internal/instance"
+)
+
+// writeClassJar writes a minimal jar holding one class file with the given
+// class-file major version; extra makes jars with different bytes.
+func writeClassJar(t *testing.T, path string, major int, extra string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w, err := zw.Create("com/example/Main.class")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// magic CAFEBABE, minor 0, major, then a few bytes of body.
+	hdr := []byte{0xCA, 0xFE, 0xBA, 0xBE, 0, 0, byte(major >> 8), byte(major)}
+	w.Write(append(hdr, make([]byte, 10)...))
+	if extra != "" {
+		e, err := zw.Create("extra.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Write([]byte(extra))
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// recordJar records jar as a build output of this daemon and returns its sha.
+func recordJar(t *testing.T, p *Projects, jar string) string {
+	t.Helper()
+	sum, err := fileSHA256(jar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.DB.Exec(`INSERT INTO project_builds(id, project_id, sha256, jar_path, size, log)
+		VALUES (?,?,?,?,?,?)`, "build-"+sum[:12], "pvp-core", sum, jar, 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sum
+}
+
+func seedInstance(t *testing.T, db *sql.DB, id string, st instance.State, cat instance.Category, owner, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, "server", "plugins"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := db.Exec(`INSERT INTO instances(id, state, category, owner, cleanup_policy, heap_mb, dir)
+		VALUES (?,?,?,?,?,?,?)`, id, string(st), string(cat), owner, "manual", 1024, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newDeployEnv(t *testing.T) (*Projects, *sql.DB, instance.Instance, string) {
+	t.Helper()
+	db, root := newTestDB(t)
+	pm, err := instance.NewPorts(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lc := instance.NewLifecycle(db, pm, instance.LifecycleConfig{
+		MaxConcurrentInstances: 3,
+		RAMBudgetMB:            8192,
+		DiskBudgetBytes:        20 << 30,
+		DefaultHeapMB:          1024,
+		MinHeapMB:              512,
+	})
+	instDir := filepath.Join(root, "instances", "inst1")
+	seedInstance(t, db, "inst1", instance.STOPPED, instance.Temporary, "user", instDir)
+	if _, err := db.Exec(`INSERT INTO credentials(id, class, name, token_sha256) VALUES ('c1','agent','test','sha-c1')`); err != nil {
+		t.Fatal(err)
+	}
+	inst, err := lc.Get(adminCtx(), "inst1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProjects(Config{
+		DB:        db,
+		Refs:      &baseline.ArtifactRefs{DB: db},
+		Lifecycle: lc,
+		DataRoot:  root,
+	})
+	p.Restart = func(context.Context, string) (instance.Operation, error) {
+		return instance.Operation{State: instance.OpSucceeded}, nil
+	}
+	p.VerifyEnabled = func(context.Context, instance.Instance, string) error { return nil }
+	p.RuntimeMajor = func(instance.Instance) (int, error) { return 21, nil }
+	return p, db, inst, instDir
+}
+
+func pluginJars(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".jar") {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
+func TestDeployProvenance(t *testing.T) {
+	p, _, inst, _ := newDeployEnv(t)
+	jar := filepath.Join(t.TempDir(), "arbitrary.jar")
+	writeClassJar(t, jar, 61, "")
+
+	if err := p.Deploy(adminCtx(), inst.ID, jar); auth.CodeOf(err) != "FORBIDDEN_PATH" {
+		t.Fatalf("arbitrary path: code = %q, err = %v", auth.CodeOf(err), err)
+	}
+
+	recordJar(t, p, jar)
+	if err := p.Deploy(adminCtx(), inst.ID, jar); err != nil {
+		t.Fatalf("recorded build output rejected: %v", err)
+	}
+
+	// The bytes changed after the record: the sha no longer names a build.
+	os.WriteFile(jar, []byte("tampered"), 0o644)
+	if err := p.Deploy(adminCtx(), inst.ID, jar); auth.CodeOf(err) != "FORBIDDEN_PATH" {
+		t.Fatalf("tampered build output: code = %q, err = %v", auth.CodeOf(err), err)
+	}
+}
+
+func TestDeployCustomJarRoute(t *testing.T) {
+	p, _, inst, _ := newDeployEnv(t)
+	approved := t.TempDir()
+	p.ApprovedRoots = []string{approved}
+	p.CacheDir = filepath.Join(t.TempDir(), "cache")
+	custom := filepath.Join(approved, "custom.jar")
+	writeClassJar(t, custom, 61, "")
+
+	if err := p.Deploy(adminCtx(), inst.ID, custom); err != nil {
+		t.Fatalf("approved custom jar rejected: %v", err)
+	}
+}
+
+func TestDeployReplacesSamePluginAtomically(t *testing.T) {
+	p, db, inst, instDir := newDeployEnv(t)
+	plugins := filepath.Join(instDir, "server", "plugins")
+
+	jar1 := filepath.Join(t.TempDir(), "myplugin-1.0.jar")
+	writeClassJar(t, jar1, 61, "v1")
+	sha1 := recordJar(t, p, jar1)
+	if err := p.Deploy(adminCtx(), inst.ID, jar1); err != nil {
+		t.Fatal(err)
+	}
+
+	jar2 := filepath.Join(t.TempDir(), "myplugin-1.1.jar")
+	writeClassJar(t, jar2, 61, "v2")
+	recordJar(t, p, jar2)
+	if err := p.Deploy(adminCtx(), inst.ID, jar2); err != nil {
+		t.Fatal(err)
+	}
+
+	if jars := pluginJars(t, plugins); len(jars) != 1 {
+		t.Fatalf("plugins = %v, want exactly one jar (same plugin replaced, never duplicated)", jars)
+	}
+	bak := filepath.Join(plugins, pluginJars(t, plugins)[0]+".bak")
+	if _, err := os.Stat(bak); err != nil {
+		t.Fatalf("previous jar not kept as .bak: %v", err)
+	}
+	bakSHA, err := fileSHA256(bak)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bakSHA != sha1 {
+		t.Fatalf(".bak sha = %s, want the previous jar %s", bakSHA, sha1)
+	}
+	var refs int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM artifact_refs WHERE sha256=? AND ref_type='plugin_bak'`, sha1).Scan(&refs); err != nil {
+		t.Fatal(err)
+	}
+	if refs != 1 {
+		t.Fatalf("artifact_refs rows for the .bak = %d, want 1", refs)
+	}
+}
+
+func TestFirstDeployFailsEnableWithoutBak(t *testing.T) {
+	p, _, inst, instDir := newDeployEnv(t)
+	plugins := filepath.Join(instDir, "server", "plugins")
+	restarts := 0
+	p.Restart = func(context.Context, string) (instance.Operation, error) {
+		restarts++
+		return instance.Operation{State: instance.OpSucceeded}, nil
+	}
+	p.VerifyEnabled = func(context.Context, instance.Instance, string) error {
+		return auth.Coded("PLUGIN_NOT_ENABLED", "plugin did not enable")
+	}
+	jar := filepath.Join(t.TempDir(), "myplugin-1.0.jar")
+	writeClassJar(t, jar, 61, "")
+	recordJar(t, p, jar)
+
+	err := p.Deploy(adminCtx(), inst.ID, jar)
+	if auth.CodeOf(err) != "PLUGIN_NOT_ENABLED" {
+		t.Fatalf("code = %q, err = %v (the enable failure must not be hidden)", auth.CodeOf(err), err)
+	}
+	if jars := pluginJars(t, plugins); len(jars) != 0 {
+		t.Fatalf("new jar left behind on a failed first deploy: %v", jars)
+	}
+	if _, err := os.Stat(filepath.Join(plugins, "myplugin.jar.bak")); err == nil {
+		t.Fatal("bogus .bak created on a first deploy")
+	}
+	if restarts != 2 {
+		t.Fatalf("restarts = %d, want deploy restart + restart back", restarts)
+	}
+}
+
+func TestRollbackFailureIsReported(t *testing.T) {
+	p, _, inst, instDir := newDeployEnv(t)
+	plugins := filepath.Join(instDir, "server", "plugins")
+
+	jar1 := filepath.Join(t.TempDir(), "myplugin-1.0.jar")
+	writeClassJar(t, jar1, 61, "v1")
+	recordJar(t, p, jar1)
+	if err := p.Deploy(adminCtx(), inst.ID, jar1); err != nil {
+		t.Fatal(err)
+	}
+
+	jar2 := filepath.Join(t.TempDir(), "myplugin-1.1.jar")
+	writeClassJar(t, jar2, 61, "v2")
+	recordJar(t, p, jar2)
+	p.VerifyEnabled = func(context.Context, instance.Instance, string) error {
+		return auth.Coded("PLUGIN_NOT_ENABLED", "plugin did not enable")
+	}
+	p.Rename = func(oldpath, newpath string) error {
+		if strings.HasSuffix(oldpath, ".bak") {
+			return errors.New("file is locked")
+		}
+		return os.Rename(oldpath, newpath)
+	}
+
+	err := p.Deploy(adminCtx(), inst.ID, jar2)
+	if auth.CodeOf(err) != "DEPLOY_ROLLBACK_FAILED" {
+		t.Fatalf("code = %q, err = %v", auth.CodeOf(err), err)
+	}
+	for _, want := range []string{"inst1", ".bak"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("rollback failure report %q does not name %q", err, want)
+		}
+	}
+	if _, statErr := os.Stat(filepath.Join(plugins, "myplugin.jar.bak")); statErr != nil {
+		t.Fatalf("the un-restored backup should still exist for diagnosis: %v", statErr)
+	}
+}
+
+func TestDeployPrincipalAndOwnership(t *testing.T) {
+	p, db, inst, instDir := newDeployEnv(t)
+	jar := filepath.Join(t.TempDir(), "myplugin-1.0.jar")
+	writeClassJar(t, jar, 61, "")
+	recordJar(t, p, jar)
+
+	agent := auth.WithPrincipal(context.Background(), auth.Principal{Class: "agent", CredentialID: "c1", SessionID: "s1"})
+	if err := p.Deploy(agent, inst.ID, jar); auth.CodeOf(err) != "FORBIDDEN_OWNER" {
+		t.Fatalf("agent on another owner's instance: code = %q, err = %v", auth.CodeOf(err), err)
+	}
+
+	persistDir := filepath.Join(filepath.Dir(instDir), "inst2")
+	seedInstance(t, db, "inst2", instance.STOPPED, instance.Persistent, "user", persistDir)
+	if err := p.Deploy(agent, "inst2", jar); auth.CodeOf(err) != "FORBIDDEN_SCOPE" {
+		t.Fatalf("agent on a persistent instance: code = %q, err = %v", auth.CodeOf(err), err)
+	}
+}
+
+func TestDeployBytecodeFloor(t *testing.T) {
+	p, _, inst, _ := newDeployEnv(t)
+	jar := filepath.Join(t.TempDir(), "myplugin-1.0.jar")
+	writeClassJar(t, jar, 69, "") // Java 25 bytecode
+	recordJar(t, p, jar)
+
+	if err := p.Deploy(adminCtx(), inst.ID, jar); auth.CodeOf(err) != "BYTECODE_INCOMPATIBLE" {
+		t.Fatalf("Java 25 jar on a Java 21 runtime: code = %q, err = %v", auth.CodeOf(err), err)
+	}
+
+	p.RuntimeMajor = func(instance.Instance) (int, error) { return 25, nil }
+	if err := p.Deploy(adminCtx(), inst.ID, jar); err != nil {
+		t.Fatalf("Java 25 jar on a Java 25 runtime: %v", err)
+	}
+}

@@ -36,6 +36,9 @@ func (s *Server) routes() http.Handler {
 	if s.Provisioning != nil {
 		s.Provisioning.RegisterRoutes(authed)
 	}
+	if s.Projects != nil {
+		(&ProjectsAPI{Projects: s.Projects}).RegisterRoutes(authed)
+	}
 	if s.Eula != nil {
 		(&EulaAPI{Eula: s.Eula}).RegisterRoutes(authed)
 	}
