@@ -97,6 +97,41 @@ control and defense in depth; hub roles/tool groups are the credential boundary.
 - Agents connect with the hub endpoint plus **their own** token file; the admin
   hub token is never part of an agent's MCP config.
 
+## Live negative tests (P4.4, T17/IMPL-27)
+
+Run on 2026-12-17 against the user's real hub environment. The Craftwire
+0.11.2 hub was **not running** on `127.0.0.1:7777` (no TCP listener), so the
+live probes are **NOT RUN**. The hub was deliberately not started or stopped
+by the test.
+
+| Check | Command | Result |
+|---|---|---|
+| Live Go test | `go test -tags=live ./internal/daemon/hub -run TestRealCraftwireAgentToken -v` | **NOT RUN**: `no Craftwire hub reachable at http://127.0.0.1:7777: hub port is not listening` (the test skips) |
+| Evidence script | `powershell -NoProfile -File docs/probes/craftwire-negative/run.ps1` | **NOT RUN**: `no Craftwire hub reachable at http://127.0.0.1:7777/mcp` |
+| Token CLI | `npx craftwire@0.11.2 token --help` | available: `add <name> [--role read-only\|bots\|dev] [--tools <groups>]`, `list`, `remove <name>` |
+
+No token was minted: the one permitted side effect (`mctest-agent-test`,
+role `read-only`, `--tools hub`) only makes sense in a live run, and with no
+hub there is nothing to verify it against. `~/.craftwire/auth/tokens.json`
+stays untouched.
+
+What the two probes do when the hub is up (both never issue a destructive
+command): they mint that one token, read `tools/list` for it, then send only
+harmless calls - `server_command {instance: <global>, command: "list"}`,
+`server_command {instance: <other>, command: "list"}`,
+`plugin_manage {action: "list"}`, `server_process {action: "status"}` - and
+check that `plugin_deploy`, `server_process`, `scenario_run`, `server_eval`,
+`world_edit` and `client_process` are not offered at all. A tool that is
+merely offered or answers without an error is recorded **FAILED BOUNDARY**;
+the token is removed in a `finally` block. `server_command` is never given
+`stop` and `plugin_deploy` is never called.
+
+Group availability for agent tokens (independent of the live result): `server`,
+`dev` and `build` stay **unavailable to agent tokens**. 0.11.2 excludes whole
+groups only and `server_command`/`plugin_manage` are not gated by any plugin
+toggle, so the boundary rests on the hub token, not on per-instance toggles;
+toggles cannot disable those bypass tools.
+
 ## VERIFY-IN-P4
 
 - The `/mcp` route and the exact `initialize` / `list_instances` response
@@ -107,6 +142,7 @@ control and defense in depth; hub roles/tool groups are the credential boundary.
   (research item 1).
 - The live negative tests (task P4.4): an agent token stopping the global
   instance, stopping another agent's instance, and deploying a jar must all be
-  denied.
+  denied. **NOT RUN on 2026-12-17** (hub not running); see "Live negative
+  tests".
 - Whether `scenario_run` checks inner steps against the caller's policy.
 - `extensions` tool effects.
