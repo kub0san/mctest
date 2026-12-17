@@ -191,6 +191,13 @@ func (l *Lifecycle) RecheckStartTx(ctx context.Context, tx *sql.Tx, instanceID s
 	if err != nil {
 		return err
 	}
+	// Rehydrate the manager's in-memory reservation view: OccupyStart consults
+	// it, and a fresh process (CLI, daemon restart) starts with an empty map.
+	if l.ports != nil {
+		if _, err := l.ports.AllocateTx(ctx, tx, instanceID); err != nil {
+			return err
+		}
+	}
 	_, err = tx.ExecContext(ctx, `UPDATE reservations SET counts_ram = 1
 		WHERE instance_id = ? AND released_at IS NULL`, instanceID)
 	return err
