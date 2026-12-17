@@ -38,12 +38,13 @@ type Reset struct {
 func NewReset(lc *Lifecycle, cfg ResetConfig) *Reset { return &Reset{lc: lc, cfg: cfg} }
 
 // jobPIDs is the fail-closed process check: any process still in the job
-// refuses the reset, even if the persisted state says STOPPED.
+// refuses the reset, even if the persisted state says STOPPED. The caller
+// holds lc.mu (WorldReset), so the tracked handle is read directly.
 func (r *Reset) jobPIDs(instanceID string) ([]uint32, error) {
 	if r.cfg.JobPIDs != nil {
 		return r.cfg.JobPIDs(instanceID)
 	}
-	p, ok := r.lc.Process(instanceID)
+	p, ok := r.lc.procs[instanceID]
 	if !ok {
 		return nil, nil
 	}
@@ -85,6 +86,12 @@ func (r *Reset) checkPorts(slot Slot) error {
 // nothing; a deletion failure is reported with what was deleted and what
 // remains. plugins/, config/, server.properties and ops.json are kept.
 func (r *Reset) WorldReset(ctx context.Context, instanceID string, clearPluginData bool, confirmPaths []string) error {
+	// The lifecycle lock is the operation hold for the whole reset: Start,
+	// Stop and Destroy serialize behind it, so no concurrent transition can
+	// race the preflight or the deletion.
+	r.lc.mu.Lock()
+	defer r.lc.mu.Unlock()
+
 	inst, _, err := r.lc.authorizeInstance(ctx, instanceID)
 	if err != nil {
 		return err
@@ -125,6 +132,17 @@ func (r *Reset) WorldReset(ctx context.Context, instanceID string, clearPluginDa
 		}
 	}
 
+	targets := append([]string{}, worlds...)
+	targets = append(targets, pluginDirs...)
+	targets = append(targets, filepath.Join(serverDir, "logs"))
+	// EVERY target, not only the worlds, is containment-checked before the
+	// snapshot: a logs or plugin-data junction escaping the server root must
+	// refuse the reset while nothing has been deleted yet.
+	targets, err = containTargets(serverDir, targets)
+	if err != nil {
+		return err
+	}
+
 	// The safety snapshot is the boundary: everything above only reads, and a
 	// failure here leaves the server complete.
 	if r.cfg.SafetySnapshot == nil {
@@ -134,9 +152,17 @@ func (r *Reset) WorldReset(ctx context.Context, instanceID string, clearPluginDa
 		return fmt.Errorf("pre-reset safety snapshot failed, nothing deleted: %w", err)
 	}
 
-	targets := append([]string{}, worlds...)
-	targets = append(targets, pluginDirs...)
-	targets = append(targets, filepath.Join(serverDir, "logs"))
+	// Re-check after the snapshot: the copy takes a while, and a state change
+	// from outside this daemon (or a start that slipped in) must abort before
+	// any deletion.
+	cur, err := loadInstance(ctx, r.lc.db, instanceID)
+	if err != nil {
+		return err
+	}
+	if cur.State != STOPPED {
+		return auth.Coded("INVALID_STATE", "instance %s became %s during reset; nothing deleted", instanceID, cur.State)
+	}
+
 	return deleteTrees(serverDir, targets)
 }
 
@@ -374,6 +400,35 @@ func samePathSet(a, b []string) bool {
 	sort.Strings(la)
 	sort.Strings(lb)
 	return slices.Equal(la, lb)
+}
+
+// containTargets canonicalizes every deletion target and requires it to be
+// strictly inside serverDir. It applies the same rule SafeDeleteTree enforces
+// to ALL targets before the snapshot, so a refusal can never leave a partial
+// delete behind. Duplicates (e.g. a world also listed in bukkit.yml) collapse.
+func containTargets(serverDir string, targets []string) ([]string, error) {
+	root, err := fsutil.CanonicalPath(serverDir)
+	if err != nil {
+		return nil, fmt.Errorf("PATH_ESCAPE: cannot resolve server root %q: %w", serverDir, err)
+	}
+	out := make([]string, 0, len(targets))
+	seen := map[string]bool{}
+	for _, target := range targets {
+		canon, err := fsutil.CanonicalPath(target)
+		if err != nil {
+			return nil, fmt.Errorf("PATH_ESCAPE: cannot resolve %q: %w", target, err)
+		}
+		if err := fsutil.CheckContained(root, canon); err != nil {
+			return nil, auth.Coded("PATH_ESCAPE", "%v", err)
+		}
+		key := strings.ToLower(canon)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, canon)
+	}
+	return out, nil
 }
 
 // deleteTrees deletes every target through SafeDeleteTree and aggregates the

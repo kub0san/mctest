@@ -34,6 +34,9 @@ type resetFixture struct {
 	busy      map[int]bool
 	snapCalls []string
 	snapErr   error
+	// onSnapshot runs inside the fake safety snapshot, i.e. between the
+	// preflight and the deletion boundary.
+	onSnapshot func()
 }
 
 func newResetFixture(t *testing.T) *resetFixture {
@@ -115,6 +118,9 @@ func (f *resetFixture) newReset() *instance.Reset {
 		},
 		SafetySnapshot: func(_ context.Context, id, kind string) error {
 			f.snapCalls = append(f.snapCalls, id+":"+kind)
+			if f.onSnapshot != nil {
+				f.onSnapshot()
+			}
 			return f.snapErr
 		},
 	})
@@ -404,6 +410,24 @@ func TestSafetySnapshotCreatedAndCounted(t *testing.T) {
 	if _, err := b.Get(f.ctx, id); err != nil {
 		t.Errorf("the pre-reset safety snapshot was pruned: %v", err)
 	}
+}
+
+// TestResetAbortsWhenStateChangesDuringSnapshot: a start that slips in while
+// the safety snapshot runs must abort the reset before any delete.
+func TestResetAbortsWhenStateChangesDuringSnapshot(t *testing.T) {
+	f := newResetFixture(t)
+	f.onSnapshot = func() {
+		if _, err := f.db.Exec(`UPDATE instances SET state = 'STARTING' WHERE id = ?`, f.id); err != nil {
+			t.Errorf("flip state: %v", err)
+		}
+	}
+	err := f.r.WorldReset(f.ctx, f.id, false, nil)
+	if got := auth.CodeOf(err); got != "INVALID_STATE" {
+		t.Fatalf("err = %v (code %q), want INVALID_STATE", err, got)
+	}
+	mustExist(t, f.worldFile("level.dat"))
+	mustExist(t, filepath.Join(f.serverDir, "logs", "latest.log"))
+	mustExist(t, filepath.Join(f.serverDir, "plugins", "Essentials", "userdata", "x.yml"))
 }
 
 // TestDeleteBoundaryPreservesWorldOnError: a failure before the boundary (the
