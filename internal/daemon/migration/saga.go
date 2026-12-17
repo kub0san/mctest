@@ -41,6 +41,9 @@ type BaselineService interface {
 	CaptureExternalStopped(root string, profile baseline.CaptureProfile) (baseline.BaselineID, error)
 	RestoreTo(ctx context.Context, baselineID, instanceID string) error
 	Get(ctx context.Context, id string) (baseline.Baseline, error)
+	List(ctx context.Context, owner string) ([]baseline.Baseline, error)
+	// Discard deletes a baseline. It is IDEMPOTENT-or-NOT_FOUND-tolerant: a
+	// resumed rollback may repeat it after a crash and must not wedge.
 	Discard(ctx context.Context, id string) error
 }
 
@@ -62,7 +65,10 @@ type BridgeSwitchResult struct {
 }
 
 // BridgeSwitcher moves the chat bridge from the legacy copy to the canonical
-// one (P6.5). Rollback reverses a completed Switch and must be idempotent.
+// one (P6.5). Switch is IDEMPOTENT: the saga may re-drive it after a crash
+// between the call and recording its result, and it must never switch twice.
+// Rollback reverses a completed or partial Switch and tolerates there being
+// nothing left to reverse.
 type BridgeSwitcher interface {
 	Switch(ctx context.Context) (BridgeSwitchResult, error)
 	Rollback(ctx context.Context) error
@@ -96,6 +102,14 @@ type SmokeTester interface {
 // FaultHook injects a failure at a named step boundary in tests. It is nil in
 // production.
 type FaultHook func(step Step, phase string) error
+
+// Actions recorded as durable intent before an external call. A resumed saga
+// re-drives from them instead of guessing whether the call happened.
+const (
+	actionBaselineCapture       = "baseline_capture"
+	actionBridgeSwitch          = "bridge_switch"
+	actionBridgeRollbackUnknown = "bridge_rollback_unknown"
+)
 
 // SagaConfig wires one cutover saga.
 type SagaConfig struct {
@@ -438,14 +452,33 @@ func (s *Saga) stopOld(ctx context.Context, r *sagaRow) error {
 
 func (s *Saga) captureOld(ctx context.Context, r *sagaRow) error {
 	if r.BaselineID == "" {
-		id, err := s.cfg.Baselines.CaptureExternalStopped(r.OldRoot, s.cfg.Profile)
+		owner := baselineOwner(r)
+		// Intent first: a crash after the capture is recovered by finding the
+		// capture again under this saga's owner, never by capturing a second.
+		if err := s.recordIntent(ctx, r, StepCaptureOld, actionBaselineCapture); err != nil {
+			return err
+		}
+		found, err := s.findCapturedBaseline(ctx, owner)
 		if err != nil {
 			return err
 		}
-		// Persist immediately: a crash after the capture must reuse it, never
-		// capture the same baseline twice.
-		if err := s.setBaseline(ctx, r, id); err != nil {
-			return err
+		if found != "" {
+			if err := s.setBaseline(ctx, r, found); err != nil {
+				return err
+			}
+		} else {
+			profile := s.cfg.Profile
+			profile.Owner = owner
+			id, err := s.cfg.Baselines.CaptureExternalStopped(r.OldRoot, profile)
+			if err != nil {
+				return err
+			}
+			if err := s.fault(StepCaptureOld, "captured"); err != nil {
+				return err
+			}
+			if err := s.setBaseline(ctx, r, id); err != nil {
+				return err
+			}
 		}
 	}
 	bl, err := s.cfg.Baselines.Get(ctx, r.BaselineID)
@@ -456,6 +489,29 @@ func (s *Saga) captureOld(ctx context.Context, r *sagaRow) error {
 		return fmt.Errorf("baseline %s is %s, want %s", r.BaselineID, bl.State, baseline.BaselineReady)
 	}
 	return s.fault(StepCaptureOld, "after_capture")
+}
+
+// baselineOwner scopes one saga's capture so a resumed run can find it.
+func baselineOwner(r *sagaRow) string { return "migration:" + r.ID }
+
+// findCapturedBaseline is the resume lookup for a capture whose id was never
+// persisted. The owner is unique per saga, so at most one READY baseline can
+// match; the newest wins if a retry somehow left more.
+func (s *Saga) findCapturedBaseline(ctx context.Context, owner string) (baseline.BaselineID, error) {
+	list, err := s.cfg.Baselines.List(ctx, owner)
+	if err != nil {
+		return "", err
+	}
+	var newest baseline.Baseline
+	for _, b := range list {
+		if b.State != baseline.BaselineReady {
+			continue
+		}
+		if newest.ID == "" || b.CreatedAt.After(newest.CreatedAt) {
+			newest = b
+		}
+	}
+	return newest.ID, nil
 }
 
 func (s *Saga) restoreNew(ctx context.Context, r *sagaRow) error {
@@ -607,12 +663,20 @@ func (s *Saga) chatBridge(ctx context.Context, r *sagaRow) error {
 			return nil
 		}
 	}
+	// Intent before the call: if the daemon dies before the result is stored,
+	// the resume re-drives the idempotent Switch instead of losing the fact.
+	if err := s.recordIntent(ctx, r, StepChatBridge, actionBridgeSwitch); err != nil {
+		return err
+	}
 	res, err := s.cfg.Bridge.Switch(ctx)
 	if err != nil {
 		return err
 	}
 	if !res.Verified {
 		return errors.New("migration: the chat bridge switch is not verified (no inbox append)")
+	}
+	if err := s.fault(StepChatBridge, "after_switch_call"); err != nil {
+		return err
 	}
 	b, err := json.Marshal(res)
 	if err != nil {
@@ -681,13 +745,28 @@ func (s *Saga) driveRollback(ctx context.Context, r *sagaRow) error {
 }
 
 func (s *Saga) reverseBridge(ctx context.Context, r *sagaRow) error {
-	if r.BridgeResultJSON == "" {
-		return nil
+	attempted := r.BridgeResultJSON != ""
+	if !attempted {
+		var err error
+		attempted, err = s.intentRecorded(ctx, r, StepChatBridge, actionBridgeSwitch)
+		if err != nil {
+			return err
+		}
 	}
+	if !attempted {
+		// Never a silent skip: no switch was attempted by this saga, and the
+		// record says so explicitly for an operator to check.
+		return s.recordIntent(ctx, r, rollbackBridge, actionBridgeRollbackUnknown)
+	}
+	// The intent covers an errored or unverified Switch too: Rollback is
+	// idempotent and tolerant of a bridge that never fully switched.
 	if err := s.cfg.Bridge.Rollback(ctx); err != nil {
 		return err
 	}
-	return s.clearBridgeResult(ctx, r)
+	if r.BridgeResultJSON != "" {
+		return s.clearBridgeResult(ctx, r)
+	}
+	return nil
 }
 
 func (s *Saga) reverseNewStart(ctx context.Context, r *sagaRow) error {
@@ -775,13 +854,46 @@ func (s *Saga) reverseSlot(ctx context.Context, r *sagaRow) error {
 }
 
 func (s *Saga) reverseBaseline(ctx context.Context, r *sagaRow) error {
-	if r.BaselineID == "" {
+	id := r.BaselineID
+	if id == "" {
+		// A capture whose id was never persisted: find it by the saga-scoped
+		// owner recorded as intent, or there is nothing to discard.
+		intent, err := s.intentRecorded(ctx, r, StepCaptureOld, actionBaselineCapture)
+		if err != nil {
+			return err
+		}
+		if !intent {
+			return nil
+		}
+		found, err := s.findCapturedBaseline(ctx, baselineOwner(r))
+		if err != nil {
+			return err
+		}
+		if found == "" {
+			return nil
+		}
+		id = found
+	}
+	if _, err := s.cfg.Baselines.Get(ctx, id); err != nil {
+		if !notFoundErr(err) {
+			return err
+		}
+		// Already discarded (a crash before the id was cleared): finish.
+		if r.BaselineID != "" {
+			return s.clearBaseline(ctx, r)
+		}
 		return nil
 	}
-	if err := s.cfg.Baselines.Discard(ctx, r.BaselineID); err != nil {
+	if err := s.cfg.Baselines.Discard(ctx, id); err != nil && !notFoundErr(err) {
 		return err
 	}
-	return s.clearBaseline(ctx, r)
+	if err := s.fault(rollbackBaseline, "after_discard"); err != nil {
+		return err
+	}
+	if r.BaselineID != "" {
+		return s.clearBaseline(ctx, r)
+	}
+	return nil
 }
 
 func (s *Saga) reverseOld(ctx context.Context, r *sagaRow) error {

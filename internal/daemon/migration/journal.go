@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"mctest/internal/daemon/auth"
 	"mctest/internal/instance"
 )
 
@@ -207,6 +208,32 @@ func (s *Saga) record(ctx context.Context, q execer, r *sagaRow, step Step, phas
 	_, err := q.ExecContext(ctx, `INSERT INTO migration_journal(saga_id, step, phase, detail) VALUES (?,?,?,?)`,
 		r.ID, string(step), phase, detail)
 	return err
+}
+
+// intentDetail is the durable marker of a planned external action.
+func intentDetail(action string) string { return `{"action":"` + action + `"}` }
+
+// recordIntent persists that an external action is about to be attempted, so a
+// crash can never leave "maybe it happened" untracked.
+func (s *Saga) recordIntent(ctx context.Context, r *sagaRow, step Step, action string) error {
+	return s.record(ctx, s.cfg.DB, r, step, "before", intentDetail(action))
+}
+
+// intentRecorded reports whether the action was ever planned for this saga.
+func (s *Saga) intentRecorded(ctx context.Context, r *sagaRow, step Step, action string) (bool, error) {
+	var n int
+	err := s.cfg.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM migration_journal
+		WHERE saga_id = ? AND step = ? AND phase = 'before' AND detail = ?`,
+		r.ID, string(step), intentDetail(action)).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// notFoundErr reports an absent record (a coded NOT_FOUND or sql.ErrNoRows).
+func notFoundErr(err error) bool {
+	return auth.CodeOf(err) == "NOT_FOUND" || errors.Is(err, sql.ErrNoRows)
 }
 
 // journalDetail renders the state a reader needs to interpret an entry.

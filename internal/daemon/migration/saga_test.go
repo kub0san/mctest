@@ -9,8 +9,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"mctest/internal/baseline"
+	"mctest/internal/daemon/auth"
 	"mctest/internal/instance"
 )
 
@@ -124,8 +126,7 @@ func (f *fakeOldServer) Start(ctx context.Context) error {
 type fakeBaselines struct {
 	captures   int
 	nextID     string
-	state      string
-	baselineID string
+	captured   []baseline.Baseline
 	restored   []string
 	discarded  []string
 	captureErr error
@@ -146,22 +147,32 @@ func (f *fakeBaselines) CaptureExternalStopped(root string, profile baseline.Cap
 	if id == "" {
 		id = "bl-1"
 	}
-	if f.state == "" {
-		f.state = baseline.BaselineReady
-	}
-	f.baselineID = id
+	f.captured = append(f.captured, baseline.Baseline{
+		ID:        id,
+		State:     baseline.BaselineReady,
+		Owner:     profile.Owner,
+		CreatedAt: time.Unix(int64(len(f.captured)), 0),
+	})
 	return id, nil
 }
 
 func (f *fakeBaselines) Get(ctx context.Context, id string) (baseline.Baseline, error) {
-	if id != f.baselineID {
-		return baseline.Baseline{}, errors.New("NOT_FOUND")
+	for _, b := range f.captured {
+		if b.ID == id {
+			return b, nil
+		}
 	}
-	state := f.state
-	if state == "" {
-		state = baseline.BaselineReady
+	return baseline.Baseline{}, auth.Coded("NOT_FOUND", "baseline %s not found", id)
+}
+
+func (f *fakeBaselines) List(ctx context.Context, owner string) ([]baseline.Baseline, error) {
+	var out []baseline.Baseline
+	for _, b := range f.captured {
+		if owner == "" || b.Owner == owner {
+			out = append(out, b)
+		}
 	}
-	return baseline.Baseline{ID: id, State: state}, nil
+	return out, nil
 }
 
 func (f *fakeBaselines) RestoreTo(ctx context.Context, baselineID, instanceID string) error {
@@ -169,9 +180,20 @@ func (f *fakeBaselines) RestoreTo(ctx context.Context, baselineID, instanceID st
 	return f.restoreErr
 }
 
+// Discard is deliberately strict: discarding a gone baseline is an error, so a
+// resumed rollback must tolerate NOT_FOUND instead of wedging.
 func (f *fakeBaselines) Discard(ctx context.Context, id string) error {
 	f.discarded = append(f.discarded, id)
-	return f.discardErr
+	if f.discardErr != nil {
+		return f.discardErr
+	}
+	for i, b := range f.captured {
+		if b.ID == id {
+			f.captured = append(f.captured[:i], f.captured[i+1:]...)
+			return nil
+		}
+	}
+	return auth.Coded("NOT_FOUND", "baseline %s is already gone", id)
 }
 
 type fakeBridgeConfigs struct {
@@ -210,21 +232,34 @@ func (f *fakeSmoke) Smoke(ctx context.Context, inst instance.Instance) error {
 }
 
 type fakeChatBridge struct {
-	switches    int
-	rollbacks   int
-	result      BridgeSwitchResult
-	switchErr   error
-	rollbackErr error
-	log         *[]string
+	calls          int
+	effective      int
+	switched       bool
+	rollbacks      int
+	result         BridgeSwitchResult
+	switchErr      error
+	rollbackErr    error
+	partialOnError bool
+	log            *[]string
 }
 
+// Switch models the documented contract: idempotent. A crash may re-drive it,
+// but the bridge changes state at most once.
 func (f *fakeChatBridge) Switch(ctx context.Context) (BridgeSwitchResult, error) {
-	f.switches++
+	f.calls++
 	if f.log != nil {
 		*f.log = append(*f.log, "bridge-switch")
 	}
 	if f.switchErr != nil {
+		if f.partialOnError && !f.switched {
+			f.switched = true
+			f.effective++
+		}
 		return BridgeSwitchResult{}, f.switchErr
+	}
+	if !f.switched {
+		f.switched = true
+		f.effective++
 	}
 	return f.result, nil
 }
@@ -234,7 +269,11 @@ func (f *fakeChatBridge) Rollback(ctx context.Context) error {
 	if f.log != nil {
 		*f.log = append(*f.log, "bridge-rollback")
 	}
-	return f.rollbackErr
+	if f.rollbackErr != nil {
+		return f.rollbackErr
+	}
+	f.switched = false
+	return nil
 }
 
 type fakeDeleter struct {
@@ -372,11 +411,23 @@ func (e *sagaEnv) opts(confirm bool) RunOptions {
 
 // faultOnce injects one failure at a step boundary, like a killed daemon.
 func faultOnce(step Step, phase string) FaultHook {
-	fired := false
-	return func(got Step, gotPhase string) error {
-		if !fired && got == step && gotPhase == phase {
-			fired = true
-			return errors.New("injected crash at " + string(step) + "/" + phase)
+	return faultSeq(faultPoint{step, phase})
+}
+
+type faultPoint struct {
+	step  Step
+	phase string
+}
+
+// faultSeq injects each point once, in whatever order the saga reaches them.
+func faultSeq(points ...faultPoint) FaultHook {
+	fired := make([]bool, len(points))
+	return func(step Step, phase string) error {
+		for i, p := range points {
+			if !fired[i] && p.step == step && p.phase == phase {
+				fired[i] = true
+				return errors.New("injected crash at " + string(step) + "/" + phase)
+			}
 		}
 		return nil
 	}
@@ -794,4 +845,158 @@ func TestCutoverDryRun(t *testing.T) {
 			t.Fatalf("saga state = %s, want %s", st, sagaRolledBack)
 		}
 	})
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1: idempotent re-drive and NOT_FOUND-tolerant resume.
+// ---------------------------------------------------------------------------
+
+// A crash between the bridge Switch call and recording its result must not
+// switch twice: Switch is idempotent, so the resume re-drives safely.
+func TestBridgeSwitchCrashDoesNotDoubleSwitch(t *testing.T) {
+	e := newSagaEnv(t)
+	err := e.saga(faultOnce(StepChatBridge, "after_switch_call")).Run(context.Background(), e.opts(true))
+	var nd *NeedsDecisionError
+	if !errors.As(err, &nd) || nd.Step != StepChatBridge {
+		t.Fatalf("run error = %v, want a pending decision at %s", err, StepChatBridge)
+	}
+	if e.bridge.calls != 1 || e.bridge.effective != 1 {
+		t.Fatalf("after the crash: calls=%d effective=%d, want 1/1", e.bridge.calls, e.bridge.effective)
+	}
+	if err := e.saga(nil).Decide(context.Background(), Decision{ResumeForward: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.saga(nil).Resume(context.Background()); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if e.bridge.effective != 1 {
+		t.Fatalf("the bridge switched %d times, want exactly 1", e.bridge.effective)
+	}
+	if e.bridge.calls != 2 {
+		t.Fatalf("Switch calls = %d, want 2 (one safe re-drive)", e.bridge.calls)
+	}
+}
+
+// An S9 switch that errored mid-way is still reversed on rollback: the
+// persisted intent, not only a recorded result, drives the bridge rollback.
+func TestRollbackAfterErroredBridgeSwitch(t *testing.T) {
+	e := newSagaEnv(t)
+	e.bridge.switchErr = errors.New("inbox append not observed")
+	e.bridge.partialOnError = true
+	err := e.saga(nil).Run(context.Background(), e.opts(true))
+	var nd *NeedsDecisionError
+	if !errors.As(err, &nd) || nd.Step != StepChatBridge {
+		t.Fatalf("run error = %v, want a pending decision at %s", err, StepChatBridge)
+	}
+	if !e.bridge.switched {
+		t.Fatal("the fake should model a partially switched bridge")
+	}
+	if err := e.saga(nil).Decide(context.Background(), Decision{ResumeForward: false, Reason: "operator abort"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.saga(nil).Resume(context.Background()); err != nil {
+		t.Fatalf("resume rollback: %v", err)
+	}
+	if e.bridge.rollbacks != 1 {
+		t.Fatalf("bridge rollbacks = %d, want 1", e.bridge.rollbacks)
+	}
+	if e.bridge.switched {
+		t.Fatal("the bridge is still switched after rollback")
+	}
+	if !e.old.running {
+		t.Fatal("the old server was not restored")
+	}
+}
+
+// A crash between the capture and persisting its id must reuse the capture
+// (found by the saga-scoped owner recorded as intent), never capture again.
+func TestBaselineCaptureCrashNeverDuplicates(t *testing.T) {
+	t.Run("forward reuses the capture", func(t *testing.T) {
+		e := newSagaEnv(t)
+		err := e.saga(faultOnce(StepCaptureOld, "captured")).Run(context.Background(), e.opts(true))
+		var nd *NeedsDecisionError
+		if !errors.As(err, &nd) {
+			t.Fatalf("run error = %v, want a pending decision", err)
+		}
+		if e.bl.captures != 1 {
+			t.Fatalf("captures = %d, want 1", e.bl.captures)
+		}
+		var id string
+		if err := e.db.QueryRow(`SELECT baseline_id FROM migration_saga ORDER BY rowid DESC LIMIT 1`).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		if id != "" {
+			t.Fatalf("baseline_id = %q, want empty (the crash was before it was persisted)", id)
+		}
+		if err := e.saga(nil).Decide(context.Background(), Decision{ResumeForward: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.saga(nil).Resume(context.Background()); err != nil {
+			t.Fatalf("resume: %v", err)
+		}
+		if e.bl.captures != 1 {
+			t.Fatalf("captures after resume = %d, want 1 (reused, never duplicated)", e.bl.captures)
+		}
+	})
+
+	t.Run("rollback discards the capture", func(t *testing.T) {
+		e := newSagaEnv(t)
+		err := e.saga(faultOnce(StepCaptureOld, "captured")).Run(context.Background(), e.opts(true))
+		var nd *NeedsDecisionError
+		if !errors.As(err, &nd) {
+			t.Fatalf("run error = %v, want a pending decision", err)
+		}
+		if err := e.saga(nil).Decide(context.Background(), Decision{ResumeForward: false}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.saga(nil).Resume(context.Background()); err != nil {
+			t.Fatalf("resume rollback: %v", err)
+		}
+		if e.bl.captures != 1 {
+			t.Fatalf("captures = %d, want 1", e.bl.captures)
+		}
+		if len(e.bl.discarded) != 1 {
+			t.Fatalf("discarded = %v, want exactly one unrecorded capture", e.bl.discarded)
+		}
+		if !e.old.running {
+			t.Fatal("the old server was not restored")
+		}
+	})
+}
+
+// A crash between discarding the baseline and clearing its id must not wedge
+// rollback: the resumed Discard tolerates NOT_FOUND and the old server restarts.
+func TestRollbackResumesAfterDiscardCrash(t *testing.T) {
+	e := newSagaEnv(t)
+	hook := faultSeq(
+		faultPoint{StepRestoreNew, "before"},
+		faultPoint{rollbackBaseline, "after_discard"},
+	)
+	err := e.saga(hook).Run(context.Background(), e.opts(true))
+	var nd *NeedsDecisionError
+	if !errors.As(err, &nd) {
+		t.Fatalf("run error = %v, want a pending decision", err)
+	}
+	if err := e.saga(nil).Decide(context.Background(), Decision{ResumeForward: false}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.saga(hook).Resume(context.Background()); err == nil {
+		t.Fatal("want the injected crash after the baseline discard")
+	}
+	if len(e.bl.discarded) != 1 {
+		t.Fatalf("discarded = %v, want 1", e.bl.discarded)
+	}
+	// The second resume sees a gone baseline: it clears the id and continues.
+	if err := e.saga(nil).Resume(context.Background()); err != nil {
+		t.Fatalf("resume after the discard crash: %v", err)
+	}
+	if len(e.bl.discarded) != 1 {
+		t.Fatalf("discarded = %v, want no second discard", e.bl.discarded)
+	}
+	if !e.old.running {
+		t.Fatal("the old server was not restarted (rollback wedged)")
+	}
+	if st := sagaState(t, e.db); st != sagaRolledBack {
+		t.Fatalf("saga state = %s, want %s", st, sagaRolledBack)
+	}
 }
