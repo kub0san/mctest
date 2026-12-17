@@ -2,8 +2,10 @@ package daemon_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"mctest/internal/daemon"
@@ -142,4 +144,155 @@ func TestStartupTimingPersisted(t *testing.T) {
 	if outcome != "ready" {
 		t.Fatalf("outcome = %q, want ready", outcome)
 	}
+}
+
+// searchDiag builds the read-only diagnostics surface over the harness store.
+func searchDiag(h *harness) *daemon.Diagnostics {
+	return &daemon.Diagnostics{Store: h.st, DataRoot: h.dir}
+}
+
+// writeLatestLog writes the instance's logs/latest.log fixture.
+func writeLatestLog(t *testing.T, h *harness, id, content string) {
+	t.Helper()
+	var dir string
+	if err := h.st.DB().QueryRow(`SELECT COALESCE(dir,'') FROM instances WHERE id = ?`, id).Scan(&dir); err != nil {
+		t.Fatal(err)
+	}
+	root := instance.Instance{ID: id, Dir: dir}.WorkingDir(h.dir)
+	if err := os.MkdirAll(filepath.Join(root, "logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "logs", "latest.log"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSearchLogs(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("page cap and cursor continuation", func(t *testing.T) {
+		h := newHarness(t)
+		id := h.create(instance.CreateRequest{Category: instance.Temporary})
+		var b strings.Builder
+		for i := 0; i < 250; i++ {
+			fmt.Fprintf(&b, "match %03d\n", i)
+		}
+		content := b.String()
+		writeLatestLog(t, h, id, content)
+		d := searchDiag(h)
+
+		first, err := d.SearchLogs(ctx, id, "match", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(first.Lines) != 200 {
+			t.Fatalf("first page lines = %d, want 200", len(first.Lines))
+		}
+		if first.Done {
+			t.Fatal("first page reported Done with 50 matches left")
+		}
+		var wantCursor int64
+		for i := 0; i < 200; i++ {
+			wantCursor += int64(len(fmt.Sprintf("match %03d\n", i)))
+		}
+		if first.NextCursor != wantCursor {
+			t.Fatalf("NextCursor = %d, want %d (byte offset after the last consumed line)", first.NextCursor, wantCursor)
+		}
+		if first.Lines[0] != "match 000" || first.Lines[199] != "match 199" {
+			t.Fatalf("first page = %q .. %q", first.Lines[0], first.Lines[199])
+		}
+
+		second, err := d.SearchLogs(ctx, id, "match", first.NextCursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(second.Lines) != 50 {
+			t.Fatalf("second page lines = %d, want 50", len(second.Lines))
+		}
+		if !second.Done {
+			t.Fatal("second page did not report Done at EOF")
+		}
+		if second.NextCursor != int64(len(content)) {
+			t.Fatalf("second NextCursor = %d, want file size %d", second.NextCursor, len(content))
+		}
+		for i, line := range second.Lines {
+			if want := fmt.Sprintf("match %03d", 200+i); line != want {
+				t.Fatalf("second page[%d] = %q, want %q (no duplicates, no skips)", i, line, want)
+			}
+		}
+	})
+
+	t.Run("truncated line advances the cursor past the full line", func(t *testing.T) {
+		h := newHarness(t)
+		id := h.create(instance.CreateRequest{Category: instance.Temporary})
+		long := strings.Repeat("x", 20*1024)
+		content := long + "\nplain\n"
+		writeLatestLog(t, h, id, content)
+		d := searchDiag(h)
+
+		chunk, err := d.SearchLogs(ctx, id, "x", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(chunk.Lines) != 1 {
+			t.Fatalf("lines = %d, want 1", len(chunk.Lines))
+		}
+		if !strings.Contains(chunk.Lines[0], "[truncated") {
+			t.Fatalf("20 KiB line was not truncated: %d bytes", len(chunk.Lines[0]))
+		}
+		if !chunk.Done {
+			t.Fatal("not Done at EOF")
+		}
+		if chunk.NextCursor != int64(len(content)) {
+			t.Fatalf("NextCursor = %d, want %d (the whole line was consumed)", chunk.NextCursor, len(content))
+		}
+		next, err := d.SearchLogs(ctx, id, "x", chunk.NextCursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(next.Lines) != 0 || !next.Done {
+			t.Fatalf("follow-up at EOF = %+v, want empty and Done", next)
+		}
+	})
+
+	t.Run("case-insensitive match and Done at EOF", func(t *testing.T) {
+		h := newHarness(t)
+		id := h.create(instance.CreateRequest{Category: instance.Temporary})
+		content := "Hello World\nsecond LINE\n"
+		writeLatestLog(t, h, id, content)
+		d := searchDiag(h)
+
+		chunk, err := d.SearchLogs(ctx, id, "line", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(chunk.Lines) != 1 || chunk.Lines[0] != "second LINE" {
+			t.Fatalf("lines = %v, want [second LINE]", chunk.Lines)
+		}
+		if !chunk.Done || chunk.NextCursor != int64(len(content)) {
+			t.Fatalf("Done=%t NextCursor=%d, want true/%d", chunk.Done, chunk.NextCursor, len(content))
+		}
+	})
+
+	t.Run("no match is an empty done page at EOF", func(t *testing.T) {
+		h := newHarness(t)
+		id := h.create(instance.CreateRequest{Category: instance.Temporary})
+		content := "alpha\nbeta\n"
+		writeLatestLog(t, h, id, content)
+		d := searchDiag(h)
+
+		chunk, err := d.SearchLogs(ctx, id, "absent", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(chunk.Lines) != 0 {
+			t.Fatalf("lines = %v, want none", chunk.Lines)
+		}
+		if !chunk.Done {
+			t.Fatal("not Done at EOF")
+		}
+		if chunk.NextCursor != int64(len(content)) {
+			t.Fatalf("NextCursor = %d, want %d", chunk.NextCursor, len(content))
+		}
+	})
 }
