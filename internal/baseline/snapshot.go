@@ -28,6 +28,9 @@ type Baselines struct {
 	DB       *sql.DB
 	Root     string
 	DataRoot string
+	// CacheDir is the content-addressed artifact cache (jars). Restore reads
+	// recorded jars from it; GC prunes it.
+	CacheDir string
 	// Profile is the capture policy used by CaptureStopped: allowed player
 	// identities and (optionally) a usercache source.
 	Profile CaptureProfile
@@ -151,6 +154,10 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 	if err := os.MkdirAll(b.Root, 0o755); err != nil {
 		return Baseline{}, err
 	}
+	jars, err := recordJars(serverRoot)
+	if err != nil {
+		return Baseline{}, err
+	}
 
 	id, err := newID()
 	if err != nil {
@@ -172,7 +179,27 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 			target = final
 		}
 		_ = fsutil.SafeDeleteTree(b.Root, target)
+		// A failed capture releases its staging refs; the baseline refs
+		// rolled back with their transaction.
+		_, _ = b.DB.Exec(`DELETE FROM artifact_refs WHERE ref_type = 'staging' AND ref_id = ?`, id)
 	}()
+
+	// Refs exist before the copy starts: a GC running during a long capture
+	// must not delete an artifact the capture is already using.
+	refs := &ArtifactRefs{DB: b.DB}
+	stagingTx, err := b.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Baseline{}, err
+	}
+	for _, j := range jars {
+		if err := refs.Add(stagingTx, j.SHA256, "staging", id); err != nil {
+			stagingTx.Rollback()
+			return Baseline{}, err
+		}
+	}
+	if err := stagingTx.Commit(); err != nil {
+		return Baseline{}, err
+	}
 
 	worlds, err := resolveWorldDirs(serverRoot)
 	if err != nil {
@@ -204,10 +231,6 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 		}
 	}
 	if err := c.copyTreeIfExists("config"); err != nil {
-		return Baseline{}, err
-	}
-	jars, err := recordJars(serverRoot)
-	if err != nil {
 		return Baseline{}, err
 	}
 
@@ -286,7 +309,11 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 		id, req.kind, BaselineReady, instID, req.owner, final, string(mb), m.CreatedAt.Format(time.RFC3339Nano)); err != nil {
 		return Baseline{}, err
 	}
-	refs := &ArtifactRefs{DB: b.DB}
+	// The staging refs become baseline refs atomically: a reader never sees
+	// the artifacts unclaimed.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM artifact_refs WHERE ref_type = 'staging' AND ref_id = ?`, id); err != nil {
+		return Baseline{}, err
+	}
 	for _, j := range jars {
 		if err := refs.Add(tx, j.SHA256, "baseline", id); err != nil {
 			return Baseline{}, err
