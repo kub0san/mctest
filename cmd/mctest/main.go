@@ -29,6 +29,7 @@ usage:
   mctest server create|list|start|stop|restart|logs|console|destroy [flags]
   mctest auth create-agent|revoke|rotate [flags]
   mctest eula show [flags]
+  mctest migrate provision|abort [flags]
   mctest mcp --credential-file <agent token file> [flags]
 
 global flags: --data-root <dir> --server <url> --token <token>
@@ -51,6 +52,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runAuth(args[1:], stdout)
 	case "eula":
 		return runEula(args[1:], stdout)
+	case "migrate":
+		return runMigrate(args[1:], stdout)
 	case "java":
 		return runJavaCLI(args[1:], stdout)
 	case "mcp":
