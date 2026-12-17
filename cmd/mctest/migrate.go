@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,6 +12,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,6 +43,8 @@ func runMigrate(args []string, stdout io.Writer) error {
 	oldDir := fs.String("old-server-dir", migration.DefaultOldServerDir, "legacy server folder")
 	instanceID := fs.String("instance", "", "instance id (gates)")
 	qcartConfirmed := fs.Bool("qcart-confirmed", false, "operator confirmed qcart joined (gates)")
+	qcartCount := fs.String("qcart-player-count", "", "console player-count line (gates)")
+	qcartJoin := fs.String("qcart-join-log", "", "join log line (gates)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -137,7 +142,7 @@ func runMigrate(args []string, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "migration instance %s on slot %d (game port %d)\n", inst.ID, inst.Slot.Index, inst.Slot.Game)
 		return nil
 	case "gates":
-		return runMigrationGates(ctx, stdout, *instanceID, *qcartConfirmed, root, cfg, st, lc, catalog, jarCacheDir)
+		return runMigrationGates(ctx, stdout, *instanceID, *qcartConfirmed, *qcartCount, *qcartJoin, root, cfg, st, lc, catalog, jarCacheDir)
 	default: // abort
 		m := migration.New(migration.Config{DB: st.DB(), Ports: ports, Lifecycle: lc})
 		if err := m.ReleaseSlot(ctx); err != nil {
@@ -151,7 +156,7 @@ func runMigrate(args []string, stdout io.Writer) error {
 // runMigrationGates boots the migration instance once, runs every §18 step-2
 // gate against that boot and prints the report. It never starts a second boot:
 // one readiness run feeds the boot, jar and bridge gates.
-func runMigrationGates(ctx context.Context, stdout io.Writer, instanceID string, qcartConfirmed bool, root string, cfg config.Config, st *store.Store, lc *instance.Lifecycle, catalog *provision.Catalog, jarCacheDir string) error {
+func runMigrationGates(ctx context.Context, stdout io.Writer, instanceID string, qcartConfirmed bool, qcartCountLine, qcartJoinLogLine, root string, cfg config.Config, st *store.Store, lc *instance.Lifecycle, catalog *provision.Catalog, jarCacheDir string) error {
 	if instanceID == "" {
 		return fmt.Errorf("migrate gates: --instance is required")
 	}
@@ -160,13 +165,21 @@ func runMigrationGates(ctx context.Context, stdout io.Writer, instanceID string,
 		return err
 	}
 
+	// The join gate is manual: ask before the run so the report carries the
+	// operator's answer and the two evidence lines verbatim.
+	if !qcartConfirmed {
+		qcartConfirmed, qcartCountLine, qcartJoinLogLine = promptQcart(stdout, inst.Slot.Game, qcartCountLine, qcartJoinLogLine)
+	} else {
+		qcartCountLine, qcartJoinLogLine = promptMissingLines(stdout, qcartCountLine, qcartJoinLogLine)
+	}
+
 	// The boot under test is a fresh restart: mark the log first so the
 	// assessment only reads the new boot, never stale evidence.
 	spawn, err := instance.MarkLog(inst)
 	if err != nil {
 		return err
 	}
-	if _, err := lc.Restart(ctx, inst.ID); err != nil {
+	if err := restartForGates(ctx, lc, inst.ID); err != nil {
 		return err
 	}
 
@@ -195,11 +208,13 @@ func runMigrationGates(ctx context.Context, stdout io.Writer, instanceID string,
 
 	cw := instance.NewCraftwire(inst, root, "http://127.0.0.1:7777")
 	g := migration.NewGates(migration.GateConfig{
-		Instance:           inst,
-		CraftwireName:      cw.InstanceName(),
-		Jars:               pluginNames(rc),
-		Spawn:              &spawn,
-		QcartJoinConfirmed: qcartConfirmed,
+		Instance:             inst,
+		CraftwireName:        cw.InstanceName(),
+		Jars:                 pluginNames(rc),
+		Spawn:                &spawn,
+		QcartJoinConfirmed:   qcartConfirmed,
+		QcartPlayerCountLine: qcartCountLine,
+		QcartJoinLogLine:     qcartJoinLogLine,
 	}, migration.GateDeps{
 		Readiness: rd,
 		Hub:       &hubProbe{h: hub.New(hub.DefaultPort)},
@@ -227,26 +242,70 @@ func runMigrationGates(ctx context.Context, stdout io.Writer, instanceID string,
 			fmt.Fprintf(stdout, "      %s\n", ev)
 		}
 	}
-	if !qcartConfirmed {
-		if confirmQcartJoin(stdout) {
-			fmt.Fprintln(stdout, "qcart join confirmed by the operator; re-run with --qcart-confirmed to record it")
-		}
-	}
 	if failed > 0 {
 		return fmt.Errorf("migration gates: %d gate(s) failed", failed)
 	}
 	return nil
 }
 
-// confirmQcartJoin asks the operator to confirm the manual join gate. It reads
-// stdin; a non-interactive run simply answers no.
-func confirmQcartJoin(stdout io.Writer) bool {
-	fmt.Fprint(stdout, "qcart joined and the player-count + join log lines are recorded? [y/N] ")
-	var answer string
-	if _, err := fmt.Fscanln(os.Stdin, &answer); err != nil {
-		return false
+// instanceRestarter is the lifecycle restart the gates CLI needs.
+type instanceRestarter interface {
+	Restart(ctx context.Context, instanceID string) (instance.Operation, error)
+}
+
+// restartForGates restarts the instance and refuses to continue on a failed
+// operation: Lifecycle.Restart can report a failure through the operation with
+// a nil error, and the readiness wait must never run against a dead server.
+func restartForGates(ctx context.Context, r instanceRestarter, instanceID string) error {
+	op, err := r.Restart(ctx, instanceID)
+	if err != nil {
+		return err
 	}
-	return strings.EqualFold(strings.TrimSpace(answer), "y") || strings.EqualFold(strings.TrimSpace(answer), "yes")
+	if op.State == instance.OpFailed {
+		msg := "restart failed"
+		if op.Error != nil {
+			msg = op.Error.Code + ": " + op.Error.Message
+		}
+		return fmt.Errorf("migrate gates: restart %s: %s", instanceID, msg)
+	}
+	return nil
+}
+
+// promptQcart asks the operator for the manual join gate and captures the two
+// evidence lines: the console player-count line and the join log line. Values
+// already passed as flags are kept.
+func promptQcart(stdout io.Writer, gamePort int, countLine, joinLine string) (bool, string, string) {
+	fmt.Fprintf(stdout, "player join gate: have qcart join 127.0.0.1:%d and collect the console player-count line and the join log line.\n", gamePort)
+	fmt.Fprint(stdout, "qcart joined and both lines are recorded? [y/N] ")
+	reader := bufio.NewReader(os.Stdin)
+	answer, _ := reader.ReadString('\n')
+	if !isYes(answer) {
+		return false, countLine, joinLine
+	}
+	return true,
+		promptMissingLine(reader, stdout, "paste the console player-count line", countLine),
+		promptMissingLine(reader, stdout, "paste the join log line", joinLine)
+}
+
+// promptMissingLines fills the evidence lines for an already-confirmed gate.
+func promptMissingLines(stdout io.Writer, countLine, joinLine string) (string, string) {
+	reader := bufio.NewReader(os.Stdin)
+	return promptMissingLine(reader, stdout, "paste the console player-count line", countLine),
+		promptMissingLine(reader, stdout, "paste the join log line", joinLine)
+}
+
+func promptMissingLine(reader *bufio.Reader, stdout io.Writer, label, have string) string {
+	if strings.TrimSpace(have) != "" {
+		return have
+	}
+	fmt.Fprintf(stdout, "%s: ", label)
+	line, _ := reader.ReadString('\n')
+	return strings.TrimRight(line, "\r\n")
+}
+
+func isYes(answer string) bool {
+	answer = strings.TrimSpace(answer)
+	return strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes")
 }
 
 // migrationReadiness rebuilds the readiness policy for an existing instance
@@ -336,7 +395,7 @@ func hubServerInfo(ctx context.Context, endpoint, token, instanceName string) (m
 	}
 	var reply struct {
 		Content []struct{ Text string } `json:"content"`
-		IsError bool                   `json:"isError"`
+		IsError bool                    `json:"isError"`
 	}
 	if err := json.Unmarshal(result, &reply); err != nil {
 		return nil, fmt.Errorf("server_info reply: %w", err)
@@ -351,18 +410,28 @@ func hubServerInfo(ctx context.Context, endpoint, token, instanceName string) (m
 	return info, nil
 }
 
-// flattenStrings collects every string field of a JSON value into out.
+// flattenStrings collects JSON leaves into out. Map keys are visited in sorted
+// order and the first value for a key wins, so the identity is deterministic
+// despite Go's random map order. Strings are kept verbatim, numbers and
+// booleans via their JSON text; null and nested containers are skipped.
 func flattenStrings(raw []byte, out map[string]string) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var v any
-	if json.Unmarshal(raw, &v) != nil {
+	if dec.Decode(&v) != nil {
 		return
 	}
 	var walk func(key string, x any)
 	walk = func(key string, x any) {
 		switch val := x.(type) {
 		case map[string]any:
-			for k, e := range val {
-				walk(k, e)
+			keys := make([]string, 0, len(val))
+			for k := range val {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				walk(k, val[k])
 			}
 		case []any:
 			for _, e := range val {
@@ -371,6 +440,14 @@ func flattenStrings(raw []byte, out map[string]string) {
 		case string:
 			if key != "" && out[key] == "" {
 				out[key] = val
+			}
+		case json.Number:
+			if key != "" && out[key] == "" {
+				out[key] = val.String()
+			}
+		case bool:
+			if key != "" && out[key] == "" {
+				out[key] = strconv.FormatBool(val)
 			}
 		}
 	}
@@ -411,7 +488,7 @@ func hubRPC(ctx context.Context, client *http.Client, endpoint, token, session s
 	}
 	for _, part := range rpcParts(raw, resp.Header.Get("Content-Type")) {
 		var envelope struct {
-			Result json.RawMessage `json:"result"`
+			Result json.RawMessage           `json:"result"`
 			Error  *struct{ Message string } `json:"error"`
 		}
 		if json.Unmarshal(part, &envelope) != nil {

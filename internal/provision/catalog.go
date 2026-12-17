@@ -153,9 +153,11 @@ func scanEntry(row interface{ Scan(...any) error }) (Entry, error) {
 
 const entryCols = `name, version, source_url, sha256, plugin_set, compatibility, depends, softdepends, verified_at, notes`
 
-// Entry returns the default catalog row for name.
+// Entry returns the default catalog row for name. The match is
+// case-insensitive: jar filenames fold to lowercase (worldedit) while catalog
+// names keep upstream casing (WorldEdit, DeveloperMCP).
 func (c *Catalog) Entry(ctx context.Context, name string) (Entry, error) {
-	row := c.db.QueryRowContext(ctx, `SELECT `+entryCols+` FROM plugin_catalog WHERE name=? AND is_default=1 ORDER BY version LIMIT 1`, name)
+	row := c.db.QueryRowContext(ctx, `SELECT `+entryCols+` FROM plugin_catalog WHERE name=? COLLATE NOCASE AND is_default=1 ORDER BY version LIMIT 1`, name)
 	e, err := scanEntry(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Entry{}, fmt.Errorf("INCOMPATIBLE_PLUGIN: %s is not in the catalog", name)

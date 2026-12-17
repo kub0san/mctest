@@ -136,9 +136,11 @@ type GateConfig struct {
 	// Spawn is the log mark taken before the boot under test (nil marks the
 	// current end of the log).
 	Spawn *instance.LogMark
-	// QcartJoinConfirmed is the operator's confirmation that qcart joined and
-	// the player-count and join log lines were recorded.
-	QcartJoinConfirmed bool
+	// QcartJoinConfirmed is the operator's confirmation that qcart joined;
+	// QcartPlayerCountLine and QcartJoinLogLine are the evidence it must carry.
+	QcartJoinConfirmed   bool
+	QcartPlayerCountLine string
+	QcartJoinLogLine     string
 	// Capabilities overrides DefaultMinecraftMCPCapabilities.
 	Capabilities []string
 	// Proven maps a minecraft-mcp-paper capability to the test that proves it.
@@ -165,6 +167,9 @@ func NewGates(cfg GateConfig, deps GateDeps) *Gates {
 	}
 	if len(cfg.Capabilities) == 0 {
 		cfg.Capabilities = DefaultMinecraftMCPCapabilities
+	}
+	if cfg.Proven == nil {
+		cfg.Proven = MinecraftMCPProven()
 	}
 	return &Gates{cfg: cfg, deps: deps}
 }
@@ -327,6 +332,7 @@ func (g *Gates) capabilityGate() GateResult {
 	if len(unproven) == 0 {
 		r.Passed = true
 		r.Detail = "every advertised capability has a proving test"
+		r.Evidence = append(r.Evidence, "all advertised capabilities are proven: minecraft-mcp-paper may return to the bridges set (0013_bridge_defaults.sql)")
 		return r
 	}
 	r.Detail = fmt.Sprintf("%d of %d advertised capabilities have no proving test", len(unproven), len(g.cfg.Capabilities))
@@ -486,23 +492,37 @@ func (g *Gates) deployGates(ctx context.Context) []GateResult {
 	return out
 }
 
-// qcartGate is the operator-confirmed join on the migration game port.
+// qcartGate is the operator-confirmed join on the migration game port. The
+// confirmation alone is not evidence: the player-count line and the join log
+// line are captured verbatim, and the gate fails when either is missing.
 func (g *Gates) qcartGate() GateResult {
 	r := GateResult{Name: "player join (qcart)"}
-	if g.cfg.QcartJoinConfirmed {
-		r.Passed = true
-		r.Detail = "operator-confirmed"
+	if !g.cfg.QcartJoinConfirmed {
+		r.Detail = "PENDING: operator confirmation required"
 		r.Evidence = append(r.Evidence,
-			"operator-confirmed",
-			fmt.Sprintf("qcart joined the migration server on port %d", g.cfg.Instance.Slot.Game),
-			"evidence recorded: console player-count line + join log line")
+			fmt.Sprintf("have qcart join 127.0.0.1:%d (ops state documented)", g.cfg.Instance.Slot.Game),
+			"collect the console line: There are N of a max of M players online: ... qcart ...",
+			"collect the join log line: qcart joined the game",
+			"re-run with the confirmation and both lines once recorded")
 		return r
 	}
-	r.Detail = "PENDING: operator confirmation required"
+	r.Evidence = append(r.Evidence, "operator-confirmed")
+	var missing []string
+	if strings.TrimSpace(g.cfg.QcartPlayerCountLine) == "" {
+		missing = append(missing, "player-count line")
+	}
+	if strings.TrimSpace(g.cfg.QcartJoinLogLine) == "" {
+		missing = append(missing, "join log line")
+	}
+	if len(missing) > 0 {
+		r.Detail = "confirmation without evidence: missing " + strings.Join(missing, ", ")
+		r.Evidence = append(r.Evidence, r.Detail)
+		return r
+	}
+	r.Passed = true
 	r.Evidence = append(r.Evidence,
-		fmt.Sprintf("have qcart join 127.0.0.1:%d (ops state documented)", g.cfg.Instance.Slot.Game),
-		"collect the console line: There are N of a max of M players online: ... qcart ...",
-		"collect the join log line: qcart joined the game",
-		"re-run with the confirmation once both lines are recorded")
+		fmt.Sprintf("qcart joined the migration server on port %d", g.cfg.Instance.Slot.Game),
+		"player count: "+g.cfg.QcartPlayerCountLine,
+		"join log: "+g.cfg.QcartJoinLogLine)
 	return r
 }

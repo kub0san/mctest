@@ -3,6 +3,9 @@ package migration
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -290,13 +293,64 @@ func TestMinecraftMCPInspectionEnumeration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunAll: %v", err)
 	}
-	if cap := findGate(t, results, "minecraft-mcp-paper capabilities"); !cap.Passed {
+	if cap := findGate(t, results, "minecraft-mcp-paper capabilities"); !cap.Passed ||
+		!evidenceContains(cap, "may return to the bridges set") {
 		t.Fatalf("capability gate failed with every capability proven: %+v", cap)
 	}
 }
 
+// TestCapabilityRegistryNamesRealTests guards the in-repo proving-test
+// registry: every entry is an advertised tool and names a test that exists.
+func TestCapabilityRegistryNamesRealTests(t *testing.T) {
+	advertised := map[string]bool{}
+	for _, c := range DefaultMinecraftMCPCapabilities {
+		advertised[c] = true
+	}
+	tests := map[string]bool{}
+	files, err := filepath.Glob("*_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := regexp.MustCompile(`func (Test[A-Za-z0-9_]+)\(`)
+	for _, f := range files {
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range re.FindAllStringSubmatch(string(src), -1) {
+			tests[m[1]] = true
+		}
+	}
+	for capability, test := range MinecraftMCPProven() {
+		if !advertised[capability] {
+			t.Errorf("registry entry %q is not an advertised capability", capability)
+		}
+		if !tests[test] {
+			t.Errorf("registry maps %q to %q, which is not a test in this package", capability, test)
+		}
+	}
+}
+
+// TestCapabilityRegistryFeedsTheGate: the registry is the gate's default
+// proven source, so adding a proving test can return the bridge to the set.
+func TestCapabilityRegistryFeedsTheGate(t *testing.T) {
+	old := minecraftMCPProven
+	minecraftMCPProven = map[string]string{"get_server_logs": "TestGetServerLogs"}
+	defer func() { minecraftMCPProven = old }()
+
+	g := NewGates(GateConfig{Instance: testInstance(t), CraftwireName: "1-i-migrat"}, GateDeps{})
+	cap := g.capabilityGate()
+	if !evidencePrefix(cap, "get_server_logs: proven by TestGetServerLogs") {
+		t.Fatalf("registry entry not used by the gate: %v", cap.Evidence)
+	}
+	if !evidencePrefix(cap, "run_console_command: UNPROVEN") {
+		t.Fatalf("unregistered capability not marked unproven: %v", cap.Evidence)
+	}
+}
+
 // TestQcartJoinIsOperatorConfirmed: qcart join is a manual gate - PENDING with
-// the exact evidence to collect until the operator confirms it.
+// the exact evidence to collect until the operator confirms it, and the
+// confirmed gate must carry the two lines verbatim.
 func TestQcartJoinIsOperatorConfirmed(t *testing.T) {
 	ready, h, p, j := goodDeps(t, goodOutcomes())
 	g := goodGates(t, ready, h, p, j)
@@ -317,13 +371,31 @@ func TestQcartJoinIsOperatorConfirmed(t *testing.T) {
 		t.Fatalf("exact evidence to collect not recorded: %v", q.Evidence)
 	}
 
+	// Confirmed without the lines: a mistaken --qcart-confirmed is not a join.
 	g.cfg.QcartJoinConfirmed = true
 	results, err = g.RunAll(context.Background())
 	if err != nil {
 		t.Fatalf("RunAll: %v", err)
 	}
-	if q := findGate(t, results, "player join (qcart)"); !q.Passed || !evidenceContains(q, "operator-confirmed") {
+	if q := findGate(t, results, "player join (qcart)"); q.Passed ||
+		!strings.Contains(q.Detail, "player-count line") || !strings.Contains(q.Detail, "join log line") {
+		t.Fatalf("confirmed without evidence = %+v", q)
+	}
+
+	const countLine = `There are 1 of a max of 20 players online: qcart`
+	const joinLine = `[12:00:01] [Server thread/INFO]: qcart joined the game`
+	g.cfg.QcartPlayerCountLine = countLine
+	g.cfg.QcartJoinLogLine = joinLine
+	results, err = g.RunAll(context.Background())
+	if err != nil {
+		t.Fatalf("RunAll: %v", err)
+	}
+	q = findGate(t, results, "player join (qcart)")
+	if !q.Passed || !evidenceContains(q, "operator-confirmed") {
 		t.Fatalf("confirmed join gate = %+v", q)
+	}
+	if !evidenceContains(q, countLine) || !evidenceContains(q, joinLine) {
+		t.Fatalf("evidence lines not captured verbatim: %v", q.Evidence)
 	}
 }
 
