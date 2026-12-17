@@ -186,6 +186,63 @@ func TestUnownedListenerNeverKilled(t *testing.T) {
 	}
 }
 
+// TestOwnershipCapturedDuringWait: the listener only becomes resolvable after
+// it has bound the port, so ownership must be re-captured during the bounded
+// wait - not looked up once right after spawn (where it always misses).
+func TestOwnershipCapturedDuringWait(t *testing.T) {
+	spawned := ProcessInfo{PID: 77, Exe: `C:\node.exe`, CreationTime: time.Unix(500, 0)}
+	listening := false
+	probes := 0
+	h := newTestHub()
+	h.Probe = func(context.Context, string) (Health, error) {
+		probes++
+		if probes < 2 { // the first check happens before the spawn
+			return Health{}, ErrNotListening
+		}
+		listening = true
+		return Health{Version: "0.11.2"}, nil
+	}
+	h.Lookup = func(int) (ProcessInfo, bool) {
+		if !listening { // the process exists but has not bound the port yet
+			return ProcessInfo{}, false
+		}
+		return spawned, true
+	}
+	h.Spawn = func(context.Context) (Process, error) { return &fakeProc{}, nil }
+
+	if _, err := h.Ensure(context.Background()); err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+	st := h.Status(context.Background())
+	if !st.Owned {
+		t.Fatalf("status = %+v, want Owned for the spawned pid after the wait", st)
+	}
+	if !st.Spawned {
+		t.Fatalf("status = %+v, want Spawned to distinguish it from an adopted hub", st)
+	}
+}
+
+// An adopted, pre-existing hub is compatible but not reported as owned or
+// spawned: no process identity of it was ever established.
+func TestAdoptedHubIsNotOwned(t *testing.T) {
+	h := newTestHub()
+	h.Probe = func(context.Context, string) (Health, error) { return Health{Version: "0.11.2"}, nil }
+	h.Lookup = func(int) (ProcessInfo, bool) {
+		return ProcessInfo{PID: 12, Exe: `C:\node.exe`, CreationTime: time.Unix(100, 0)}, true
+	}
+	h.Spawn = func(context.Context) (Process, error) {
+		t.Fatal("adopted hub must not be spawned")
+		return nil, nil
+	}
+	st, err := h.Ensure(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Compatible || st.Owned || st.Spawned {
+		t.Fatalf("status = %+v, want compatible but adopted (not owned/spawned)", st)
+	}
+}
+
 // TestDefaultHandshakeClosedPortIsNotListening: a free port is reported as
 // absent (so Ensure may spawn) instead of as a foreign listener. This pins the
 // connection-refused mapping of the real HTTP handshake.

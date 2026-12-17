@@ -65,7 +65,8 @@ type Status struct {
 	Listening  bool
 	Healthy    bool // the version handshake answered
 	Compatible bool // ... with the expected version
-	Owned      bool // PID + exe + creation time match the process this Hub spawned
+	Owned      bool // PID + exe + creation time match a spawned process
+	Spawned    bool // ... which this Hub spawned (not an adopted pre-existing hub)
 	Version    string
 	Instances  []string
 	Process    ProcessInfo
@@ -77,6 +78,11 @@ type Status struct {
 type Process interface {
 	// Exited reports the exit code once the process has exited.
 	Exited() (code int, done bool)
+}
+
+// PIDProcess is a Process that knows its OS process id.
+type PIDProcess interface {
+	PID() uint32
 }
 
 // Hub manages the shared hub port. The zero value is not usable for spawning;
@@ -110,6 +116,10 @@ type Hub struct {
 
 	mu    sync.Mutex
 	owned *ProcessInfo
+	// spawnedPID/spawnedAt describe the process this Hub started in the
+	// current Ensure, so ownership can be resolved once it binds the port.
+	spawnedPID uint32
+	spawnedAt  time.Time
 }
 
 // New builds a Hub for port with the production seams.
@@ -216,6 +226,7 @@ func (h *Hub) statusLocked(ctx context.Context) Status {
 	}
 	if h.owned != nil && st.Process.Same(*h.owned) && st.Compatible {
 		st.Owned = true
+		st.Spawned = true
 	}
 	if !st.Compatible {
 		st.Detail = fmt.Sprintf("hub version %q, want %q", health.Version, h.version())
@@ -246,12 +257,19 @@ func (h *Hub) Ensure(ctx context.Context) (Status, error) {
 	if spawn == nil {
 		spawn = defaultSpawn
 	}
+	h.spawnedPID = 0
+	h.spawnedAt = h.now()
 	proc, err := spawn(ctx)
 	if err != nil {
 		return st, fmt.Errorf("CRAFTWIRE_HUB_SPAWN_FAILED: %w", err)
 	}
+	if pp, ok := proc.(PIDProcess); ok {
+		h.spawnedPID = pp.PID()
+	}
+	// The port is usually not bound yet: this is a best-effort first
+	// capture; the authoritative one happens in the wait below.
 	if pi, ok := h.lookup(); ok {
-		h.owned = &pi
+		h.claimLocked(pi)
 	}
 
 	deadline := h.now().Add(h.startTimeout())
@@ -271,8 +289,9 @@ func (h *Hub) Ensure(ctx context.Context) (Status, error) {
 				Version: health.Version, Instances: health.Instances}
 			if pi, ok := h.lookup(); ok {
 				ns.Process = pi
-				if h.owned != nil && pi.Same(*h.owned) {
+				if h.claimLocked(pi) {
 					ns.Owned = true
+					ns.Spawned = true
 				}
 			}
 			return ns, nil
@@ -287,6 +306,33 @@ func (h *Hub) Ensure(ctx context.Context) (Status, error) {
 		}
 		h.sleep(h.pollInterval())
 	}
+}
+
+// claimLocked decides whether pi is the hub this Hub spawned in the current
+// Ensure, and records it as owned when it is. The identity is captured only
+// once the port answers: before binding there is nothing to resolve.
+func (h *Hub) claimLocked(pi ProcessInfo) bool {
+	if pi.PID == 0 || pi.Exe == "" || pi.CreationTime.IsZero() {
+		return false
+	}
+	if h.owned != nil && pi.Same(*h.owned) {
+		return true
+	}
+	if h.spawnedAt.IsZero() {
+		return false // an adopted hub has no spawn evidence
+	}
+	if h.spawnedPID != 0 && pi.PID == h.spawnedPID {
+		h.owned = &pi
+		return true
+	}
+	// shortcut: the detached npx runs under cmd.exe on Windows, so the
+	// listener is a child, not the spawned pid. A process created after the
+	// spawn began is accepted as ours; upgrade when a child-pid source exists.
+	if !pi.CreationTime.Before(h.spawnedAt) {
+		h.owned = &pi
+		return true
+	}
+	return false
 }
 
 func processLabel(p ProcessInfo) string {
