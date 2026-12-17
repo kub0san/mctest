@@ -64,24 +64,18 @@ func runMigrate(args []string, stdout io.Writer) error {
 	httpClient := &http.Client{Timeout: 2 * time.Minute}
 	jarCacheDir := filepath.Join(root, "cache")
 
-	lc := instance.NewLifecycle(st.DB(), ports, instance.LifecycleConfig{
-		DataRoot:               root,
-		MaxConcurrentInstances: cfg.MaxConcurrentInstances,
-		PortPoolSize:           cfg.PortPoolSize,
-		DefaultHeapMB:          cfg.DefaultHeapMB,
-		MinHeapMB:              cfg.MinHeapMB,
-		TempTTLHours:           cfg.TempTTLHours,
-		EulaGate: func() error {
-			ok, err := eu.Accepted()
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return auth.Coded("EULA_NOT_ACCEPTED", "accept the Minecraft EULA first (mctest eula accept)")
-			}
-			return nil
-		},
-	})
+	lcCfg := lifecycleConfig(root, cfg)
+	lcCfg.EulaGate = func() error {
+		ok, err := eu.Accepted()
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return auth.Coded("EULA_NOT_ACCEPTED", "accept the Minecraft EULA first (mctest eula accept)")
+		}
+		return nil
+	}
+	lc := instance.NewLifecycle(st.DB(), ports, lcCfg)
 
 	pluginCache := filepath.Join(jarCacheDir, "plugins")
 	catalog := provision.OpenCatalog(st.DB(), pluginCache, func(ctx context.Context, rawURL, sha string) (string, error) {

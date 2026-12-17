@@ -125,28 +125,23 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		return proc.KillJob()
 	}
 
+	lcCfg := lifecycleConfig(dataRoot, cfg)
+	lcCfg.StartProcess = startProcess
+	lcCfg.StopProcess = stopProcess
+	lcCfg.EulaGate = func() error {
+		ok, err := eu.Accepted()
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return auth.Coded("EULA_NOT_ACCEPTED", "accept the Minecraft EULA first (mctest eula accept)")
+		}
+		return nil
+	}
 	rec, err := daemon.NewRecovery(daemon.RecoveryConfig{
-		DataRoot:     dataRoot,
-		PortPoolSize: cfg.PortPoolSize,
-		LifecycleConfig: instance.LifecycleConfig{
-			MaxConcurrentInstances: cfg.MaxConcurrentInstances,
-			PortPoolSize:           cfg.PortPoolSize,
-			DefaultHeapMB:          cfg.DefaultHeapMB,
-			MinHeapMB:              cfg.MinHeapMB,
-			TempTTLHours:           cfg.TempTTLHours,
-			StartProcess:           startProcess,
-			StopProcess:            stopProcess,
-			EulaGate: func() error {
-				ok, err := eu.Accepted()
-				if err != nil {
-					return err
-				}
-				if !ok {
-					return auth.Coded("EULA_NOT_ACCEPTED", "accept the Minecraft EULA first (mctest eula accept)")
-				}
-				return nil
-			},
-		},
+		DataRoot:        dataRoot,
+		PortPoolSize:    cfg.PortPoolSize,
+		LifecycleConfig: lcCfg,
 		CleanupConfig: instance.CleanupConfig{
 			TempTTL:        time.Duration(cfg.TempTTLHours) * time.Hour,
 			IdleTimeout:    time.Duration(cfg.IdleTimeoutMinutes) * time.Minute,
