@@ -122,7 +122,7 @@ func (m *Migrator) ProvisionGlobal(ctx context.Context) (instance.Instance, erro
 		Channel:    "latest-stable",
 		HeapMB:     MigrationHeapMB,
 		Autostart:  false, // cutover controls the start
-		Category:   instance.Temporary,
+		Category:   instance.Persistent,
 		PluginSets: []string{"bridges", "utility"},
 		Migration:  true,
 	})

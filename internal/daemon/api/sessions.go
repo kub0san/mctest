@@ -40,7 +40,11 @@ func (h *SessionsAPI) register(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *SessionsAPI) touch(w http.ResponseWriter, r *http.Request) {
-	if err := h.Sessions.Touch(r.PathValue("id")); err != nil {
+	id := r.PathValue("id")
+	if !h.authorize(w, r, id) {
+		return
+	}
+	if err := h.Sessions.Touch(id); err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
@@ -48,9 +52,38 @@ func (h *SessionsAPI) touch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *SessionsAPI) close(w http.ResponseWriter, r *http.Request) {
-	if err := h.Sessions.Close(r.PathValue("id")); err != nil {
+	id := r.PathValue("id")
+	if !h.authorize(w, r, id) {
+		return
+	}
+	if err := h.Sessions.Close(id); err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// authorize enforces that a session is only touched or closed by the
+// credential that owns it (admins and internal principals may manage any).
+func (h *SessionsAPI) authorize(w http.ResponseWriter, r *http.Request, id string) bool {
+	p, ok := auth.PrincipalFrom(r.Context())
+	if !ok {
+		http.Error(w, "UNAUTHORIZED", http.StatusUnauthorized)
+		return false
+	}
+	if p.Internal || p.Class == "admin" {
+		return true
+	}
+	sess, err := h.Sessions.Get(id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return false
+	}
+	if sess.CredentialID != p.CredentialID {
+		// Same shape as NOT_FOUND: never leak whether another agent's session
+		// exists.
+		http.Error(w, "NOT_FOUND", http.StatusNotFound)
+		return false
+	}
+	return true
 }

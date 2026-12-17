@@ -174,3 +174,16 @@ func TestAgentHubTokenMCPTemplate(t *testing.T) {
 		t.Fatalf("template = %v", parsed)
 	}
 }
+
+// TestIssueRejectsUnsafeCredentialName: the credential name becomes a path
+// component, so a separator or ".." must be refused before minting.
+func TestIssueRejectsUnsafeCredentialName(t *testing.T) {
+	tokens, _, _ := newTestTokens(t)
+	for _, name := range []string{"..", `..\escape`, "a/b", `a\b`} {
+		_, err := tokens.Issue(context.Background(),
+			auth.Credential{ID: "agent-x", Class: "agent", Name: name}, "read-only", nil)
+		if err == nil {
+			t.Fatalf("credential name %q was accepted", name)
+		}
+	}
+}

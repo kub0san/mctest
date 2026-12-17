@@ -83,6 +83,11 @@ func runMigrate(args []string, stdout io.Writer) error {
 	jarCacheDir := filepath.Join(root, "cache")
 
 	lcCfg := lifecycleConfig(root, cfg)
+	// The migrate path boots and restarts the instance for the gates, so it
+	// needs the same launcher the daemon uses (otherwise a restarted
+	// operation stays STARTING and readiness times out).
+	migJava := provision.NewJavaMgr(cfg.JavaSearchPaths, filepath.Join(jarCacheDir, "java"))
+	lcCfg.StartProcess, lcCfg.StopProcess = serverProcessSeams(root, migJava, instance.NewSupervisor())
 	lcCfg.EulaGate = func() error {
 		ok, err := eu.Accepted()
 		if err != nil {

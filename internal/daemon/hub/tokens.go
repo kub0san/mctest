@@ -83,9 +83,16 @@ func NewAgentHubTokens(db *sql.DB, dataRoot, endpoint string) *AgentHubTokens {
 	}
 }
 
-// TokenFile is the per-agent token file path.
+// TokenFile is the per-agent token file path. The name is a single path
+// component: a credential name with a separator or ".." must never redirect it.
 func (a *AgentHubTokens) TokenFile(name string) string {
 	return filepath.Join(a.DataRoot, "credentials", "hub", "agents", name+".token")
+}
+
+// validTokenName rejects names that are not one safe path component.
+func validTokenName(name string) bool {
+	return name != "" && name != "." && name != ".." &&
+		!strings.ContainsAny(name, `/\:`) && filepath.Base(name) == name
 }
 
 func (a *AgentHubTokens) mint(ctx context.Context, name, role string, tools []string) (string, error) {
@@ -106,6 +113,9 @@ func (a *AgentHubTokens) mint(ctx context.Context, name, role string, tools []st
 func (a *AgentHubTokens) Issue(ctx context.Context, cred auth.Credential, role string, tools []string) (Issued, error) {
 	if cred.Class != "agent" || cred.Name == "" {
 		return Issued{}, auth.Coded("INVALID_REQUEST", "hub tokens belong to agent credentials")
+	}
+	if !validTokenName(cred.Name) {
+		return Issued{}, auth.Coded("INVALID_REQUEST", "credential name %q is not a safe file name", cred.Name)
 	}
 	if !hubRoles[role] {
 		return Issued{}, auth.Coded("INVALID_REQUEST", "unknown hub role %q (want read-only, bots or dev)", role)

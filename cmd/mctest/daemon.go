@@ -95,36 +95,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 	leafFill := provision.NewFillV3(cfg.FillLeafBaseURL, "leaf", ua, httpClient, filepath.Join(jarCacheDir, "server"))
 	javaMgr := provision.NewJavaMgr(cfg.JavaSearchPaths, filepath.Join(jarCacheDir, "java"))
 	sup := instance.NewSupervisor()
-
-	startProcess := func(ctx context.Context, inst instance.Instance) (instance.Process, error) {
-		rt, err := javaMgr.Resolve(21)
-		if err != nil {
-			return nil, err
-		}
-		xms := inst.HeapMB
-		if xms > 512 {
-			xms = 512
-		}
-		args := []string{
-			fmt.Sprintf("-Xms%dm", xms),
-			fmt.Sprintf("-Xmx%dm", inst.HeapMB),
-			"-XX:MaxMetaspaceSize=512m",
-			"-Doshi.util.wmi.timeout=30000",
-			"-jar", "server.jar", "nogui",
-		}
-		return sup.Start(ctx, instance.SuperviseRequest{
-			Exe:  filepath.Join(rt.Path, "bin", "java.exe"),
-			Args: args,
-			Dir:  inst.WorkingDir(dataRoot),
-		})
-	}
-	stopProcess := func(ctx context.Context, proc instance.Process, timeout time.Duration) error {
-		if wp, ok := proc.(*winproc.Proc); ok {
-			return sup.StopGraceful(ctx, wp, timeout)
-		}
-		_ = proc.WaitExit(timeout)
-		return proc.KillJob()
-	}
+	startProcess, stopProcess := serverProcessSeams(dataRoot, javaMgr, sup)
 
 	lcCfg := lifecycleConfig(dataRoot, cfg)
 	lcCfg.StartProcess = startProcess
@@ -163,6 +134,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	a.AgentTTL = time.Duration(cfg.AgentCredentialTTLDays) * 24 * time.Hour
 	// Revoking an agent credential also revokes its Craftwire hub token.
 	const craftwireHubURL = "http://127.0.0.1:7777"
 	hubTokens := hub.NewAgentHubTokens(st.DB(), dataRoot, craftwireHubURL)
@@ -295,6 +267,49 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 }
 
 func pidFilePath(root string) string { return filepath.Join(root, "daemon.pid") }
+
+// serverProcessSeams is the one supervised launch/stop used by the daemon and
+// the migration CLI. Java is resolved for the computed bytecode floor (the
+// server jar's class major, at least 21), never a hardcoded major.
+func serverProcessSeams(dataRoot string, javaMgr *provision.JavaMgr, sup *instance.Supervisor) (
+	func(context.Context, instance.Instance) (instance.Process, error),
+	func(context.Context, instance.Process, time.Duration) error,
+) {
+	start := func(ctx context.Context, inst instance.Instance) (instance.Process, error) {
+		major := 21
+		if max, err := provision.MaxClassMajor(filepath.Join(inst.WorkingDir(dataRoot), "server.jar")); err == nil && max-44 > major {
+			major = max - 44
+		}
+		rt, err := javaMgr.Resolve(major)
+		if err != nil {
+			return nil, err
+		}
+		xms := inst.HeapMB
+		if xms > 512 {
+			xms = 512
+		}
+		args := []string{
+			fmt.Sprintf("-Xms%dm", xms),
+			fmt.Sprintf("-Xmx%dm", inst.HeapMB),
+			"-XX:MaxMetaspaceSize=512m",
+			"-Doshi.util.wmi.timeout=30000",
+			"-jar", "server.jar", "nogui",
+		}
+		return sup.Start(ctx, instance.SuperviseRequest{
+			Exe:  filepath.Join(rt.Path, "bin", "java.exe"),
+			Args: args,
+			Dir:  inst.WorkingDir(dataRoot),
+		})
+	}
+	stop := func(ctx context.Context, proc instance.Process, timeout time.Duration) error {
+		if wp, ok := proc.(*winproc.Proc); ok {
+			return sup.StopGraceful(ctx, wp, timeout)
+		}
+		_ = proc.WaitExit(timeout)
+		return proc.KillJob()
+	}
+	return start, stop
+}
 
 // maintenanceInterval is how often the daemon runs the session sweeper,
 // baseline retention and artifact GC. A variable so tests can shorten it.

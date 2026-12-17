@@ -257,28 +257,40 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 	if p.cfg.Java == nil {
 		return run, auth.Coded("JAVA_MISSING", "no Java manager configured")
 	}
-	rt, err := p.cfg.Java.Resolve(p.cfg.JavaMinMajor)
-	if err != nil {
-		return run, err
-	}
 
-	// Install catalog plugins into the cache so the bytecode floor can be
-	// checked against the selected runtime before anything is copied.
+	// Install catalog plugins into the cache first: the runtime is chosen for
+	// the computed bytecode floor, max(server minimum, every jar's floor), so
+	// a plugin needing a newer Java selects it instead of being rejected.
 	type installed struct {
 		entry provision.Entry
 		path  string
 	}
 	var jars []installed
+	requiredMajor := p.cfg.JavaMinMajor
 	if p.cfg.Catalog != nil {
 		for _, e := range rs.Included {
 			path, err := p.cfg.Catalog.Install(ctx, e.Name)
 			if err != nil {
 				return run, err
 			}
-			if err := checkBytecode(path, rt.Major); err != nil {
-				return run, err
+			if max, err := provision.MaxClassMajor(path); err == nil && max-44 > requiredMajor {
+				requiredMajor = max - 44
 			}
 			jars = append(jars, installed{entry: e, path: path})
+		}
+	}
+	if custom {
+		if max, err := provision.MaxClassMajor(serverJar); err == nil && max-44 > requiredMajor {
+			requiredMajor = max - 44
+		}
+	}
+	rt, err := p.cfg.Java.Resolve(requiredMajor)
+	if err != nil {
+		return run, err
+	}
+	for _, j := range jars {
+		if err := checkBytecode(j.path, rt.Major); err != nil {
+			return run, err
 		}
 	}
 	if custom {
@@ -398,28 +410,26 @@ func (p *Provisioner) approvedJar(path string) (string, error) {
 	if path == "" {
 		return "", auth.Coded("INVALID_REQUEST", "custom_jar_path is required for custom software")
 	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
 	roots := append([]string{}, p.cfg.ApprovedRoots...)
 	if p.cfg.JarCacheDir != "" {
 		roots = append(roots, p.cfg.JarCacheDir)
 	}
-	for _, root := range roots {
-		ra, err := filepath.Abs(root)
-		if err != nil {
-			continue
-		}
-		rel, err := filepath.Rel(ra, abs)
-		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			if _, err := os.Stat(abs); err != nil {
-				return "", err
-			}
-			return abs, nil
-		}
+	// The hardened resolver canonicalizes (junction/reparse aware) and copies
+	// the jar into the content-addressed cache; a lexical containment check
+	// would let a junction under an approved root escape it.
+	cacheDir := p.cfg.JarCacheDir
+	if cacheDir == "" {
+		cacheDir = filepath.Join(os.TempDir(), "mctest-custom-jars")
 	}
-	return "", auth.Coded("PATH_ESCAPE", "jar %s is outside the cache and approved roots", path)
+	jar, err := provision.ResolveCustomJar(path, roots, cacheDir)
+	if err != nil {
+		code := "FORBIDDEN_PATH"
+		if strings.Contains(err.Error(), "CUSTOM_JAR_INVALID") {
+			code = "INVALID_REQUEST"
+		}
+		return "", auth.Coded(code, "%v", err)
+	}
+	return jar, nil
 }
 
 func randomToken() (string, error) {

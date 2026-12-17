@@ -331,3 +331,56 @@ func TestConsoleStreamTicketScopedToInstance(t *testing.T) {
 		t.Fatalf("console stream with a scoped ticket: %v", err)
 	}
 }
+
+// TestConsoleStreamFollowsRotation: after latest.log is rotated the stream
+// must reopen the new file instead of tailing the dead handle forever.
+func TestConsoleStreamFollowsRotation(t *testing.T) {
+	d := newAPIDaemon(t)
+	id := d.createInstance(t, d.Admin, "")
+	logPath := filepath.Join(d.DataRoot, "instances", id, "server", "logs", "latest.log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("before\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rr := d.request(t, http.MethodPost, "/api/v1/ws-ticket", d.Admin, "", map[string]string{"scope": "console:" + id})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("console ticket: %d %s", rr.Code, rr.Body)
+	}
+	var tk ws.Ticket
+	if err := json.Unmarshal(rr.Body.Bytes(), &tk); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, d.wsURLFor("console:"+id), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"auth","ticket":"`+tk.Value+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, msg, err := c.Read(ctx); err != nil || !strings.Contains(string(msg), `"ready"`) {
+		t.Fatalf("ready frame = %s, %v", msg, err)
+	}
+
+	if err := os.Rename(logPath, logPath+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("after rotation\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		_, msg, err := c.Read(ctx)
+		if err != nil {
+			t.Fatalf("no line after rotation: %v", err)
+		}
+		if strings.Contains(string(msg), "after rotation") {
+			break
+		}
+	}
+}

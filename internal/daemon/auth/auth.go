@@ -37,6 +37,9 @@ type Authenticator struct {
 	// OnRevoke, when set, runs after a credential is revoked: derived
 	// credentials (hub tokens) are invalidated together with it.
 	OnRevoke func(credentialID string) error
+	// AgentTTL, when > 0, expires credentials minted by MintAgent after it
+	// (config agent_credential_ttl_days).
+	AgentTTL time.Duration
 }
 
 // HashToken is the only form a token takes at rest.
@@ -96,7 +99,12 @@ func (a *Authenticator) insertCredential(id, class, name string, allowBuild bool
 // caller (admin) decides the name and whether it may run project builds.
 func (a *Authenticator) MintAgent(name string, allowBuild bool) (string, error) {
 	id := "agent-" + name
-	token, err := a.insertCredential(id, "agent", name, allowBuild, nil)
+	var expiresAt *time.Time
+	if a.AgentTTL > 0 {
+		ts := time.Now().Add(a.AgentTTL)
+		expiresAt = &ts
+	}
+	token, err := a.insertCredential(id, "agent", name, allowBuild, expiresAt)
 	if err != nil {
 		return "", err
 	}
@@ -104,6 +112,30 @@ func (a *Authenticator) MintAgent(name string, allowBuild bool) (string, error) 
 		return "", err
 	}
 	return token, nil
+}
+
+// ListCredentials returns every credential's metadata (never the token).
+func (a *Authenticator) ListCredentials() ([]Credential, error) {
+	rows, err := a.db.Query(`SELECT id, class, name, allow_build, expires_at FROM credentials ORDER BY class, name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Credential{}
+	for rows.Next() {
+		var c Credential
+		var exp sql.NullString
+		if err := rows.Scan(&c.ID, &c.Class, &c.Name, &c.AllowBuild, &exp); err != nil {
+			return nil, err
+		}
+		if exp.Valid {
+			if ts, err := time.Parse(time.RFC3339Nano, exp.String); err == nil {
+				c.ExpiresAt = &ts
+			}
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 // Verify turns a bearer token into a Credential. Expired credentials fail.

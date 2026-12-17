@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -47,6 +48,10 @@ type fillBuildJSON struct {
 	} `json:"downloads"`
 }
 
+// maxFillMetadataBytes caps a Fill metadata response; a build list is far
+// smaller, so an over-limit body means a broken (or hostile) endpoint.
+const maxFillMetadataBytes = 16 << 20
+
 func (f *FillV3) get(ctx context.Context, path string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.BaseURL+path, nil)
 	if err != nil {
@@ -58,14 +63,9 @@ func (f *FillV3) get(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	var body []byte
-	buf := make([]byte, 32<<10)
-	for {
-		n, readErr := resp.Body.Read(buf)
-		body = append(body, buf[:n]...)
-		if readErr != nil {
-			break
-		}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFillMetadataBytes))
+	if err != nil {
+		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("PROVISIONING_FAILED: %s %s returned HTTP %d", f.Project, path, resp.StatusCode)

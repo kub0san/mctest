@@ -89,7 +89,7 @@ func runServerCLI(args []string, stdout io.Writer) error {
 		build := fs.String("build", "latest", "build id or latest")
 		channel := fs.String("channel", "", "release channel")
 		heap := fs.Int("heap", 0, "heap MB")
-		autostart := fs.Bool("autostart", false, "start after create")
+		autostart := fs.Bool("autostart", true, "start after create")
 		category := fs.String("category", "", "persistent|temporary")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err

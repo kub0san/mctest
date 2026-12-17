@@ -420,6 +420,12 @@ func (l *Lifecycle) Create(ctx context.Context, req CreateRequest) (Operation, e
 			return Operation{}, err
 		}
 	}
+	// The RECOVERED gate is not only a start gate: a create that autostarts
+	// launches directly, so it must be refused here too. There is no instance
+	// id yet, so only the recovery-wide checks apply.
+	if err := l.checkStartGate(""); err != nil {
+		return Operation{}, err
+	}
 
 	tx, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -774,6 +780,14 @@ func (l *Lifecycle) driveDestroyLocked(ctx context.Context, inst Instance, op Op
 		}
 		fallthrough
 	case CLEANUP, CLEANUP_FAILED, CREATED, PROVISIONING, FAILED:
+		// A failed stop leaves FAILED (or CLEANUP) with a live handle. Never
+		// delete a running server's files: stop it first, and abort on failure.
+		if _, ok := l.procs[inst.ID]; ok {
+			if err := l.stopTrackedProcess(ctx, inst.ID); err != nil {
+				_ = l.failStop(ctx, inst.ID, op, err)
+				return l.loadOp(ctx, op.ID)
+			}
+		}
 		return l.cleanupLocked(ctx, inst.ID, op)
 	default:
 		return Operation{}, auth.Coded("INVALID_STATE", "cannot destroy instance in state %s", inst.State)
@@ -834,6 +848,27 @@ func (l *Lifecycle) stopProcessLocked(ctx context.Context, inst Instance, op Ope
 		return err
 	}
 	return setOpState(ctx, l.db, op.ID, OpSucceeded, nil)
+}
+
+// watchProcess waits for a READY instance's process to exit and records the
+// crash. A STOPPING instance is left to the stop path, which owns the handle.
+func (l *Lifecycle) watchProcess(instanceID string, proc Process) {
+	if err := proc.WaitExit(-1); err != nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if cur, ok := l.procs[instanceID]; !ok || cur != proc {
+		return
+	}
+	ctx := context.Background()
+	inst, err := loadInstance(ctx, l.db, instanceID)
+	if err != nil || inst.State != READY {
+		return
+	}
+	delete(l.procs, instanceID)
+	proc.Close()
+	_ = l.transitionLocked(ctx, instanceID, READY, EvCrash)
 }
 
 func (l *Lifecycle) stopTrackedProcess(ctx context.Context, instanceID string) error {
@@ -1004,6 +1039,12 @@ func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Ope
 	// P1.5 has no readiness probe; a successful launch is treated as READY.
 	if err := l.transitionLocked(ctx, inst.ID, STARTING, EvReadinessOK); err != nil {
 		return Operation{}, err
+	}
+	// A READY server that later exits must not stay READY: this goroutine is
+	// the only production driver of EvCrash. Only a process that is really
+	// running is watched (WaitExit(0) reports a live process as an error).
+	if proc.WaitExit(0) != nil {
+		go l.watchProcess(inst.ID, proc)
 	}
 	l.recordStartupRun(ctx, inst.ID, startedAt, "ready")
 	if err := setOpState(ctx, l.db, op.ID, OpSucceeded, nil); err != nil {

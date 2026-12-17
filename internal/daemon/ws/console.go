@@ -89,13 +89,14 @@ func (h *ConsoleHandler) Serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	path := filepath.Join(inst.WorkingDir(h.DataRoot), "logs", "latest.log")
-	f, err := os.Open(path)
+	f, err := openLog(path)
 	if err != nil {
 		WriteJSON(ctx, conn.Conn, map[string]string{"type": "ready"})
 		conn.Close(websocket.StatusNormalClosure, "no console output yet")
 		return
 	}
-	defer f.Close()
+	defer func() { f.Close() }()
+	info, _ := f.Stat()
 
 	cursor, ok := ParseCursor(r.URL.Query().Get("cursor"))
 	if r.URL.Query().Get("cursor") == "" || !ok {
@@ -107,6 +108,7 @@ func (h *ConsoleHandler) Serve(w http.ResponseWriter, r *http.Request) {
 		conn.Close(websocket.StatusInternalError, "cannot read log")
 		return
 	}
+	offset := cursor
 	br := bufio.NewReaderSize(f, 64*1024)
 	if WriteJSON(ctx, conn.Conn, map[string]string{"type": "ready"}) != nil {
 		return
@@ -116,6 +118,7 @@ func (h *ConsoleHandler) Serve(w http.ResponseWriter, r *http.Request) {
 	truncated := false
 	for {
 		line, total, err := ReadBoundedLine(br, MaxLogLineBytes)
+		offset += total
 		switch {
 		case err == nil:
 			text := string(pending) + line
@@ -135,6 +138,20 @@ func (h *ConsoleHandler) Serve(w http.ResponseWriter, r *http.Request) {
 				if len(pending) > MaxLogLineBytes {
 					pending = pending[:MaxLogLineBytes]
 					truncated = true
+				}
+			}
+			// Follow rotation: latest.log is replaced (identity change) or
+			// truncated in place. Reopen from 0 instead of tailing a dead handle.
+			if st, statErr := os.Stat(path); statErr == nil &&
+				((info != nil && !os.SameFile(info, st)) || st.Size() < offset) {
+				if nf, openErr := openLog(path); openErr == nil {
+					f.Close()
+					f = nf
+					info = st
+					br = bufio.NewReaderSize(f, 64*1024)
+					offset = 0
+					pending, truncated = nil, false
+					continue
 				}
 			}
 			select {

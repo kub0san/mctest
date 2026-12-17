@@ -540,3 +540,123 @@ func TestStartAfterReassignGlobal(t *testing.T) {
 		t.Fatalf("start operation = %+v, want succeeded", op)
 	}
 }
+
+// TestCreateHonoursStartGate: after a RECOVERED startup the gate must refuse
+// creates too, not only starts - an autostart create launches directly.
+func TestCreateHonoursStartGate(t *testing.T) {
+	db, _ := newTestDB(t)
+	l := testLifecycle(t, db, LifecycleConfig{})
+	l.SetStartGate(func(string) error {
+		return auth.Coded("RECOVERY_UNCONFIRMED", "confirm the recovered state first")
+	})
+	_, err := l.Create(internalCtx(), CreateRequest{Autostart: false})
+	if auth.CodeOf(err) != "RECOVERY_UNCONFIRMED" {
+		t.Fatalf("create error = %v, want RECOVERY_UNCONFIRMED", err)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM instances`); n != 0 {
+		t.Fatalf("instances = %d, want 0 (refused before reserving)", n)
+	}
+}
+
+// gatedProcess is a live process until done is closed; WaitExit(0) reports it
+// running, WaitExit(-1) blocks for the real exit.
+type gatedProcess struct{ done chan struct{} }
+
+func (*gatedProcess) PID() uint32 { return 99 }
+func (p *gatedProcess) WaitExit(timeout time.Duration) error {
+	if timeout == 0 {
+		return errors.New("running")
+	}
+	<-p.done
+	return nil
+}
+func (*gatedProcess) KillJob() error { return nil }
+func (*gatedProcess) Close()        {}
+
+// TestReadyProcessExitMarksFailed: a READY server that crashes must not stay
+// READY; the wait goroutine is the production driver of EvCrash.
+func TestReadyProcessExitMarksFailed(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "inst-1", STOPPED, Temporary, "user", Immediate, dir)
+	proc := &gatedProcess{done: make(chan struct{})}
+	l := testLifecycle(t, db, LifecycleConfig{
+		StartProcess: func(context.Context, Instance) (Process, error) { return proc, nil },
+	})
+	ctx := internalCtx()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ports.AllocateTx(ctx, tx, "inst-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	op, err := l.Start(ctx, "inst-1")
+	if err != nil || op.State != OpSucceeded {
+		t.Fatalf("start = %+v, %v", op, err)
+	}
+	if got := instanceState(t, db, "inst-1"); got != READY {
+		t.Fatalf("state = %s, want READY", got)
+	}
+	close(proc.done)
+	deadline := time.Now().Add(5 * time.Second)
+	for instanceState(t, db, "inst-1") != FAILED {
+		if time.Now().After(deadline) {
+			t.Fatalf("state = %s, want FAILED after the process exited", instanceState(t, db, "inst-1"))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestDestroyFailedWithLiveProcessDoesNotDelete: FAILED with a tracked handle
+// means the process may still run; destroy must stop it first and never delete
+// its files on a failed stop.
+func TestDestroyFailedWithLiveProcessDoesNotDelete(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	world := filepath.Join(dir, "server", "world", "level.dat")
+	if err := os.MkdirAll(filepath.Dir(world), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(world, []byte("world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "inst-1", FAILED, Temporary, "user", Immediate, dir)
+	l := testLifecycle(t, db, LifecycleConfig{
+		StopProcess: func(context.Context, Process, time.Duration) error {
+			return errors.New("stop failed")
+		},
+	})
+	ctx := internalCtx()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ports.AllocateTx(ctx, tx, "inst-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	l.procs["inst-1"] = &fakeProcess{}
+
+	op, err := l.Destroy(ctx, "inst-1")
+	if err != nil {
+		t.Fatalf("destroy transport error: %v", err)
+	}
+	if op.State != OpFailed {
+		t.Fatalf("operation = %+v, want failed", op)
+	}
+	if _, err := os.Stat(world); err != nil {
+		t.Fatalf("destroy deleted a live server's files: %v", err)
+	}
+	if _, ok := l.procs["inst-1"]; !ok {
+		t.Fatal("the process handle was dropped even though stopping failed")
+	}
+}

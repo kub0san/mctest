@@ -44,7 +44,12 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func (h *AuthAPI) listCredentials(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
-	writeJSON(w, http.StatusOK, map[string]any{"credentials": []string{}})
+	list, err := h.Auth.ListCredentials()
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"credentials": list})
 }
 
 func (h *AuthAPI) createAgent(w http.ResponseWriter, r *http.Request, _ auth.Principal) {

@@ -108,7 +108,7 @@ func TestCLIServerCommands(t *testing.T) {
 	d := newCLIDaemon(t)
 	base := []string{"--server", d.URL, "--token", d.Token}
 
-	out := d.run(t, append([]string{"server", "create", "--software", "paper", "--version", "26.3"}, base...)...)
+	out := d.run(t, append([]string{"server", "create", "--software", "paper", "--version", "26.3", "--autostart=false"}, base...)...)
 	if !strings.Contains(out, "operation") || !strings.Contains(out, "instance") {
 		t.Fatalf("create output = %q", out)
 	}

@@ -20,6 +20,9 @@ func (h *RecoveryAPI) RegisterRoutes(mux *http.ServeMux) {
 }
 
 func (h *RecoveryAPI) get(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireAdmin(w, r); !ok {
+		return
+	}
 	writeJSON(w, http.StatusOK, h.Recovery.Status())
 }
 

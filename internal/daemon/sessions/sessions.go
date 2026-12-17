@@ -83,6 +83,30 @@ func (m *SessionManager) Close(id string) error {
 	return err
 }
 
+// Get returns the session row as recorded, including closed or expired ones:
+// callers that enforce ownership (touch/close) must see the row even after its
+// lease ended.
+func (m *SessionManager) Get(id string) (Session, error) {
+	var s Session
+	var lease string
+	var closed sql.NullString
+	err := m.db.QueryRow(`SELECT id, credential_id, COALESCE(external_id,''), owner, lease_expires_at, closed_at
+		FROM sessions WHERE id = ?`, id).Scan(&s.ID, &s.CredentialID, &s.ExternalID, &s.Owner, &lease, &closed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Session{}, auth.Coded("NOT_FOUND", "unknown session")
+	}
+	if err != nil {
+		return Session{}, err
+	}
+	s.LeaseExpiresAt, _ = time.Parse(tsFormat, lease)
+	if closed.Valid {
+		if ts, err := time.Parse(tsFormat, closed.String); err == nil {
+			s.ClosedAt = &ts
+		}
+	}
+	return s, nil
+}
+
 // Validate returns an open, unexpired session or an error.
 func (m *SessionManager) Validate(id string) (Session, error) {
 	var s Session

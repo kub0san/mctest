@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"mctest/internal/daemon/auth"
+	"mctest/internal/fsutil"
 	"mctest/internal/instance"
 )
 
@@ -65,9 +66,18 @@ func (h *FilesAPI) resolve(r *http.Request) (instance.Instance, string, string, 
 		return inst, root, "", auth.Coded("PATH_ESCAPE", "path %q escapes the instance server root", rel)
 	}
 	// Re-check after resolving links: a junction inside the root must not
-	// redirect a read outside it.
-	if resolved, err := filepath.EvalSymlinks(target); err == nil {
-		if realRoot, err := filepath.EvalSymlinks(root); err == nil && !inside(realRoot, resolved) {
+	// redirect a read outside it. Canonical resolution is reparse-aware; any
+	// failure refuses the request (fail closed), never skips the check.
+	realRoot, err := fsutil.CanonicalPath(root)
+	if err != nil {
+		return inst, root, "", auth.Coded("PATH_ESCAPE", "cannot resolve the instance server root: %v", err)
+	}
+	realTarget, err := fsutil.CanonicalPath(target)
+	if err != nil {
+		return inst, root, "", auth.Coded("PATH_ESCAPE", "cannot resolve %q: %v", rel, err)
+	}
+	if !strings.EqualFold(filepath.Clean(realRoot), filepath.Clean(realTarget)) {
+		if err := fsutil.CheckContained(realRoot, realTarget); err != nil {
 			return inst, root, "", auth.Coded("PATH_ESCAPE", "path %q resolves outside the instance server root", rel)
 		}
 	}
