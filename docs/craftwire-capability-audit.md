@@ -4,7 +4,7 @@ Authority boundary evidence for P4 (§12.2, R16/R21). Craftwire owns bots, GUI,
 eval, scenarios and diagnostics; mctest owns lifecycle, ports, quota, deploy and
 baselines. This audit classifies every Craftwire tool group by effect and states
 how far a *hub token* can restrict it. Where 0.11.2 does not restrict a group,
-that is a residual gap, not an assumption.
+that is a residual gap, not an assumption. Historical reference: the legacy instance name quoted later is pre-mctest probe evidence, kept immutable.
 
 Evidence date: 2026-12-16. Source: the shipped `craftwire@0.11.2` npm package
 (`dist/tool-policy.js`, `dist/http/*.js`, `dist/team/tokens.js`,

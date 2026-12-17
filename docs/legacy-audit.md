@@ -1,5 +1,7 @@
 # Legacy audit: `global-test-server-26.3`
 
+> **Historical record:** pre-mctest audit of the retired server folder. Old paths and script names below are historical references, not active configuration.
+
 **Date:** 2026-12-16 · **Scope:** design §19 parity rows, re-verified against the live folder.
 **Sources of truth:** `TestServer.ps1` + `logs\latest.log`; the Dec-07 docs (`README.md`, `GLOBAL_TEST_SERVER.md`) are stale hints only.
 

@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-17 · **Repo:** `C:\Tools\mctest` (`master`) · **Owner:** `internal/daemon/migration/bridge.go` (`ChatBridge`)
 
-The chat bridge tails the Paper log and appends one player's chat lines to `qcart-inbox.jsonl`. It currently lives under the old server folder (`...\global-test-server-26.3\tools\qcart-chat-bridge`); its canonical home is `C:\Projects\chat-bridge` (`launch.ps1`, A8). The cutover switches it exactly once and proves it still works before the old folder is deleted.
+The chat bridge tails the Paper log and appends one player's chat lines to `qcart-inbox.jsonl`. It currently lives under the legacy server folder's bridge tools directory; its canonical home is `C:\Projects\chat-bridge` (`launch.ps1`, A8). The cutover switches it exactly once and proves it still works before the old folder is deleted.
 
 ## What a switch does
 

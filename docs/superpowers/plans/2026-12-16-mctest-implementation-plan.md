@@ -1,5 +1,7 @@
 ﻿# mctest Implementation Plan
 
+> **Historical paths:** task text quotes the pre-mctest server paths on purpose. They are historical references, not active configuration.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 >
 > **Revision:** plan revision 2, 2026-12-16. Revised against design **revision 3** and the external review guide. All C1â€“C7 and H1â€“H23 findings are addressed and Â§4 inconsistencies 1â€“18 are fixed; see **Revision summary**. A3 stands (immediate deletion after the final smoke) and is not re-litigated.

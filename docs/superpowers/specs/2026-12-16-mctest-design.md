@@ -3,6 +3,8 @@
 **Status:** design for approval, **revision 4** (no code yet; approver decisions and builder checks integrated; three external spec reviews addressed) · **Date:** 2026-12-16 · **Working title:** mctest (display name TBD)
 **Source repo:** `C:\Tools\mctest` · **Replaces:** `C:\Tools\global-test-server-26.3` (11.5 GB) and the `TestServer.ps1` launcher family.
 
+> **Historical paths:** this design records the pre-mctest setup. Old server paths and launcher names in it are historical references, not active configuration.
+
 ### Revision 2 (2026-12-16)
 
 Addresses an external spec review. Locked approver decisions: **A3 STANDS** (the old folder is deleted immediately after the final smoke; the reviewer's quarantine proposal was considered and **REJECTED** by the approver, do not re-litigate it, §18/§23); **trusted local projects** (registered Gradle builds are explicit trusted host-code execution, no sandbox claim; admin credentials may build, agent credentials need a per-credential `allow_build` flag, default false; Docker isolation stays P8+).
