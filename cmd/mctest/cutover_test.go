@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -17,8 +18,8 @@ import (
 	"mctest/internal/store"
 )
 
-// The fakes below stand in for the process/world side: the test never boots a
-// server, touches the legacy process or deletes a folder.
+// The fakes below stand in for the process/world side: the tests never boot a
+// server, touch the legacy process or delete a folder.
 
 type cutoverFakeLifecycle struct {
 	inst    instance.Instance
@@ -48,16 +49,32 @@ func (f *cutoverFakeLifecycle) Stop(ctx context.Context, id string) (instance.Op
 	return instance.Operation{ID: "op-stop", State: instance.OpSucceeded}, nil
 }
 
-type cutoverFakeOldServer struct{ running bool }
+type cutoverFakeOldServer struct {
+	running bool
+	stops   int
+	starts  int
+}
 
 func (f *cutoverFakeOldServer) Running(ctx context.Context) (bool, error)  { return f.running, nil }
 func (f *cutoverFakeOldServer) PortFree(ctx context.Context) (bool, error) { return !f.running, nil }
-func (f *cutoverFakeOldServer) Stop(ctx context.Context) error             { f.running = false; return nil }
-func (f *cutoverFakeOldServer) Start(ctx context.Context) error            { f.running = true; return nil }
+func (f *cutoverFakeOldServer) Stop(ctx context.Context) error {
+	f.stops++
+	f.running = false
+	return nil
+}
+func (f *cutoverFakeOldServer) Start(ctx context.Context) error {
+	f.starts++
+	f.running = true
+	return nil
+}
 
-type cutoverFakeBaselines struct{ captured map[string]baseline.Baseline }
+type cutoverFakeBaselines struct {
+	captured map[string]baseline.Baseline
+	profiles []baseline.CaptureProfile
+}
 
 func (f *cutoverFakeBaselines) CaptureExternalStopped(root string, p baseline.CaptureProfile) (baseline.BaselineID, error) {
+	f.profiles = append(f.profiles, p)
 	if f.captured == nil {
 		f.captured = map[string]baseline.Baseline{}
 	}
@@ -133,17 +150,31 @@ func (f *cutoverFakeDeleter) DeleteOld(ctx context.Context, root string) error {
 	return nil
 }
 
-// TestCutoverDryRunCLI drives the real cutover command wiring with the
-// process/world side faked: the plan lists S0..S10, the saga reaches the S10
-// gate, deletion never runs, and the rehearsal is rolled back.
-func TestCutoverDryRunCLI(t *testing.T) {
+// cutoverTestEnv is the real cutover command over a temp data root with the
+// process/world side faked.
+type cutoverTestEnv struct {
+	env       cutoverEnv
+	db        *sql.DB
+	out       *strings.Builder
+	lc        *cutoverFakeLifecycle
+	old       *cutoverFakeOldServer
+	configs   *cutoverFakeConfigs
+	smoke     *cutoverFakeSmoke
+	bridge    *cutoverFakeBridge
+	deleter   *cutoverFakeDeleter
+	baselines *cutoverFakeBaselines
+	inst      instance.Instance
+}
+
+func newCutoverTestEnv(t *testing.T) *cutoverTestEnv {
+	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	t.Cleanup(func() { st.Close() })
 	db := st.DB()
 	dataRoot := filepath.Join(dir, "data")
 	oldRoot := filepath.Join(dir, "old-server")
@@ -188,50 +219,74 @@ func TestCutoverDryRunCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	lifecycle := &cutoverFakeLifecycle{inst: inst}
-	oldServer := &cutoverFakeOldServer{running: true}
-	configs := &cutoverFakeConfigs{}
-	smoke := &cutoverFakeSmoke{}
-	bridge := &cutoverFakeBridge{}
-	deleter := &cutoverFakeDeleter{}
-
-	var out strings.Builder
-	env := cutoverEnv{
-		root: dataRoot, cfg: config.Default(), st: st, ports: ports, oldDir: oldRoot, stdout: &out,
+	e := &cutoverTestEnv{
+		db:        db,
+		out:       &strings.Builder{},
+		lc:        &cutoverFakeLifecycle{inst: inst},
+		old:       &cutoverFakeOldServer{running: true},
+		configs:   &cutoverFakeConfigs{},
+		smoke:     &cutoverFakeSmoke{},
+		bridge:    &cutoverFakeBridge{},
+		deleter:   &cutoverFakeDeleter{},
+		baselines: &cutoverFakeBaselines{},
+		inst:      inst,
+	}
+	e.env = cutoverEnv{
+		root: dataRoot, cfg: config.Default(), st: st, ports: ports, oldDir: oldRoot, stdout: e.out,
 		wiring: &cutoverWiring{
-			lifecycle: lifecycle,
-			oldServer: oldServer,
-			bridge:    bridge,
-			configs:   configs,
-			smoke:     smoke,
-			deleter:   deleter,
-			baselines: &cutoverFakeBaselines{},
+			lifecycle: e.lc,
+			oldServer: e.old,
+			bridge:    e.bridge,
+			configs:   e.configs,
+			smoke:     e.smoke,
+			deleter:   e.deleter,
+			baselines: e.baselines,
 		},
 	}
-	if err := runCutover(ctx, env, cutoverOptions{dryRun: true, instanceID: "i-new", gatesOK: true}); err != nil {
-		t.Fatalf("cutover dry run: %v\noutput:\n%s", err, out.String())
+	return e
+}
+
+func (e *cutoverTestEnv) run(t *testing.T, opts cutoverOptions) error {
+	t.Helper()
+	return runCutover(context.Background(), e.env, opts)
+}
+
+func (e *cutoverTestEnv) sagaState(t *testing.T) string {
+	t.Helper()
+	var state string
+	if err := e.db.QueryRow(`SELECT state FROM migration_saga ORDER BY rowid DESC LIMIT 1`).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+// TestCutoverDryRunCLI drives the real cutover command wiring with the
+// process/world side faked: the plan lists S0..S10, the saga reaches the S10
+// gate, deletion never runs, and the rehearsal is rolled back.
+func TestCutoverDryRunCLI(t *testing.T) {
+	e := newCutoverTestEnv(t)
+	// A dry run never stops the legacy server, so it must already be stopped.
+	e.old.running = false
+	if err := e.run(t, cutoverOptions{dryRun: true, instanceID: "i-new", gatesOK: true}); err != nil {
+		t.Fatalf("cutover dry run: %v\noutput:\n%s", err, e.out.String())
 	}
 
 	for _, step := range []string{"S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10"} {
-		if !strings.Contains(out.String(), fmt.Sprintf("%-3s", step)) {
-			t.Errorf("the printed plan does not list %s:\n%s", step, out.String())
+		if !strings.Contains(e.out.String(), fmt.Sprintf("%-3s", step)) {
+			t.Errorf("the printed plan does not list %s:\n%s", step, e.out.String())
 		}
 	}
-	if len(deleter.roots) != 0 {
-		t.Fatalf("dry run deleted %v", deleter.roots)
+	if len(e.deleter.roots) != 0 {
+		t.Fatalf("dry run deleted %v", e.deleter.roots)
 	}
-	if smoke.calls != 1 || configs.applied == 0 || configs.verified == 0 || bridge.switches != 1 {
+	if e.smoke.calls != 1 || e.configs.applied == 0 || e.configs.verified == 0 || e.bridge.switches != 1 {
 		t.Fatalf("dry run did not reach S9: smoke=%d applied=%d verified=%d bridge=%d",
-			smoke.calls, configs.applied, configs.verified, bridge.switches)
+			e.smoke.calls, e.configs.applied, e.configs.verified, e.bridge.switches)
 	}
-	if !strings.Contains(out.String(), "deletion skipped") {
-		t.Fatalf("output does not report the skipped deletion:\n%s", out.String())
+	if !strings.Contains(e.out.String(), "deletion skipped") {
+		t.Fatalf("output does not report the skipped deletion:\n%s", e.out.String())
 	}
-	var state string
-	if err := db.QueryRow(`SELECT state FROM migration_saga ORDER BY rowid DESC LIMIT 1`).Scan(&state); err != nil {
-		t.Fatal(err)
-	}
-	if state != "rolled_back" {
+	if state := e.sagaState(t); state != "rolled_back" {
 		t.Fatalf("saga state = %s, want rolled_back after the rehearsal", state)
 	}
 }
@@ -239,33 +294,217 @@ func TestCutoverDryRunCLI(t *testing.T) {
 // TestCutoverRefusesStoppedOldServer: a new cutover needs the legacy server
 // running; only a resume may continue without it.
 func TestCutoverRefusesStoppedOldServer(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	ports, err := instance.NewPorts(8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldServer := &cutoverFakeOldServer{running: false}
-	var out strings.Builder
-	env := cutoverEnv{
-		root: dir, cfg: config.Default(), st: st, ports: ports, oldDir: filepath.Join(dir, "old"), stdout: &out,
-		wiring: &cutoverWiring{
-			lifecycle: &cutoverFakeLifecycle{},
-			oldServer: oldServer,
-			bridge:    &cutoverFakeBridge{},
-			configs:   &cutoverFakeConfigs{},
-			smoke:     &cutoverFakeSmoke{},
-			deleter:   &cutoverFakeDeleter{},
-			baselines: &cutoverFakeBaselines{},
-		},
-	}
-	err = runCutover(ctx, env, cutoverOptions{dryRun: true, gatesOK: true})
+	e := newCutoverTestEnv(t)
+	e.old.running = false
+	err := e.run(t, cutoverOptions{gatesOK: true})
 	if err == nil || !strings.Contains(err.Error(), "not running") {
 		t.Fatalf("error = %v, want a refusal for the stopped old server", err)
+	}
+}
+
+// TestDryRunRefusesRunningOldServer (I4): a dry run cannot stop the real
+// server, so it refuses instead of pretending the capture is safe.
+func TestDryRunRefusesRunningOldServer(t *testing.T) {
+	e := newCutoverTestEnv(t)
+	err := e.run(t, cutoverOptions{dryRun: true, gatesOK: true})
+	if err == nil || !strings.Contains(err.Error(), "stop it first") {
+		t.Fatalf("error = %v, want a dry-run refusal while the old server runs", err)
+	}
+}
+
+// TestDryRunWithConfirmNeverDeletes (I6): --confirm cannot make a dry run
+// delete or commit the deletion.
+func TestDryRunWithConfirmNeverDeletes(t *testing.T) {
+	e := newCutoverTestEnv(t)
+	e.old.running = false
+	if err := e.run(t, cutoverOptions{dryRun: true, confirm: true, instanceID: "i-new", gatesOK: true}); err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	if len(e.deleter.roots) != 0 {
+		t.Fatalf("dry run with --confirm deleted %v", e.deleter.roots)
+	}
+	var committed sql.NullString
+	if err := e.db.QueryRow(`SELECT delete_committed_at FROM migration_saga ORDER BY rowid DESC LIMIT 1`).Scan(&committed); err != nil {
+		t.Fatal(err)
+	}
+	if committed.Valid && committed.String != "" {
+		t.Fatal("dry run recorded the irreversible deletion boundary")
+	}
+}
+
+// TestDryRunRefusesRealRollback (I7): a dry run cannot reverse a real cutover.
+func TestDryRunRefusesRealRollback(t *testing.T) {
+	e := newCutoverTestEnv(t)
+	for _, opts := range []cutoverOptions{
+		{dryRun: true, rollback: true},
+		{dryRun: true, decide: "rollback"},
+	} {
+		err := e.run(t, opts)
+		if err == nil || !strings.Contains(err.Error(), "cannot roll back") {
+			t.Fatalf("opts %+v: error = %v, want a refusal", opts, err)
+		}
+	}
+}
+
+// TestResumeConfirmAfterS10GateDeletes (I1/I2): the gate persists an
+// awaiting_decision row; --resume --confirm resolves it and deletes, and the
+// printed recovery names that working command.
+func TestResumeConfirmAfterS10GateDeletes(t *testing.T) {
+	ctx := context.Background()
+	e := newCutoverTestEnv(t)
+	err := e.run(t, cutoverOptions{instanceID: "i-new", gatesOK: true})
+	if !errors.Is(err, migration.ErrConfirmRequired) {
+		t.Fatalf("run error = %v, want ErrConfirmRequired", err)
+	}
+	if len(e.deleter.roots) != 0 {
+		t.Fatal("deleted before confirmation")
+	}
+	if !strings.Contains(e.out.String(), "--decide forward --confirm") {
+		t.Fatalf("recovery output does not name the working command:\n%s", e.out.String())
+	}
+	if err := e.run(t, cutoverOptions{resume: true, confirm: true}); err != nil {
+		t.Fatalf("resume --confirm: %v\noutput:\n%s", err, e.out.String())
+	}
+	if len(e.deleter.roots) != 1 {
+		t.Fatalf("deleted roots = %v, want exactly one after --resume --confirm", e.deleter.roots)
+	}
+
+	// I2: a finished saga has nothing to resume; the message must say so.
+	s, err := e.env.buildSaga(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	reportCutoverFailure(ctx, s, &out, migration.ErrIrreversible)
+	if strings.Contains(out.String(), "--resume") {
+		t.Fatalf("a done saga must not be told to --resume:\n%s", out.String())
+	}
+
+	// I2: an awaiting row after the boundary is resumed forward, not rolled back.
+	if _, err := e.db.Exec(`UPDATE migration_saga SET state='awaiting_decision', pending_step='S10', delete_started_at='2026-01-01T00:00:00.000Z'`); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	reportCutoverFailure(ctx, s, &out, migration.ErrIrreversible)
+	if !strings.Contains(out.String(), "--decide forward") {
+		t.Fatalf("an awaiting saga must be told to resume forward:\n%s", out.String())
+	}
+}
+
+// TestDecideRollbackRefusedAfterDeleteStarted (I2): the rollback decision is
+// refused before it is persisted, so the operator cannot loop.
+func TestDecideRollbackRefusedAfterDeleteStarted(t *testing.T) {
+	e := newCutoverTestEnv(t)
+	if _, err := e.db.Exec(`INSERT INTO migration_saga(id, state, pending_step, direction, gates_ok, confirm_delete, old_root, new_instance_id, decisions_json, delete_started_at)
+		VALUES ('s1','awaiting_decision','S10','forward',1,1,?,'i-new','{}','2026-01-01T00:00:00.000Z')`, e.env.oldDir); err != nil {
+		t.Fatal(err)
+	}
+	s, err := e.env.buildSaga(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Decide(context.Background(), migration.Decision{ResumeForward: false}); !errors.Is(err, migration.ErrIrreversible) {
+		t.Fatalf("decide error = %v, want ErrIrreversible", err)
+	}
+	var decisions string
+	if err := e.db.QueryRow(`SELECT decisions_json FROM migration_saga WHERE id='s1'`).Scan(&decisions); err != nil {
+		t.Fatal(err)
+	}
+	if decisions != "{}" {
+		t.Fatalf("decisions = %s, want the rollback decision refused before persisting", decisions)
+	}
+}
+
+// TestCutoverSagaCaptureProfile (I3): the migration capture carries the
+// configured identity allowlist.
+func TestCutoverSagaCaptureProfile(t *testing.T) {
+	e := newCutoverTestEnv(t)
+	e.old.running = false
+	e.env.cfg.AllowedPlayerIdentities = []string{"qcart", "AgentView"}
+	if err := e.run(t, cutoverOptions{dryRun: true, instanceID: "i-new", gatesOK: true}); err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	if len(e.baselines.profiles) == 0 {
+		t.Fatal("no capture ran")
+	}
+	var names []string
+	for _, id := range e.baselines.profiles[0].Allowed {
+		names = append(names, id.Name)
+	}
+	if strings.Join(names, ",") != "qcart,AgentView" {
+		t.Fatalf("capture allowlist = %v, want [qcart AgentView]", names)
+	}
+}
+
+// TestDryOldServerNeverTouchesTheProcess (I5): the dry wrapper simulates the
+// stop and never restarts the real server.
+func TestDryOldServerNeverTouchesTheProcess(t *testing.T) {
+	ctx := context.Background()
+	inner := &cutoverFakeOldServer{running: true}
+	var out strings.Builder
+	d := &dryOldServer{inner: inner, out: &out}
+	if err := d.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if inner.stops != 0 {
+		t.Fatal("dry stop touched the real server")
+	}
+	if running, _ := d.Running(ctx); running {
+		t.Fatal("the dry stop was not simulated")
+	}
+	if err := d.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if inner.starts != 0 {
+		t.Fatal("dry start restarted the real server")
+	}
+}
+
+// TestDryDeleterRemovesNothing (I6): the dry deleter only reports.
+func TestDryDeleterRemovesNothing(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "old-server")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	d := &dryDeleter{out: &out}
+	if err := d.DeleteOld(context.Background(), target); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatal("the dry deleter removed the folder")
+	}
+	if !strings.Contains(out.String(), target) {
+		t.Fatalf("output does not report the target:\n%s", out.String())
+	}
+}
+
+// TestPatchYAML (I6): the key is patched in its own section only and every
+// other line is preserved; a missing file is created with the value.
+func TestPatchYAML(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yml")
+	body := "server:\n  host: 127.0.0.1\n  port: 1111\ntools:\n  port: 2222\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := patchYAML(path, "server", "port", "3333"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := readYAMLValue(path, "server", "port"); got != "3333" {
+		t.Fatalf("server.port = %q, want 3333", got)
+	}
+	if got, _ := readYAMLValue(path, "tools", "port"); got != "2222" {
+		t.Fatalf("tools.port = %q, want the untouched 2222", got)
+	}
+	if got, _ := readYAMLValue(path, "server", "host"); got != "127.0.0.1" {
+		t.Fatalf("server.host = %q, want it preserved", got)
+	}
+
+	missing := filepath.Join(t.TempDir(), "sub", "config.yml")
+	if err := patchYAML(missing, "websocket", "port", "25575"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readYAMLValue(missing, "websocket", "port"); err != nil || got != "25575" {
+		t.Fatalf("created file value = %q, %v", got, err)
 	}
 }

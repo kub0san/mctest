@@ -193,7 +193,9 @@ func (s *Saga) Decide(ctx context.Context, d Decision) error {
 	if r.PendingStep == "" {
 		return errors.New("migration: no decision is pending")
 	}
-	if r.DeleteCommittedAt != "" && !d.ResumeForward {
+	// The decision is refused BEFORE it is persisted: a rollback choice after
+	// the deletion boundary would only loop the operator back to this error.
+	if (r.DeleteStartedAt != "" || r.DeleteCommittedAt != "") && !d.ResumeForward {
 		return ErrIrreversible
 	}
 	r.Decisions[r.PendingStep] = d

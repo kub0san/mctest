@@ -170,6 +170,31 @@ func (s *Saga) HasActive(ctx context.Context) (bool, error) {
 	return n > 0, err
 }
 
+// PendingDecision reports the step waiting for an operator decision, if any.
+func (s *Saga) PendingDecision(ctx context.Context) (Step, bool, error) {
+	r, err := s.activeRow(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	if r.State != sagaAwaiting || r.PendingStep == "" {
+		return "", false, nil
+	}
+	return r.PendingStep, true, nil
+}
+
+// LatestStatus describes the newest saga (any state) for operator messages.
+// An empty state means there is no saga at all.
+func (s *Saga) LatestStatus(ctx context.Context) (state string, pending Step, err error) {
+	r, err := s.latestRow(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	return r.State, r.PendingStep, nil
+}
+
 // SetConfirmDelete records or clears --confirm on the active saga (A3:
 // consumed up front, re-checked at S10). The flag only ever comes from the
 // operator's CLI; a dry run clears it so S10 can never run for real.

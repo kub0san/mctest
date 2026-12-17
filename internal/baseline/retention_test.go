@@ -324,3 +324,24 @@ func TestRetentionPurgeModes(t *testing.T) {
 		}
 	})
 }
+
+// TestDiscardRemovesRowAndFilesIdempotently: the saga's rollback may repeat a
+// Discard after a crash, so a gone baseline is a no-op, never a wedge.
+func TestDiscardRemovesRowAndFilesIdempotently(t *testing.T) {
+	ctx := context.Background()
+	b, db := newBaselineStore(t)
+	seedRetentionBaseline(t, b, db, "bl1", time.Now(), "", 10)
+
+	if err := b.Discard(ctx, "bl1"); err != nil {
+		t.Fatal(err)
+	}
+	if baselineExists(t, db, "bl1") {
+		t.Fatal("the baseline row survived Discard")
+	}
+	if _, err := os.Stat(filepath.Join(b.Root, "bl1")); !os.IsNotExist(err) {
+		t.Fatalf("the baseline files survived Discard: %v", err)
+	}
+	if err := b.Discard(ctx, "bl1"); err != nil {
+		t.Fatalf("the second Discard must be a no-op: %v", err)
+	}
+}

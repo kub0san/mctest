@@ -77,6 +77,11 @@ var cutoverPlan = []struct{ Step, What string }{
 
 // runCutover drives `mctest migrate cutover`.
 func runCutover(ctx context.Context, env cutoverEnv, opts cutoverOptions) error {
+	// A dry run cannot reverse a real cutover (it would stop the new global,
+	// reverse slot 0 and discard a real baseline), so the combination is refused.
+	if opts.dryRun && (opts.rollback || opts.decide == "rollback") {
+		return errors.New("migrate cutover: --dry-run cannot roll back for real; drop --dry-run to reverse the cutover")
+	}
 	s, err := env.buildSaga(opts.dryRun)
 	if err != nil {
 		return err
@@ -87,12 +92,12 @@ func runCutover(ctx context.Context, env cutoverEnv, opts cutoverOptions) error 
 	}
 
 	if opts.dryRun {
-		fmt.Fprintln(env.stdout, "cutover plan (dry run; S1 stop and S10 deletion are simulated):")
+		fmt.Fprintln(env.stdout, "cutover plan (dry run; S1 is a no-op and S10 deletion is skipped):")
 		for _, p := range cutoverPlan {
 			note := ""
 			switch p.Step {
 			case "S1":
-				note = "  [simulated]"
+				note = "  [skipped: the old server must already be stopped]"
 			case "S10":
 				note = "  [skipped]"
 			}
@@ -115,7 +120,13 @@ func runCutover(ctx context.Context, env cutoverEnv, opts cutoverOptions) error 
 		if err != nil {
 			return err
 		}
-		if !running {
+		if opts.dryRun {
+			// A dry run never stops the real server, and the S2 capture refuses
+			// a running one: require it stopped instead of pretending.
+			if running {
+				return fmt.Errorf("migrate cutover: --dry-run never stops the old server (%d is in use); stop it first and retry", legacyGlobalPort)
+			}
+		} else if !running {
 			return fmt.Errorf("migrate cutover: the old server on %d is not running; start it first (or resume the existing saga with --resume)", legacyGlobalPort)
 		}
 	}
@@ -149,6 +160,16 @@ func runCutover(ctx context.Context, env cutoverEnv, opts cutoverOptions) error 
 		if opts.confirm && !opts.dryRun {
 			if err := s.SetConfirmDelete(ctx, true); err != nil {
 				return err
+			}
+			// The S10 gate parks the saga awaiting a decision, so a bare Resume
+			// would return NeedsDecisionError before re-running S10. --confirm
+			// is an explicit forward decision: persist it.
+			if step, pending, err := s.PendingDecision(ctx); err != nil {
+				return err
+			} else if pending {
+				if err := s.Decide(ctx, migration.Decision{ResumeForward: true, Reason: "--confirm at " + string(step)}); err != nil {
+					return err
+				}
 			}
 		}
 		err = s.Resume(ctx)
@@ -186,20 +207,30 @@ func runCutover(ctx context.Context, env cutoverEnv, opts cutoverOptions) error 
 		return nil
 	}
 	if err != nil {
-		reportCutoverFailure(env.stdout, err)
+		reportCutoverFailure(ctx, s, env.stdout, err)
 	}
 	return err
 }
 
 // reportCutoverFailure prints the persisted options and the exact commands.
-func reportCutoverFailure(out io.Writer, err error) {
+// The commands depend on the row's state: a done saga has nothing to resume,
+// and an awaiting one needs a decision rather than a bare resume.
+func reportCutoverFailure(ctx context.Context, s *migration.Saga, out io.Writer, err error) {
 	switch {
 	case errors.Is(err, migration.ErrIrreversible):
-		fmt.Fprintln(out, "the irreversible deletion boundary has passed: resume forward only")
-		fmt.Fprintln(out, "  resume: mctest migrate cutover --resume")
+		state, pending, _ := s.LatestStatus(ctx)
+		fmt.Fprintln(out, "the irreversible deletion boundary has passed: forward only, rollback is refused")
+		switch {
+		case state == "awaiting_decision" && pending != "":
+			fmt.Fprintln(out, "  resume forward: mctest migrate cutover --decide forward")
+		case state == "running" || state == "awaiting_decision":
+			fmt.Fprintln(out, "  resume: mctest migrate cutover --resume")
+		default:
+			fmt.Fprintf(out, "  the cutover is %s; nothing to resume\n", state)
+		}
 	case errors.Is(err, migration.ErrConfirmRequired):
 		fmt.Fprintln(out, "the cutover reached the deletion gate (S10) and stopped; its state is persisted:")
-		fmt.Fprintln(out, "  delete the old folder: mctest migrate cutover --resume --confirm")
+		fmt.Fprintln(out, "  delete the old folder: mctest migrate cutover --decide forward --confirm")
 		fmt.Fprintln(out, "  roll back:             mctest migrate cutover --rollback")
 	default:
 		var nd *migration.NeedsDecisionError
@@ -220,17 +251,19 @@ func (env cutoverEnv) buildSaga(dryRun bool) (*migration.Saga, error) {
 	if w.lifecycle == nil {
 		w.lifecycle = env.lc
 	}
+	// One profile for both the capture service and the saga: the saga passes
+	// this argument to CaptureExternalStopped (it only adds the owner).
+	profile := baseline.CaptureProfile{}
+	for _, name := range env.cfg.AllowedPlayerIdentities {
+		profile.Allowed = append(profile.Allowed, baseline.Identity{Name: name})
+	}
 	if w.baselines == nil {
-		identities := make([]baseline.Identity, 0, len(env.cfg.AllowedPlayerIdentities))
-		for _, name := range env.cfg.AllowedPlayerIdentities {
-			identities = append(identities, baseline.Identity{Name: name})
-		}
 		w.baselines = &baseline.Baselines{
 			DB:       env.st.DB(),
 			Root:     filepath.Join(env.root, "baselines"),
 			DataRoot: env.root,
 			CacheDir: filepath.Join(env.root, "artifacts"),
-			Profile:  baseline.CaptureProfile{Allowed: identities},
+			Profile:  profile,
 		}
 	}
 	if w.oldServer == nil {
@@ -270,7 +303,7 @@ func (env cutoverEnv) buildSaga(dryRun bool) (*migration.Saga, error) {
 		Deleter:   w.deleter,
 		OldRoot:   env.oldDir,
 		DataRoot:  env.root,
-		Profile:   baseline.CaptureProfile{},
+		Profile:   profile,
 	}), nil
 }
 
@@ -392,8 +425,11 @@ func (d *dryOldServer) Stop(ctx context.Context) error {
 }
 
 func (d *dryOldServer) Start(ctx context.Context) error {
+	// Never restart the live legacy server from a dry run: it was already
+	// stopped when the dry run began, and leaving it stopped is the safe state.
 	d.stopped = false
-	return d.inner.Start(ctx)
+	fmt.Fprintln(d.out, "dry run: would restart the legacy server (not restarted)")
+	return nil
 }
 
 // dryDeleter records the deletion a dry run would perform and never removes
