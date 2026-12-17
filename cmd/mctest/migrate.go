@@ -29,12 +29,13 @@ import (
 	"mctest/internal/store"
 )
 
-// runMigrate implements `mctest migrate provision|abort|gates`. It works
-// directly on the data root's database (the daemon owns no migration route
-// yet), so the daemon must be stopped while the migration slot is managed.
+// runMigrate implements `mctest migrate provision|abort|gates|delete-old`. It
+// works directly on the data root's database (the daemon owns no migration
+// route yet), so the daemon must be stopped while the migration slot is
+// managed.
 func runMigrate(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("migrate: provision|abort|gates required")
+		return fmt.Errorf("migrate: provision|abort|gates|delete-old required")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("migrate "+sub, flag.ContinueOnError)
@@ -45,11 +46,12 @@ func runMigrate(args []string, stdout io.Writer) error {
 	qcartConfirmed := fs.Bool("qcart-confirmed", false, "operator confirmed qcart joined (gates)")
 	qcartCount := fs.String("qcart-player-count", "", "console player-count line (gates)")
 	qcartJoin := fs.String("qcart-join-log", "", "join log line (gates)")
+	confirm := fs.Bool("confirm", false, "confirm the irreversible deletion of the old server folder (delete-old)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	switch sub {
-	case "provision", "abort", "gates":
+	case "provision", "abort", "gates", "delete-old":
 	default:
 		return fmt.Errorf("migrate: unknown subcommand %q", sub)
 	}
@@ -143,6 +145,17 @@ func runMigrate(args []string, stdout io.Writer) error {
 		return nil
 	case "gates":
 		return runMigrationGates(ctx, stdout, *instanceID, *qcartConfirmed, *qcartCount, *qcartJoin, root, cfg, st, lc, catalog, jarCacheDir)
+	case "delete-old":
+		m := migration.New(migration.Config{DB: st.DB(), OldServerDir: *oldDir})
+		if !*confirm {
+			fmt.Fprintf(stdout, "would delete %s (trusted parent %s)\n", *oldDir, filepath.Dir(*oldDir))
+			return fmt.Errorf("migrate delete-old: --confirm is required")
+		}
+		if err := m.DeleteOld(ctx, true); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "deleted %s; retired launchers recorded in the migration journal\n", *oldDir)
+		return nil
 	default: // abort
 		m := migration.New(migration.Config{DB: st.DB(), Ports: ports, Lifecycle: lc})
 		if err := m.ReleaseSlot(ctx); err != nil {

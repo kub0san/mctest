@@ -29,7 +29,7 @@ usage:
   mctest server create|list|start|stop|restart|logs|console|destroy [flags]
   mctest auth create-agent|revoke|rotate [flags]
   mctest eula show [flags]
-  mctest migrate provision|abort|gates [flags]
+  mctest migrate provision|abort|gates|delete-old [flags]
   mctest mcp --credential-file <agent token file> [flags]
 
 global flags: --data-root <dir> --server <url> --token <token>

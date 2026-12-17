@@ -138,7 +138,7 @@ func (s *Saga) loadRow(ctx context.Context, id string) (*sagaRow, error) {
 			return nil, fmt.Errorf("migration: decisions: %w", err)
 		}
 	}
-	if r.NewInstanceID != "" {
+	if r.NewInstanceID != "" && s.cfg.Lifecycle != nil {
 		if inst, err := s.cfg.Lifecycle.Get(ctx, r.NewInstanceID); err == nil {
 			r.inst = inst
 		}

@@ -46,8 +46,12 @@ type Config struct {
 	Lifecycle *instance.Lifecycle
 	Provision instance.ProvisionConfig
 
-	// OldServerDir is the legacy server folder (server.properties, ops.json).
+	// OldServerDir is the legacy server folder (server.properties, ops.json)
+	// and the folder DeleteOld removes.
 	OldServerDir string
+	// OldServerParent is the trusted parent the deletion is confined to. In
+	// production it is exactly C:\Tools.
+	OldServerParent string
 	// AllowedOps lists the identities kept in the generated ops.json.
 	AllowedOps []string
 }
@@ -62,6 +66,10 @@ type Migrator struct {
 func New(cfg Config) *Migrator {
 	if cfg.OldServerDir == "" {
 		cfg.OldServerDir = DefaultOldServerDir
+	}
+	if cfg.OldServerParent == "" {
+		// The trusted parent of the default target is exactly C:\Tools.
+		cfg.OldServerParent = filepath.Dir(cfg.OldServerDir)
 	}
 	if len(cfg.AllowedOps) == 0 {
 		cfg.AllowedOps = append([]string(nil), DefaultOps...)
