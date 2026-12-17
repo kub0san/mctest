@@ -2,6 +2,7 @@ package project
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -86,15 +87,22 @@ func (f *fakeProc) Stderr() io.ReadCloser        { return f.stderrR }
 func (f *fakeProc) WaitExit(time.Duration) error { <-f.release; return nil }
 func (f *fakeProc) ExitCode() (int, bool)        { return f.code, true }
 func (f *fakeProc) KillJob() error               { f.finish(1); return nil }
-func (f *fakeProc) Close()                       { f.stdoutW.Close(); f.stderrW.Close() }
+
+// Close mirrors winproc.Proc: it releases the handles (which unblocks a wait)
+// and closes the pipes.
+func (f *fakeProc) Close() {
+	f.once.Do(func() { close(f.release) })
+	f.stdoutR.Close()
+	f.stderrR.Close()
+	f.stdoutW.Close()
+	f.stderrW.Close()
+}
 
 func (f *fakeProc) finish(code int) {
-	f.once.Do(func() {
-		f.code = code
-		close(f.release)
-		f.stdoutW.Close()
-		f.stderrW.Close()
-	})
+	f.code = code
+	f.once.Do(func() { close(f.release) })
+	f.stdoutW.Close()
+	f.stderrW.Close()
 }
 
 // fakeLaunch runs fn in a goroutine while Build reads the process output.
@@ -399,5 +407,91 @@ func TestMaxConcurrentBuildsIsOne(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestRegistryMergesOverrides(t *testing.T) {
+	r := NewRegistry([]string{`C:\Projects\pvp-core`, `C:\Projects\login-core`}).WithOverrides(map[string]Override{
+		`c:\projects\PVP-CORE`: {Task: "clean build", Timeout: 15 * time.Minute},
+	})
+	e, ok := r.Get("pvp-core")
+	if !ok {
+		t.Fatal("pvp-core missing")
+	}
+	if e.Task != "clean build" || e.Timeout != 15*time.Minute || e.JarGlob != DefaultJarGlob {
+		t.Fatalf("overridden entry = %+v", e)
+	}
+	l, _ := r.Get("login-core")
+	if l.Task != DefaultTask || l.Timeout != DefaultTimeout {
+		t.Fatalf("un-overridden entry = %+v", l)
+	}
+}
+
+// heldPipeProc models a descendant that inherited the wrapper's stdout handle:
+// the parent closes its own handles but the pipe stays open.
+type heldPipeProc struct{ *fakeProc }
+
+func (h heldPipeProc) Close() {
+	h.stdoutR.Close()
+	h.stderrR.Close()
+}
+
+func TestBuildDrainsAfterDescendantHoldsPipe(t *testing.T) {
+	dir := projectDir(t, "pvp-core")
+	p := newProjects(t, dir)
+	jar := filepath.Join(dir, "build", "libs", "a.jar")
+	base := newFakeProc()
+	defer base.stdoutW.Close() // the "descendant" releases it only later
+
+	p.Launch = func(winproc.LaunchOpts) (BuildProcess, error) {
+		go func() {
+			io.WriteString(base.stdoutW, "BUILD SUCCESSFUL\n")
+			os.WriteFile(jar, []byte("jar"), 0o644)
+			close(base.release) // the wrapper exits; the descendant keeps the handle
+		}()
+		return heldPipeProc{base}, nil
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Build(adminCtx(), "pvp-core")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Build hung draining the pipes held by a descendant")
+	}
+}
+
+type failingKillProc struct{ *fakeProc }
+
+func (f failingKillProc) KillJob() error { return errors.New("access denied") }
+
+func TestBuildKillFailureIsReported(t *testing.T) {
+	dir := projectDir(t, "pvp-core")
+	p := newProjects(t, dir)
+	base := newFakeProc()
+	p.Launch = func(winproc.LaunchOpts) (BuildProcess, error) { return failingKillProc{base}, nil }
+
+	ctx, cancel := context.WithCancel(adminCtx())
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Build(ctx, "pvp-core")
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if auth.CodeOf(err) != "BUILD_KILL_FAILED" {
+			t.Fatalf("code = %q, err = %v", auth.CodeOf(err), err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Build hung after KillJob failed")
 	}
 }

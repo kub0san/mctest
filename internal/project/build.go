@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -67,6 +68,10 @@ type Projects struct {
 
 	ApprovedRoots []string
 	CacheDir      string
+
+	// ReadinessConfig tunes the post-restart enable assessment. Its Plugins
+	// are filled in with the deployed plugin.
+	ReadinessConfig instance.ReadinessConfig
 
 	// Seams; nil means the production default. Tests set them.
 	Launch        func(winproc.LaunchOpts) (BuildProcess, error)
@@ -202,6 +207,9 @@ func canonicalProjectRoot(dir string) (string, error) {
 	return canon, nil
 }
 
+// killWaitTimeout bounds how long a kill waits for the process to report exit.
+const killWaitTimeout = 10 * time.Second
+
 // runBuild launches the wrapper contained, captures bounded output and kills
 // the whole tree on context cancellation or timeout.
 func (p *Projects) runBuild(ctx context.Context, entry Entry) (string, error) {
@@ -237,28 +245,60 @@ func (p *Projects) runBuild(ctx context.Context, entry Entry) (string, error) {
 	timer := time.NewTimer(entry.Timeout)
 	defer timer.Stop()
 
-	killed := false
+	var (
+		killed   bool
+		timedOut bool
+		killErr  error
+		waitErr  error
+	)
 	select {
 	case <-ctx.Done():
-		_ = proc.KillJob()
-		<-waitCh
 		killed = true
+		killErr = proc.KillJob()
 	case <-timer.C:
-		_ = proc.KillJob()
-		<-waitCh
-		wg.Wait()
-		proc.Close()
-		logText := redactLog(ring.String())
-		return logText, auth.Coded("BUILD_TIMEOUT", "build of %s exceeded %s: %s", entry.ID(), entry.Timeout, tail(logText, 4096))
-	case <-waitCh:
+		killed, timedOut = true, true
+		killErr = proc.KillJob()
+	case waitErr = <-waitCh:
 	}
-	wg.Wait()
+
+	if killed {
+		if killErr != nil {
+			// Closing the job handle triggers kill-on-close and releasing the
+			// process handle unblocks the wait: a failed kill must not hang.
+			proc.Close()
+		}
+		select {
+		case waitErr = <-waitCh:
+		case <-time.After(killWaitTimeout):
+			proc.Close()
+			select {
+			case waitErr = <-waitCh:
+			case <-time.After(killWaitTimeout):
+				waitErr = errors.New("process wait did not return after closing its handles")
+			}
+		}
+	}
+
 	code, known := proc.ExitCode()
+	// Close BEFORE draining: a descendant (a Gradle daemon) may hold the
+	// inherited stdout/stderr handles after the wrapper exits, so the copy
+	// goroutines would never EOF while the pipes stay open.
 	proc.Close()
+	wg.Wait()
 	logText := redactLog(ring.String())
 
 	if killed {
+		if killErr != nil {
+			return logText, auth.Coded("BUILD_KILL_FAILED",
+				"could not terminate the build tree: %v (wait: %v): %s", killErr, waitErr, tail(logText, 4096))
+		}
+		if timedOut {
+			return logText, auth.Coded("BUILD_TIMEOUT", "build of %s exceeded %s: %s", entry.ID(), entry.Timeout, tail(logText, 4096))
+		}
 		return logText, auth.Coded("BUILD_CANCELED", "build of %s canceled: %s", entry.ID(), tail(logText, 4096))
+	}
+	if waitErr != nil {
+		return logText, auth.Coded("BUILD_FAILED", "wait for gradle: %v: %s", waitErr, tail(logText, 4096))
 	}
 	if !known {
 		return logText, auth.Coded("BUILD_FAILED", "gradle exit code unreadable: %s", tail(logText, 4096))

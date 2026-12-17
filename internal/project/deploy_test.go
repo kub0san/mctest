@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"mctest/internal/baseline"
 	"mctest/internal/daemon/auth"
@@ -302,5 +303,66 @@ func TestDeployBytecodeFloor(t *testing.T) {
 	p.RuntimeMajor = func(instance.Instance) (int, error) { return 25, nil }
 	if err := p.Deploy(adminCtx(), inst.ID, jar); err != nil {
 		t.Fatalf("Java 25 jar on a Java 25 runtime: %v", err)
+	}
+}
+
+func appendLog(t *testing.T, path, lines string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(lines); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDeployVerifyFreshReadiness proves the enable check is a real assessment
+// over the log after the restart, not the stale readiness record.
+func TestDeployVerifyFreshReadiness(t *testing.T) {
+	p, _, inst, instDir := newDeployEnv(t)
+	p.VerifyEnabled = nil
+	p.ReadinessConfig = instance.ReadinessConfig{StartupTimeout: 2 * time.Second, PollInterval: 5 * time.Millisecond}
+	logPath := filepath.Join(instDir, "server", "logs", "latest.log")
+	appendLog(t, logPath, "[old] [Server thread/INFO]: [MyPlugin] Enabling MyPlugin v0.9\n")
+
+	p.Restart = func(context.Context, string) (instance.Operation, error) {
+		appendLog(t, logPath, `[12:00:00] [Server thread/INFO]: Done (5.0s)! For help, type "help"
+[12:00:00] [Server thread/INFO]: [MyPlugin] Enabling MyPlugin v1.0
+`)
+		return instance.Operation{State: instance.OpSucceeded}, nil
+	}
+	jar := filepath.Join(t.TempDir(), "myplugin-1.0.jar")
+	writeClassJar(t, jar, 61, "")
+	recordJar(t, p, jar)
+
+	if err := p.Deploy(adminCtx(), inst.ID, jar); err != nil {
+		t.Fatalf("fresh enable evidence not recognized: %v", err)
+	}
+}
+
+// TestDeployVerifyCannotVerify proves old enable lines never count and that no
+// fresh evidence is an explicit error, not a stale success.
+func TestDeployVerifyCannotVerify(t *testing.T) {
+	p, _, inst, instDir := newDeployEnv(t)
+	p.VerifyEnabled = nil
+	p.ReadinessConfig = instance.ReadinessConfig{StartupTimeout: 300 * time.Millisecond, PollInterval: 5 * time.Millisecond}
+	logPath := filepath.Join(instDir, "server", "logs", "latest.log")
+	appendLog(t, logPath, "[old] [Server thread/INFO]: [MyPlugin] Enabling MyPlugin v0.9\n")
+
+	p.Restart = func(context.Context, string) (instance.Operation, error) {
+		return instance.Operation{State: instance.OpSucceeded}, nil
+	}
+	jar := filepath.Join(t.TempDir(), "myplugin-1.0.jar")
+	writeClassJar(t, jar, 61, "")
+	recordJar(t, p, jar)
+
+	err := p.Deploy(adminCtx(), inst.ID, jar)
+	if auth.CodeOf(err) != "PLUGIN_VERIFY_FAILED" || !strings.Contains(err.Error(), "cannot verify") {
+		t.Fatalf("no fresh evidence: code = %q, err = %v", auth.CodeOf(err), err)
 	}
 }

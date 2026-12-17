@@ -45,12 +45,42 @@ type Registry struct {
 	Entries []Entry
 }
 
+// Override customizes one registry entry; empty fields keep the default.
+type Override struct {
+	Task    string
+	JarGlob string
+	Timeout time.Duration
+}
+
 // NewRegistry derives entries from the configured directories, applying the
 // per-project defaults.
 func NewRegistry(dirs []string) Registry {
 	entries := make([]Entry, 0, len(dirs))
 	for _, d := range dirs {
 		entries = append(entries, Entry{Dir: d})
+	}
+	return Registry{Entries: entries}
+}
+
+// WithOverrides merges config.ProjectOverrides into the entries. Directories
+// match case-insensitively after cleaning.
+func (r Registry) WithOverrides(overrides map[string]Override) Registry {
+	entries := append([]Entry(nil), r.Entries...)
+	for i, e := range entries {
+		for dir, o := range overrides {
+			if !strings.EqualFold(filepath.Clean(dir), filepath.Clean(e.Dir)) {
+				continue
+			}
+			if o.Task != "" {
+				entries[i].Task = o.Task
+			}
+			if o.JarGlob != "" {
+				entries[i].JarGlob = o.JarGlob
+			}
+			if o.Timeout > 0 {
+				entries[i].Timeout = o.Timeout
+			}
+		}
 	}
 	return Registry{Entries: entries}
 }

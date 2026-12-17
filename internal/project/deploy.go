@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"mctest/internal/daemon/auth"
 	"mctest/internal/fsutil"
@@ -162,10 +163,16 @@ func (p *Projects) instanceRuntimeMajor(inst instance.Instance) (int, error) {
 }
 
 func (p *Projects) restartAndVerify(ctx context.Context, inst instance.Instance, pluginName string) error {
+	// Mark the log BEFORE the restart so the assessment only reads lines from
+	// the fresh boot, never stale evidence.
+	spawn, markErr := instance.MarkLog(inst)
 	if err := p.restart(ctx, inst.ID); err != nil {
 		return err
 	}
-	return p.verifyEnabled(ctx, inst, pluginName)
+	if p.VerifyEnabled != nil {
+		return p.VerifyEnabled(ctx, inst, pluginName)
+	}
+	return p.assessPlugin(ctx, inst, pluginName, spawn, markErr)
 }
 
 // restart performs the full restart (never a plugin hot-reload).
@@ -192,29 +199,38 @@ func (p *Projects) restart(ctx context.Context, instanceID string) error {
 	return nil
 }
 
-// verifyEnabled checks the required plugin enable evidence after the restart.
-func (p *Projects) verifyEnabled(ctx context.Context, inst instance.Instance, pluginName string) error {
-	if p.VerifyEnabled != nil {
-		return p.VerifyEnabled(ctx, inst, pluginName)
+// assessPlugin runs a real readiness assessment over the log produced after the
+// restart and requires enable evidence for the deployed plugin. It never reads
+// the last readiness record: that would be stale for an existing plugin and
+// absent for a new one.
+func (p *Projects) assessPlugin(ctx context.Context, inst instance.Instance, pluginName string, spawn instance.LogMark, markErr error) error {
+	if markErr != nil {
+		return auth.Coded("PLUGIN_VERIFY_FAILED", "cannot verify plugin %s enabled: cannot mark the server log: %v", pluginName, markErr)
 	}
-	if p.Lifecycle == nil {
-		return auth.Coded("INVALID_STATE", "instance service is not configured")
+	cfg := p.ReadinessConfig
+	cfg.Plugins = append([]instance.PluginSpec{{Name: pluginName, Category: instance.Required}}, cfg.Plugins...)
+	if cfg.StartupTimeout <= 0 {
+		cfg.StartupTimeout = 3 * time.Minute
 	}
-	src := &instance.PluginSource{Lifecycle: p.Lifecycle, DataRoot: p.DataRoot}
-	statuses, err := src.List(ctx, inst.ID)
-	if err != nil {
-		return err
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = 250 * time.Millisecond
 	}
-	for _, st := range statuses {
-		if st.Name != pluginName {
-			continue
+	rd := instance.NewReadiness(cfg)
+	if p.Lifecycle != nil {
+		if proc, ok := p.Lifecycle.Process(inst.ID); ok {
+			rd.Alive = func() bool { return p.Lifecycle.HasProcess(inst.ID) }
+			if c, ok := proc.(interface{ ConsoleWrite(string) error }); ok {
+				rd.Console = c.ConsoleWrite
+			}
 		}
-		if st.Enabled {
-			return nil
-		}
-		return auth.Coded("PLUGIN_NOT_ENABLED", "plugin %s did not enable: %s", pluginName, st.Detail)
 	}
-	return auth.Coded("PLUGIN_NOT_ENABLED", "plugin %s has no readiness evidence", pluginName)
+	if _, err := rd.Assess(ctx, inst, spawn); err != nil {
+		if auth.CodeOf(err) == "READINESS_FAILED" {
+			return auth.Coded("PLUGIN_NOT_ENABLED", "plugin %s did not enable: %v", pluginName, err)
+		}
+		return auth.Coded("PLUGIN_VERIFY_FAILED", "cannot verify plugin %s enabled after restart: %v", pluginName, err)
+	}
+	return nil
 }
 
 // rollback restores the previous state after a failed deploy. A rollback that

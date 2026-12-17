@@ -41,10 +41,10 @@ const (
 
 // Outcome is one readiness check's categorized result.
 type Outcome struct {
-	Check    string   `json:"check"`
+	Check    string        `json:"check"`
 	Category CheckCategory `json:"category"`
-	Status   Status   `json:"status"`
-	Detail   string   `json:"detail,omitempty"`
+	Status   Status        `json:"status"`
+	Detail   string        `json:"detail,omitempty"`
 }
 
 // Ready reports whether every Required outcome passed.
@@ -61,7 +61,7 @@ func Ready(outcomes []Outcome) bool {
 // Required for bridges and deployed project jars, Optional for utility plugins.
 type PluginSpec struct {
 	Name        string
-	Category CheckCategory
+	Category    CheckCategory
 	Depends     []string
 	SoftDepends []string
 }
@@ -173,6 +173,10 @@ func markLog(path string) (LogMark, error) {
 	}
 	return LogMark{Name: filepath.Base(path), Offset: st.Size(), info: st}, nil
 }
+
+// MarkLog records the current end of an instance's latest.log: a later
+// assessment only reads lines produced after this point.
+func MarkLog(inst Instance) (LogMark, error) { return markLog(logPathFor(inst)) }
 
 // logTail follows one rotating log file from a mark. It only ever returns
 // complete lines: a truncated trailing line waits for its newline, and a

@@ -239,7 +239,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		Refs:                &baseline.ArtifactRefs{DB: st.DB()},
 		Lifecycle:           lc,
 		DataRoot:            dataRoot,
-		Registry:            project.NewRegistry(cfg.ProjectRegistry),
+		Registry:            project.NewRegistry(cfg.ProjectRegistry).WithOverrides(projectOverrides(cfg.ProjectOverrides)),
 		MaxConcurrentBuilds: cfg.MaxConcurrentBuilds,
 		Java:                javaMgr,
 		ApprovedRoots:       cfg.ApprovedRoots,
@@ -279,6 +279,22 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 }
 
 func pidFilePath(root string) string { return filepath.Join(root, "daemon.pid") }
+
+// projectOverrides converts the config table into the registry's override type.
+func projectOverrides(in map[string]config.ProjectOverride) map[string]project.Override {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]project.Override, len(in))
+	for dir, o := range in {
+		out[dir] = project.Override{
+			Task:    o.Task,
+			JarGlob: o.JarGlob,
+			Timeout: time.Duration(o.TimeoutMinutes) * time.Minute,
+		}
+	}
+	return out
+}
 
 // daemonUp reports whether something answers the health check at base.
 func daemonUp(base string) bool {

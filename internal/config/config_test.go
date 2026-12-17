@@ -50,6 +50,27 @@ func TestLoadRejectsUnknownKeys(t *testing.T) {
 	}
 }
 
+func TestLoadProjectOverrides(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	body := `project_registry = ['C:\Projects\pvp-core']
+project_overrides = { 'C:\Projects\pvp-core' = { task = "clean build", jar_glob = "build/libs/*.jar", timeout_minutes = 15 } }
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, ok := c.ProjectOverrides[`C:\Projects\pvp-core`]
+	if !ok {
+		t.Fatalf("override not loaded: %+v", c.ProjectOverrides)
+	}
+	if o.Task != "clean build" || o.JarGlob != "build/libs/*.jar" || o.TimeoutMinutes != 15 {
+		t.Fatalf("override = %+v", o)
+	}
+}
+
 func TestPatchIsAtomicUnderConcurrentWriters(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.toml")
 	if err := Save(path, Default()); err != nil {

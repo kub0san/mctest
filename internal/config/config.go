@@ -14,26 +14,31 @@ import (
 
 // Config mirrors the §17 settings table. Field order is the on-disk order.
 type Config struct {
-	DataRoot               string   `toml:"data_root"`
-	DaemonPort             int      `toml:"daemon_port"`
-	MaxConcurrentInstances int      `toml:"max_concurrent_instances"`
-	MaxConcurrentBuilds    int      `toml:"max_concurrent_builds"`
-	PortPoolSize           int      `toml:"port_pool_size"` // TOTAL slots incl. slot 0 (7 ephemeral by default)
-	DiskBudgetGB           int      `toml:"disk_budget_gb"`
-	TempTTLHours           int      `toml:"temp_ttl_hours"`
-	IdleTimeoutMinutes     int      `toml:"idle_timeout_minutes"`
-	DefaultHeapMB          int      `toml:"default_heap_mb"`
-	MinHeapMB              int      `toml:"min_heap_mb"`
-	RetentionMaxBaselines  int      `toml:"retention_max_baselines"`
+	DataRoot                string   `toml:"data_root"`
+	DaemonPort              int      `toml:"daemon_port"`
+	MaxConcurrentInstances  int      `toml:"max_concurrent_instances"`
+	MaxConcurrentBuilds     int      `toml:"max_concurrent_builds"`
+	PortPoolSize            int      `toml:"port_pool_size"` // TOTAL slots incl. slot 0 (7 ephemeral by default)
+	DiskBudgetGB            int      `toml:"disk_budget_gb"`
+	TempTTLHours            int      `toml:"temp_ttl_hours"`
+	IdleTimeoutMinutes      int      `toml:"idle_timeout_minutes"`
+	DefaultHeapMB           int      `toml:"default_heap_mb"`
+	MinHeapMB               int      `toml:"min_heap_mb"`
+	RetentionMaxBaselines   int      `toml:"retention_max_baselines"`
 	AllowedPlayerIdentities []string `toml:"allowed_player_identities"`
-	ApprovedRoots          []string `toml:"approved_roots"`
-	ProjectRegistry        []string `toml:"project_registry"`
-	FillPaperBaseURL       string   `toml:"fill_paper_base_url"`
-	FillLeafBaseURL        string   `toml:"fill_leaf_base_url"`
-	UserAgentContact       string   `toml:"user_agent_contact"`
-	JavaSearchPaths        []string `toml:"java_search_paths"`
-	DBBackupIntervalHours  int      `toml:"db_backup_interval_hours"`
-	DBBackupRetention      int      `toml:"db_backup_retention"`
+	ApprovedRoots           []string `toml:"approved_roots"`
+	ProjectRegistry         []string `toml:"project_registry"`
+	// ProjectOverrides customizes individual project_registry entries, keyed
+	// by directory: task ("clean build" for stale-output projects), jar_glob
+	// and timeout_minutes override the registry defaults
+	// (build / build/libs/*.jar / 10m).
+	ProjectOverrides      map[string]ProjectOverride `toml:"project_overrides"`
+	FillPaperBaseURL      string                     `toml:"fill_paper_base_url"`
+	FillLeafBaseURL       string                     `toml:"fill_leaf_base_url"`
+	UserAgentContact      string                     `toml:"user_agent_contact"`
+	JavaSearchPaths       []string                   `toml:"java_search_paths"`
+	DBBackupIntervalHours int                        `toml:"db_backup_interval_hours"`
+	DBBackupRetention     int                        `toml:"db_backup_retention"`
 	// EventRetention bounds the events/activity table (cursor replay window).
 	EventRetention int `toml:"event_retention"`
 
@@ -56,30 +61,37 @@ type Config struct {
 	DaemonExe string `toml:"daemon_exe"`
 }
 
+// ProjectOverride is one project registry entry's build customization.
+type ProjectOverride struct {
+	Task           string `toml:"task"`
+	JarGlob        string `toml:"jar_glob"`
+	TimeoutMinutes int    `toml:"timeout_minutes"`
+}
+
 // Default returns the §17 defaults.
 func Default() Config {
 	return Config{
-		DataRoot:               "",
-		DaemonPort:             24817,
-		MaxConcurrentInstances: 3,
-		MaxConcurrentBuilds:    1,
-		PortPoolSize:           8,
-		DiskBudgetGB:           20,
-		TempTTLHours:           8,
-		IdleTimeoutMinutes:     30,
-		DefaultHeapMB:          1024,
-		MinHeapMB:              512,
-		RetentionMaxBaselines:  12,
+		DataRoot:                "",
+		DaemonPort:              24817,
+		MaxConcurrentInstances:  3,
+		MaxConcurrentBuilds:     1,
+		PortPoolSize:            8,
+		DiskBudgetGB:            20,
+		TempTTLHours:            8,
+		IdleTimeoutMinutes:      30,
+		DefaultHeapMB:           1024,
+		MinHeapMB:               512,
+		RetentionMaxBaselines:   12,
 		AllowedPlayerIdentities: []string{"AgentView", "qcart"},
-		ApprovedRoots:          []string{`C:\Projects`},
-		ProjectRegistry:        []string{`C:\Projects\pvp-core`, `C:\Projects\login-core`, `C:\Projects\battlegrounds-core`},
-		FillPaperBaseURL:       "https://fill.papermc.io/v3",
-		FillLeafBaseURL:        "https://dl.leafmc.one/v3",
-		UserAgentContact:       "",
-		JavaSearchPaths:        []string{`C:\Tools\Java`},
-		DBBackupIntervalHours:  6,
-		DBBackupRetention:      10,
-		EventRetention:         1000,
+		ApprovedRoots:           []string{`C:\Projects`},
+		ProjectRegistry:         []string{`C:\Projects\pvp-core`, `C:\Projects\login-core`, `C:\Projects\battlegrounds-core`},
+		FillPaperBaseURL:        "https://fill.papermc.io/v3",
+		FillLeafBaseURL:         "https://dl.leafmc.one/v3",
+		UserAgentContact:        "",
+		JavaSearchPaths:         []string{`C:\Tools\Java`},
+		DBBackupIntervalHours:   6,
+		DBBackupRetention:       10,
+		EventRetention:          1000,
 
 		CleanupPlayerRecheckSeconds: 30,
 		IdlePlayerPollSeconds:       60,
