@@ -30,6 +30,9 @@ func (s *Server) routes() http.Handler {
 		(&BaselinesAPI{Lifecycle: s.Lifecycle, Baselines: s.Baselines}).RegisterRoutes(authed)
 	}
 	(&LogsAPI{S: s}).RegisterRoutes(authed)
+	if s.Diagnostics != nil {
+		(&DiagnosticsAPI{S: s, D: s.Diagnostics}).RegisterRoutes(authed)
+	}
 	(&FilesAPI{S: s}).RegisterRoutes(authed)
 	(&ActivityAPI{S: s}).RegisterRoutes(authed)
 	(&SettingsAPI{S: s}).RegisterRoutes(authed)

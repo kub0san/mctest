@@ -932,6 +932,7 @@ func (l *Lifecycle) startLocked(ctx context.Context, inst Instance, kind string)
 // startForOperation re-checks resources inside the operation, occupies ports,
 // launches the process and waits for readiness.
 func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Operation) (Operation, error) {
+	startedAt := time.Now()
 	var ev Event
 	switch inst.State {
 	case STOPPED:
@@ -968,7 +969,7 @@ func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Ope
 	}
 
 	if err := l.ports.OccupyStart(ctx, inst.ID); err != nil {
-		return l.failStarting(ctx, inst.ID, op, err)
+		return l.failStarting(ctx, inst.ID, op, err, startedAt)
 	}
 	if l.cfg.StartProcess == nil {
 		// No launcher in this build: the operation stays running in STARTING
@@ -977,7 +978,7 @@ func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Ope
 	}
 	proc, err := l.cfg.StartProcess(ctx, inst)
 	if err != nil {
-		return l.failStarting(ctx, inst.ID, op, err)
+		return l.failStarting(ctx, inst.ID, op, err, startedAt)
 	}
 	l.procs[inst.ID] = proc
 
@@ -985,14 +986,16 @@ func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Ope
 	if err := l.transitionLocked(ctx, inst.ID, STARTING, EvReadinessOK); err != nil {
 		return Operation{}, err
 	}
+	l.recordStartupRun(ctx, inst.ID, startedAt, "ready")
 	if err := setOpState(ctx, l.db, op.ID, OpSucceeded, nil); err != nil {
 		return Operation{}, err
 	}
 	return l.loadOp(ctx, op.ID)
 }
 
-func (l *Lifecycle) failStarting(ctx context.Context, instanceID string, op Operation, cause error) (Operation, error) {
+func (l *Lifecycle) failStarting(ctx context.Context, instanceID string, op Operation, cause error, startedAt time.Time) (Operation, error) {
 	_ = l.transitionLocked(ctx, instanceID, STARTING, EvExit)
+	l.recordStartupRun(ctx, instanceID, startedAt, "failed")
 	oe := opError(auth.CodeOf(cause), cause)
 	if oe.Code == "" {
 		oe.Code = "START_FAILED"
@@ -1001,4 +1004,17 @@ func (l *Lifecycle) failStarting(ctx context.Context, instanceID string, op Oper
 		return Operation{}, err
 	}
 	return l.loadOp(ctx, op.ID)
+}
+
+// recordStartupRun persists one startup timing row (READY or FAILED). It is
+// diagnostics only: a write failure never turns a finished start into a failure.
+func (l *Lifecycle) recordStartupRun(ctx context.Context, instanceID string, started time.Time, outcome string) {
+	ready := time.Now()
+	millis := ready.Sub(started).Milliseconds()
+	if millis < 0 {
+		millis = 0
+	}
+	_, _ = l.db.ExecContext(ctx, `INSERT INTO startup_runs(instance_id, started_at, ready_at, millis, outcome)
+		VALUES (?,?,?,?,?)`,
+		instanceID, started.UTC().Format(tsLayout), ready.UTC().Format(tsLayout), millis, outcome)
 }

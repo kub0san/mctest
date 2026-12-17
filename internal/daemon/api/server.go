@@ -42,6 +42,7 @@ type Server struct {
 	Baselines    *baseline.Baselines
 	Projects     *project.Projects
 	Recovery     *daemon.Recovery
+	Diagnostics  *daemon.Diagnostics
 	Eula         *eula.Eula
 	Tickets      *ws.TicketIssuer
 	Events       *ws.EventBus

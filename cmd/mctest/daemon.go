@@ -174,6 +174,14 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 	events := ws.NewEventBus(st.DB())
 	events.Retention = cfg.EventRetention
 	lc := rec.Lifecycle()
+	diagnostics := &daemon.Diagnostics{
+		Store:        st,
+		Hub:          hub.New(hub.DefaultPort),
+		Java:         javaMgr,
+		Ports:        rec.Ports(),
+		DataRoot:     dataRoot,
+		DiskBudgetGB: cfg.DiskBudgetGB,
+	}
 
 	// Baselines: recover a killed restore (its aside dir may be the only good
 	// copy of an instance) before discarding staging, then wire the capture
@@ -260,15 +268,16 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 				"leaf":  leafFill,
 			},
 		},
-		Recovery:   rec,
-		Baselines:  baselines,
-		Tickets:    ws.NewTicketIssuer(),
-		Events:     events,
-		ConfigPath: cfgPath,
-		DataRoot:   dataRoot,
-		Port:       cfg.DaemonPort,
-		StartedAt:  time.Now(),
-		Eula:       eu,
+		Recovery:    rec,
+		Diagnostics: diagnostics,
+		Baselines:   baselines,
+		Tickets:     ws.NewTicketIssuer(),
+		Events:      events,
+		ConfigPath:  cfgPath,
+		DataRoot:    dataRoot,
+		Port:        cfg.DaemonPort,
+		StartedAt:   time.Now(),
+		Eula:        eu,
 	}
 	// Periodic verified backups along the same path the recovery test uses.
 	if cfg.DBBackupIntervalHours > 0 {
