@@ -261,14 +261,19 @@ func (e *cutoverTestEnv) sagaState(t *testing.T) string {
 }
 
 // TestCutoverDryRunCLI drives the real cutover command wiring with the
-// process/world side faked: the plan lists S0..S10, the saga reaches the S10
-// gate, deletion never runs, and the rehearsal is rolled back.
+// process/world side faked and the dry old-server wrapper in the saga path: the
+// plan lists S0..S10, the saga reaches the S10 gate, deletion never runs, and
+// the rehearsal rollback completes (its simulated restart satisfies reverseOld).
 func TestCutoverDryRunCLI(t *testing.T) {
 	e := newCutoverTestEnv(t)
 	// A dry run never stops the legacy server, so it must already be stopped.
 	e.old.running = false
+	e.env.wiring.oldServer = &dryOldServer{inner: e.old, out: e.out}
 	if err := e.run(t, cutoverOptions{dryRun: true, instanceID: "i-new", gatesOK: true}); err != nil {
 		t.Fatalf("cutover dry run: %v\noutput:\n%s", err, e.out.String())
+	}
+	if e.old.starts != 0 || e.old.stops != 0 {
+		t.Fatalf("the dry run touched the real legacy server: starts=%d stops=%d", e.old.starts, e.old.stops)
 	}
 
 	for _, step := range []string{"S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10"} {
@@ -299,6 +304,29 @@ func TestCutoverRefusesStoppedOldServer(t *testing.T) {
 	err := e.run(t, cutoverOptions{gatesOK: true})
 	if err == nil || !strings.Contains(err.Error(), "not running") {
 		t.Fatalf("error = %v, want a refusal for the stopped old server", err)
+	}
+}
+
+// TestDryRunAbortReleasesSlot: a pre-S1 failure in a dry run must still abort
+// the saga and free the migration slot. abortPreCommit restarts the old server
+// and verifies it; the dry wrapper's simulated restart must satisfy that check.
+func TestDryRunAbortReleasesSlot(t *testing.T) {
+	e := newCutoverTestEnv(t)
+	e.old.running = false
+	e.env.oldDir = filepath.Join(t.TempDir(), "missing-old-server")
+	e.env.wiring.oldServer = &dryOldServer{inner: e.old, out: e.out}
+	if err := e.run(t, cutoverOptions{dryRun: true, instanceID: "i-new", gatesOK: true}); err == nil {
+		t.Fatal("want the S0 preflight failure")
+	}
+	if state := e.sagaState(t); state != "aborted" {
+		t.Fatalf("saga state = %s, want aborted", state)
+	}
+	var n int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM ports WHERE instance_id = ?`, migration.MigrationLockID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("migration slot rows = %d, want 0 (released)", n)
 	}
 }
 
@@ -391,6 +419,26 @@ func TestResumeConfirmAfterS10GateDeletes(t *testing.T) {
 	}
 }
 
+// TestResumeConfirmOnlyResolvesS10Gate: --confirm is the deletion confirmation,
+// so it must not silently retry a parked S2-S9 failure forward.
+func TestResumeConfirmOnlyResolvesS10Gate(t *testing.T) {
+	e := newCutoverTestEnv(t)
+	if _, err := e.db.Exec(`INSERT INTO migration_saga(id, state, step, pending_step, direction, gates_ok, confirm_delete, old_root, new_instance_id, decisions_json, old_stopped_at)
+		VALUES ('s1','awaiting_decision','S1','S2','forward',1,0,?,'i-new','{}','2026-01-01T00:00:00.000Z')`, e.env.oldDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.run(t, cutoverOptions{resume: true, confirm: true}); err == nil {
+		t.Fatal("want the parked S2 failure to ask for a decision")
+	}
+	var decisions string
+	if err := e.db.QueryRow(`SELECT decisions_json FROM migration_saga WHERE id='s1'`).Scan(&decisions); err != nil {
+		t.Fatal(err)
+	}
+	if decisions != "{}" {
+		t.Fatalf("decisions = %s, want --confirm to leave a pre-S10 decision untouched", decisions)
+	}
+}
+
 // TestDecideRollbackRefusedAfterDeleteStarted (I2): the rollback decision is
 // refused before it is persisted, so the operator cannot loop.
 func TestDecideRollbackRefusedAfterDeleteStarted(t *testing.T) {
@@ -457,6 +505,9 @@ func TestDryOldServerNeverTouchesTheProcess(t *testing.T) {
 	}
 	if inner.starts != 0 {
 		t.Fatal("dry start restarted the real server")
+	}
+	if running, _ := d.Running(ctx); !running {
+		t.Fatal("the simulated restart is not reported by Running")
 	}
 }
 

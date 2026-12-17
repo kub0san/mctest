@@ -163,13 +163,16 @@ func runCutover(ctx context.Context, env cutoverEnv, opts cutoverOptions) error 
 			}
 			// The S10 gate parks the saga awaiting a decision, so a bare Resume
 			// would return NeedsDecisionError before re-running S10. --confirm
-			// is an explicit forward decision: persist it.
+			// is the deletion confirmation: persist a forward decision for S10
+			// only, never silently retry an earlier failure.
 			if step, pending, err := s.PendingDecision(ctx); err != nil {
 				return err
-			} else if pending {
+			} else if pending && step == migration.StepDeleteOld {
 				if err := s.Decide(ctx, migration.Decision{ResumeForward: true, Reason: "--confirm at " + string(step)}); err != nil {
 					return err
 				}
+			} else if pending {
+				fmt.Fprintf(env.stdout, "the saga is parked at %s; --confirm only resolves the S10 gate: use --decide forward to retry it\n", step)
 			}
 		}
 		err = s.Resume(ctx)
@@ -396,38 +399,42 @@ func portFree(port int) bool {
 	return true
 }
 
-// dryOldServer simulates only the stop: a dry run never touches the legacy
-// process, while every read and the restart path stay real.
+// dryOldServer simulates the old server's stop/start state within one dry run.
+// The real legacy process is never touched: once Stop or Start is called, the
+// methods report the simulated view so the saga's own checks (abort and
+// rollback) see a consistent world.
 type dryOldServer struct {
-	inner   migration.OldServer
-	out     io.Writer
-	stopped bool
+	inner     migration.OldServer
+	out       io.Writer
+	simulated *bool
 }
 
 func (d *dryOldServer) Running(ctx context.Context) (bool, error) {
-	if d.stopped {
-		return false, nil
+	if d.simulated != nil {
+		return *d.simulated, nil
 	}
 	return d.inner.Running(ctx)
 }
 
 func (d *dryOldServer) PortFree(ctx context.Context) (bool, error) {
-	if d.stopped {
-		return true, nil
+	if d.simulated != nil {
+		return !*d.simulated, nil
 	}
 	return d.inner.PortFree(ctx)
 }
 
 func (d *dryOldServer) Stop(ctx context.Context) error {
-	d.stopped = true
+	stopped := false
+	d.simulated = &stopped
 	fmt.Fprintln(d.out, "dry run: would stop the legacy server (left running)")
 	return nil
 }
 
 func (d *dryOldServer) Start(ctx context.Context) error {
-	// Never restart the live legacy server from a dry run: it was already
-	// stopped when the dry run began, and leaving it stopped is the safe state.
-	d.stopped = false
+	// Never restart the live legacy server from a dry run. The simulation
+	// reports it running so abort/rollback can finish their bookkeeping.
+	running := true
+	d.simulated = &running
 	fmt.Fprintln(d.out, "dry run: would restart the legacy server (not restarted)")
 	return nil
 }
