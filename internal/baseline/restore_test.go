@@ -94,6 +94,16 @@ func (e restoreEnv) restore(t *testing.T) error {
 	return e.b.RestoreTo(context.Background(), e.bl.ID, "i2")
 }
 
+func (e restoreEnv) restoreRefs(t *testing.T) int {
+	t.Helper()
+	return countRows(t, e.db, `SELECT COUNT(*) FROM artifact_refs WHERE ref_type = 'restore'`)
+}
+
+func dirExists(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
+}
+
 // TestRestoreVerifyFirst (IMPL-21): a missing artifact or a sha mismatch fails
 // RESTORE_FAILED with the sha list and leaves the target untouched.
 func TestRestoreVerifyFirst(t *testing.T) {
@@ -144,6 +154,9 @@ func TestRestoreVerifyFirst(t *testing.T) {
 			if got := treeHash(t, e.target); got != before {
 				t.Error("failed restore mutated the target")
 			}
+			if n := e.restoreRefs(t); n != 0 {
+				t.Errorf("failed restore left %d refs behind", n)
+			}
 		})
 	}
 }
@@ -185,6 +198,9 @@ func TestGCVersusRestoreSerialization(t *testing.T) {
 		if got := treeHash(t, e.target); got != before {
 			t.Error("target is not byte-identical after the failed restore")
 		}
+		if n := e.restoreRefs(t); n != 0 {
+			t.Errorf("failed restore left %d refs behind", n)
+		}
 	})
 
 	t.Run("restore ref commits before GC scans", func(t *testing.T) {
@@ -213,6 +229,9 @@ func TestGCVersusRestoreSerialization(t *testing.T) {
 		if got, want := treeHash(t, e.target), baselineTreeHash(e.bl.Manifest); got != want {
 			t.Errorf("restored target mismatch:\ngot  %s\nwant %s", got, want)
 		}
+		if n := e.restoreRefs(t); n != 0 {
+			t.Errorf("successful restore left %d refs behind", n)
+		}
 	})
 }
 
@@ -239,6 +258,9 @@ func TestDiskFullDuringStaging(t *testing.T) {
 	}
 	if got := treeHash(t, e.target); got != before {
 		t.Error("disk-full staging mutated the target")
+	}
+	if n := e.restoreRefs(t); n != 0 {
+		t.Errorf("disk-full restore left %d refs behind", n)
 	}
 	entries, err := os.ReadDir(filepath.Join(e.b.Root, ".staging"))
 	if err != nil && !os.IsNotExist(err) {
@@ -268,6 +290,9 @@ func TestInterruptedRestoreKeepsPriorTarget(t *testing.T) {
 	if got := treeHash(t, e.target); got != before {
 		t.Error("interrupted restore mutated the target")
 	}
+	if n := e.restoreRefs(t); n != 0 {
+		t.Errorf("interrupted restore left %d refs behind", n)
+	}
 	if err := e.b.DiscardStaging(); err != nil {
 		t.Fatal(err)
 	}
@@ -278,4 +303,95 @@ func TestInterruptedRestoreKeepsPriorTarget(t *testing.T) {
 	if len(entries) != 0 {
 		t.Errorf("staging not discarded on restart: %v", entries)
 	}
+}
+
+// TestRestoreRechecksStoppedBeforeSwap: a start that flips the instance state
+// during staging aborts the restore before the swap.
+func TestRestoreRechecksStoppedBeforeSwap(t *testing.T) {
+	e := newRestoreEnv(t)
+	before := treeHash(t, e.target)
+	afterRestoreStaging = func(string) error {
+		if _, err := e.db.Exec(`UPDATE instances SET state = 'STARTING' WHERE id = 'i2'`); err != nil {
+			t.Errorf("flip state: %v", err)
+		}
+		return nil
+	}
+	defer func() { afterRestoreStaging = nil }()
+
+	err := e.restore(t)
+	if auth.CodeOf(err) != "INVALID_STATE" {
+		t.Fatalf("err = %v, want INVALID_STATE", err)
+	}
+	if got := treeHash(t, e.target); got != before {
+		t.Error("restore swapped the target of a starting instance")
+	}
+	if n := e.restoreRefs(t); n != 0 {
+		t.Errorf("aborted restore left %d refs behind", n)
+	}
+}
+
+// TestStartupRestoreRecovery: RecoverRestores repairs what a killed restore
+// left next to the target.
+func TestStartupRestoreRecovery(t *testing.T) {
+	t.Run("aside with no target restores the old data", func(t *testing.T) {
+		e := newRestoreEnv(t)
+		want := treeHash(t, e.target)
+		aside := e.target + ".restore-old-crash"
+		if err := os.Rename(e.target, aside); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.b.RecoverRestores(); err != nil {
+			t.Fatal(err)
+		}
+		if got := treeHash(t, e.target); got != want {
+			t.Error("old target not restored from the aside dir")
+		}
+		if dirExists(aside) {
+			t.Error("aside kept after recovery")
+		}
+	})
+
+	t.Run("target and aside: aside deleted", func(t *testing.T) {
+		e := newRestoreEnv(t)
+		before := treeHash(t, e.target)
+		aside := e.target + ".restore-old-done"
+		writeFixtureFile(t, filepath.Join(aside, "junk"), "old target")
+		if err := e.b.RecoverRestores(); err != nil {
+			t.Fatal(err)
+		}
+		if got := treeHash(t, e.target); got != before {
+			t.Error("recovery touched a present target")
+		}
+		if dirExists(aside) {
+			t.Error("completed swap's aside not deleted")
+		}
+	})
+
+	t.Run("restore-failed dir discarded", func(t *testing.T) {
+		e := newRestoreEnv(t)
+		before := treeHash(t, e.target)
+		failed := e.target + ".restore-failed-x"
+		writeFixtureFile(t, filepath.Join(failed, "junk"), "half swapped")
+		if err := e.b.RecoverRestores(); err != nil {
+			t.Fatal(err)
+		}
+		if dirExists(failed) {
+			t.Error("restore-failed dir not discarded")
+		}
+		if got := treeHash(t, e.target); got != before {
+			t.Error("recovery touched the target")
+		}
+	})
+
+	t.Run("stale staging discarded", func(t *testing.T) {
+		e := newRestoreEnv(t)
+		stale := filepath.Join(e.b.Root, ".staging", "restore-stale")
+		writeFixtureFile(t, filepath.Join(stale, "partial"), "partial")
+		if err := e.b.RecoverRestores(); err != nil {
+			t.Fatal(err)
+		}
+		if dirExists(stale) {
+			t.Error("stale staging not discarded")
+		}
+	})
 }

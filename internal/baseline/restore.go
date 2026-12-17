@@ -60,6 +60,14 @@ func (b *Baselines) RestoreTo(ctx context.Context, baselineID, instanceID string
 	if err != nil {
 		return err
 	}
+	// The refs are a claim for the duration of the restore only: released on
+	// every outcome (a failed restore must not pin its artifacts forever).
+	claimed := false
+	defer func() {
+		if claimed {
+			_, _ = b.DB.Exec(`DELETE FROM artifact_refs WHERE ref_type = 'restore' AND ref_id = ?`, restoreID)
+		}
+	}()
 	staging := filepath.Join(b.Root, ".staging", "restore-"+restoreID)
 	if err := os.MkdirAll(staging, 0o755); err != nil {
 		return err
@@ -93,13 +101,14 @@ func (b *Baselines) RestoreTo(ctx context.Context, baselineID, instanceID string
 		return auth.Coded("RESTORE_FAILED", "baseline %s is no longer READY", baselineID)
 	}
 	for _, sha := range shas {
-		if err := refs.Add(tx, sha, "restore", instanceID); err != nil {
+		if err := refs.Add(tx, sha, "restore", restoreID); err != nil {
 			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	claimed = true
 	if afterRestoreRefCommit != nil {
 		afterRestoreRefCommit()
 	}
@@ -148,6 +157,15 @@ func (b *Baselines) RestoreTo(ctx context.Context, baselineID, instanceID string
 		if err := afterRestoreStaging(staging); err != nil {
 			return err
 		}
+	}
+	// The copy takes a while: a start that flipped the state meanwhile must
+	// abort the restore before anything is swapped.
+	cur, err := b.loadInstance(ctx, instanceID)
+	if err != nil {
+		return err
+	}
+	if cur.State != instance.STOPPED {
+		return auth.Coded("INVALID_STATE", "instance %s became %s during restore", instanceID, cur.State)
 	}
 
 	// Swap: the old target aside, the verified staging in, the old target
@@ -249,4 +267,82 @@ func uniqueSorted(in []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// RecoverRestores repairs what a killed restore left behind. Run at startup
+// before serving: per instance, a leftover aside dir is moved back when the
+// target is missing (the kill hit between the swap's two renames) and deleted
+// when the target is present (the swap completed); restore-failed dirs and
+// stale staging are discarded.
+func (b *Baselines) RecoverRestores() error {
+	rows, err := b.DB.Query(`SELECT id, COALESCE(dir, '') FROM instances`)
+	if err != nil {
+		return err
+	}
+	type inst struct{ id, dir string }
+	var insts []inst
+	for rows.Next() {
+		var in inst
+		if err := rows.Scan(&in.id, &in.dir); err != nil {
+			rows.Close()
+			return err
+		}
+		insts = append(insts, in)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, in := range insts {
+		root := in.dir
+		if root == "" {
+			if b.DataRoot == "" {
+				continue
+			}
+			root = filepath.Join(b.DataRoot, "instances", in.id)
+		}
+		if err := b.recoverInstanceRestores(root); err != nil {
+			return err
+		}
+	}
+	return b.DiscardStaging()
+}
+
+func (b *Baselines) recoverInstanceRestores(root string) error {
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(root, "server")
+	base := filepath.Base(target)
+	var asides, failed []string
+	for _, e := range entries {
+		switch {
+		case strings.HasPrefix(e.Name(), base+".restore-old-"):
+			asides = append(asides, filepath.Join(root, e.Name()))
+		case strings.HasPrefix(e.Name(), base+".restore-failed-"):
+			failed = append(failed, filepath.Join(root, e.Name()))
+		}
+	}
+	sort.Strings(asides)
+	for _, aside := range asides {
+		if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+			if err := os.Rename(aside, target); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := fsutil.SafeDeleteTree(root, aside); err != nil {
+			return err
+		}
+	}
+	for _, dir := range failed {
+		if err := fsutil.SafeDeleteTree(root, dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }

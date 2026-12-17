@@ -16,14 +16,19 @@ func (a *ArtifactRefs) trashDir() string { return filepath.Join(a.CacheDir, "tra
 // commit while the scan and the renames happen, so a restore/deploy either
 // commits first (its ref is seen and the artifact survives) or waits (the
 // artifact is parked in trash and its verify fails cleanly). Renames are undone
-// if the transaction fails; trash is deleted only after the commit and only
-// once its grace period has passed.
+// if the transaction fails. Trash is settled only after the commit: referenced
+// entries are recovered, unreferenced ones are deleted once their grace period,
+// measured from when they were parked, has passed.
 func (a *ArtifactRefs) GC(ctx context.Context) ([]string, error) {
 	if a.DB == nil || a.CacheDir == "" {
 		return nil, errors.New("artifact cache is not configured")
 	}
 	if a.beforeScan != nil {
 		a.beforeScan()
+	}
+	// Recover or purge trash left by an earlier GC before doing new work.
+	if err := a.settleTrash(ctx); err != nil {
+		return nil, err
 	}
 
 	tx, err := a.DB.BeginTx(ctx, nil) // the DSN's _txlock=immediate: BEGIN IMMEDIATE
@@ -53,6 +58,7 @@ func (a *ArtifactRefs) GC(ctx context.Context) ([]string, error) {
 		a.afterScanBeforeRename()
 	}
 
+	now := a.now()
 	var pruned []string
 	for _, sha := range names {
 		var one int
@@ -71,6 +77,11 @@ func (a *ArtifactRefs) GC(ctx context.Context) ([]string, error) {
 				return nil, err
 			}
 			renames = append(renames, rename{from: from, to: to})
+			// The grace starts when the artifact is parked, not when it was
+			// cached: rename keeps the old mtime.
+			if err := os.Chtimes(to, now, now); err != nil {
+				return nil, err
+			}
 			pruned = append(pruned, sha)
 		case err != nil:
 			return nil, err
@@ -80,7 +91,7 @@ func (a *ArtifactRefs) GC(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	committed = true
-	if err := a.purgeTrash(); err != nil {
+	if err := a.settleTrash(ctx); err != nil {
 		return pruned, err
 	}
 	return pruned, nil
@@ -106,8 +117,13 @@ func (a *ArtifactRefs) scan() ([]string, error) {
 	return names, nil
 }
 
-// purgeTrash deletes trash entries whose grace period has passed.
-func (a *ArtifactRefs) purgeTrash() error {
+// settleTrash reconciles trash with artifact_refs. A referenced entry is moved
+// back into the cache: a crash between the prune rename and its commit, or a
+// reference that committed while it was parked, must never cost a referenced
+// artifact. An unreferenced entry is deleted only after the grace has passed
+// since it was parked. It runs in its own BEGIN IMMEDIATE transaction, so no
+// reference can commit between the check and the file operation.
+func (a *ArtifactRefs) settleTrash(ctx context.Context) error {
 	entries, err := os.ReadDir(a.trashDir())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -115,22 +131,50 @@ func (a *ArtifactRefs) purgeTrash() error {
 	if err != nil {
 		return err
 	}
+	tx, err := a.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
 	now := a.now()
-	var firstErr error
 	for _, e := range entries {
-		fi, err := e.Info()
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
+		sha := e.Name()
+		from := filepath.Join(a.trashDir(), sha)
+		var one int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM artifact_refs WHERE sha256 = ? LIMIT 1`, sha).Scan(&one)
+		switch {
+		case err == nil:
+			to := filepath.Join(a.CacheDir, sha)
+			if _, statErr := os.Stat(to); statErr == nil {
+				if rmErr := os.RemoveAll(from); rmErr != nil {
+					return rmErr
+				}
+			} else if rnErr := os.Rename(from, to); rnErr != nil {
+				return rnErr
 			}
-			continue
-		}
-		if now.Sub(fi.ModTime()) < a.grace() {
-			continue
-		}
-		if err := os.RemoveAll(filepath.Join(a.trashDir(), e.Name())); err != nil && firstErr == nil {
-			firstErr = err
+		case errors.Is(err, sql.ErrNoRows):
+			fi, ierr := e.Info()
+			if ierr != nil {
+				return ierr
+			}
+			if now.Sub(fi.ModTime()) < a.grace() {
+				continue
+			}
+			if rmErr := os.RemoveAll(from); rmErr != nil {
+				return rmErr
+			}
+		default:
+			return err
 		}
 	}
-	return firstErr
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }

@@ -165,3 +165,62 @@ func TestCaptureStagingDuringGC(t *testing.T) {
 		t.Error("capture did not record baseline refs")
 	}
 }
+
+// TestGCGraceProtectsFreshlyParked: the grace starts when an artifact is
+// parked, not when it was cached. An artifact cached days ago must survive the
+// purge of the very GC call that parked it.
+func TestGCGraceProtectsFreshlyParked(t *testing.T) {
+	_, db := newBaselineStore(t)
+	cache := filepath.Join(t.TempDir(), "cache")
+	refs := &ArtifactRefs{DB: db, CacheDir: cache, TrashGrace: time.Minute}
+	sha := putArtifact(t, cache, "cached long ago")
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(filepath.Join(cache, sha), old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := refs.GC(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if artifactExists(cache, sha) {
+		t.Fatal("artifact still in the cache")
+	}
+	if !artifactExists(filepath.Join(cache, "trash"), sha) {
+		t.Fatal("artifact purged in the same call that parked it: the grace did not start at park time")
+	}
+}
+
+// TestGCTrashCrashRecovery: a crash between parking an artifact and committing
+// leaves it in trash with an old mtime while it is still referenced. The next
+// GC recovers it instead of purging it.
+func TestGCTrashCrashRecovery(t *testing.T) {
+	_, db := newBaselineStore(t)
+	cache := filepath.Join(t.TempDir(), "cache")
+	refs := &ArtifactRefs{DB: db, CacheDir: cache, TrashGrace: time.Minute}
+	sha := putArtifact(t, cache, "claimed mid-GC")
+	addRef(t, db, sha, "restore", "r1")
+
+	// Exactly what the crash leaves: the rename happened, the commit did not,
+	// so no undo ran.
+	trash := filepath.Join(cache, "trash")
+	if err := os.MkdirAll(trash, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(cache, sha), filepath.Join(trash, sha)); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(filepath.Join(trash, sha), old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := refs.GC(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !artifactExists(cache, sha) {
+		t.Error("referenced artifact was purged from trash instead of recovered")
+	}
+	if artifactExists(trash, sha) {
+		t.Error("trash copy left behind after recovery")
+	}
+}
