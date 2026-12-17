@@ -121,6 +121,23 @@ func TestHTTPSOnlyAndRedirectPolicy(t *testing.T) {
 	if filepath.Base(got) != sha256Hex(content)+".jar" {
 		t.Fatalf("got %s", got)
 	}
+
+	// A redirect to a host listed in RedirectHosts passes the policy (the
+	// connection itself then fails for a nonexistent host - the point is that
+	// the failure is NOT the redirect policy).
+	redirects, redirectsClient := tlsServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://redirect-target.invalid/x", http.StatusFound)
+	})
+	o4 := baseOpts(t, redirects.URL+"/start", content)
+	o4.Client = redirectsClient
+	o4.RedirectHosts = []string{"redirect-target.invalid"}
+	_, err = DownloadFile(context.Background(), o4)
+	if err == nil {
+		t.Fatal("expected the connection to the fake host to fail")
+	}
+	if strings.Contains(err.Error(), "REDIRECT_DENIED") {
+		t.Fatalf("allowlisted redirect host was denied: %v", err)
+	}
 }
 
 func TestDownloadTimeoutsAndMaxBytes(t *testing.T) {

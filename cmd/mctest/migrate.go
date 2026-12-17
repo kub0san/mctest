@@ -115,6 +115,7 @@ func runMigrate(args []string, stdout io.Writer) error {
 			URL:            rawURL,
 			DestDir:        pluginCache,
 			AllowedHosts:   []string{u.Hostname()},
+			RedirectHosts:  provision.GitHubAssetHosts,
 			Headers:        map[string]string{"User-Agent": ua},
 			MaxBytes:       256 << 20,
 			Timeout:        2 * time.Minute,

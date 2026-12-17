@@ -21,6 +21,7 @@ type DownloadOpts struct {
 	URL            string
 	DestDir        string
 	AllowedHosts   []string
+	RedirectHosts  []string // additional hosts a redirect may target (e.g. GitHub asset CDNs)
 	Headers        map[string]string
 	MaxBytes       int64
 	Timeout        time.Duration
@@ -91,7 +92,17 @@ func DownloadFile(ctx context.Context, o DownloadOpts) (string, error) {
 		if len(via) >= 5 {
 			return errRedirectDenied
 		}
-		if req.URL.Scheme != "https" || !hostAllowed(req.URL.Hostname()) {
+		host := req.URL.Hostname()
+		allowed := hostAllowed(host)
+		if !allowed {
+			for _, h := range o.RedirectHosts {
+				if host == h {
+					allowed = true
+					break
+				}
+			}
+		}
+		if req.URL.Scheme != "https" || !allowed {
 			return errRedirectDenied
 		}
 		return nil
