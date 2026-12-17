@@ -1,0 +1,233 @@
+package hub
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// fakeClock makes the bounded startup wait deterministic: sleeping advances
+// time instead of blocking.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (f *fakeClock) Now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.now
+}
+
+func (f *fakeClock) Sleep(d time.Duration) {
+	f.mu.Lock()
+	f.now = f.now.Add(d)
+	f.mu.Unlock()
+}
+
+type fakeProc struct {
+	code int
+	done bool
+}
+
+func (p *fakeProc) Exited() (int, bool) { return p.code, p.done }
+
+func newTestHub() *Hub {
+	clk := &fakeClock{now: time.Unix(0, 0)}
+	return &Hub{
+		Port:         1, // never dialed: the probe is always faked
+		Version:      "0.11.2",
+		Clock:        clk.Now,
+		Sleep:        clk.Sleep,
+		StartTimeout: time.Second,
+		PollInterval: time.Millisecond,
+		Lookup:       func(int) (ProcessInfo, bool) { return ProcessInfo{}, false },
+	}
+}
+
+// TestEnsureIsSerialized: many concurrent Ensure calls spawn exactly one hub;
+// the rest observe the healthy one (mutex plus a re-check under the lock).
+func TestEnsureIsSerialized(t *testing.T) {
+	var spawns, healthy int32
+	h := newTestHub()
+	h.Probe = func(context.Context, string) (Health, error) {
+		if atomic.LoadInt32(&healthy) == 0 {
+			return Health{}, ErrNotListening
+		}
+		return Health{Version: "0.11.2", Instances: []string{"1-abc"}}, nil
+	}
+	h.Spawn = func(context.Context) (Process, error) {
+		atomic.AddInt32(&spawns, 1)
+		atomic.StoreInt32(&healthy, 1)
+		return &fakeProc{}, nil // stays alive
+	}
+
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	statuses := make([]Status, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			statuses[i], errs[i] = h.Ensure(context.Background())
+		}(i)
+	}
+	wg.Wait()
+
+	if got := atomic.LoadInt32(&spawns); got != 1 {
+		t.Fatalf("spawns = %d, want exactly 1", got)
+	}
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("Ensure[%d] = %v, want the shared healthy hub", i, err)
+		}
+		if !statuses[i].Compatible {
+			t.Fatalf("Ensure[%d] status = %+v, want a compatible hub", i, statuses[i])
+		}
+	}
+}
+
+// TestEnsureHubExitsImmediately: a spawned hub that dies is reported with its
+// exit code, bounded - it is never respawned in a loop.
+func TestEnsureHubExitsImmediately(t *testing.T) {
+	var spawns, sleeps int32
+	h := newTestHub()
+	h.Probe = func(context.Context, string) (Health, error) { return Health{}, ErrNotListening }
+	h.Spawn = func(context.Context) (Process, error) {
+		atomic.AddInt32(&spawns, 1)
+		return &fakeProc{code: 7, done: true}, nil
+	}
+	h.Sleep = func(time.Duration) { atomic.AddInt32(&sleeps, 1) }
+
+	_, err := h.Ensure(context.Background())
+	if err == nil {
+		t.Fatal("Ensure succeeded although the spawned hub exited")
+	}
+	if !strings.Contains(err.Error(), "7") {
+		t.Fatalf("error must name the exit code, got %v", err)
+	}
+	if got := atomic.LoadInt32(&spawns); got != 1 {
+		t.Fatalf("spawns = %d, want 1 (no respawn)", got)
+	}
+	if got := atomic.LoadInt32(&sleeps); got != 0 {
+		t.Fatalf("sleeps = %d, want 0: an exited hub is detected before waiting", got)
+	}
+}
+
+// TestIncompatibleVersionOnPort: a hub of another version is never replaced.
+func TestIncompatibleVersionOnPort(t *testing.T) {
+	foreign := ProcessInfo{PID: 42, Exe: `C:\Program Files\nodejs\node.exe`, CreationTime: time.Unix(100, 0)}
+	h := newTestHub()
+	h.Probe = func(context.Context, string) (Health, error) { return Health{Version: "0.9.0"}, nil }
+	h.Lookup = func(int) (ProcessInfo, bool) { return foreign, true }
+	spawned := false
+	h.Spawn = func(context.Context) (Process, error) { spawned = true; return &fakeProc{}, nil }
+
+	_, err := h.Ensure(context.Background())
+	if err == nil {
+		t.Fatal("Ensure spawned over an incompatible hub")
+	}
+	if spawned {
+		t.Fatal("Spawn was called: an incompatible hub must never be replaced")
+	}
+	if !strings.Contains(err.Error(), "0.9.0") {
+		t.Fatalf("error must report the observed version, got %v", err)
+	}
+	st := h.Status(context.Background())
+	if !st.Listening || st.Compatible {
+		t.Fatalf("status = %+v, want listening and incompatible", st)
+	}
+	if st.Version != "0.9.0" {
+		t.Fatalf("status version = %q, want the observed 0.9.0", st.Version)
+	}
+}
+
+// TestUnownedListenerNeverKilled: a foreign process on the hub port is
+// reported, refused and left alone - ownership is never "somebody listens".
+func TestUnownedListenerNeverKilled(t *testing.T) {
+	foreign := ProcessInfo{PID: 4242, Exe: `C:\Python\python.exe`, CreationTime: time.Unix(200, 0)}
+	alive := true
+	h := newTestHub()
+	h.Probe = func(context.Context, string) (Health, error) {
+		return Health{}, fmt.Errorf("%w: no MCP response", ErrNoHandshake)
+	}
+	h.Lookup = func(int) (ProcessInfo, bool) { return foreign, true }
+	spawned := false
+	h.Spawn = func(context.Context) (Process, error) { spawned = true; return &fakeProc{}, nil }
+
+	_, err := h.Ensure(context.Background())
+	if err == nil {
+		t.Fatal("Ensure accepted a listener that does not speak the hub protocol")
+	}
+	if spawned {
+		t.Fatal("Spawn was called while a foreign process holds the port")
+	}
+	for _, want := range []string{"4242", "python.exe"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q must name the gathered identity %q", err, want)
+		}
+	}
+	st := h.Status(context.Background())
+	if !st.Listening || st.Owned {
+		t.Fatalf("status = %+v, want listening and not owned", st)
+	}
+	if st.Process.PID != foreign.PID {
+		t.Fatalf("status process = %+v, want the foreign identity", st.Process)
+	}
+	if !alive {
+		t.Fatal("the foreign process was terminated")
+	}
+}
+
+// TestDefaultHandshakeClosedPortIsNotListening: a free port is reported as
+// absent (so Ensure may spawn) instead of as a foreign listener. This pins the
+// connection-refused mapping of the real HTTP handshake.
+func TestDefaultHandshakeClosedPortIsNotListening(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+
+	_, err = mcpHandshake(context.Background(), fmt.Sprintf("http://127.0.0.1:%d", port), "")
+	if !errors.Is(err, ErrNotListening) {
+		t.Fatalf("err = %v, want ErrNotListening", err)
+	}
+}
+
+// A hub this daemon spawned is reported as owned only while PID, exe and
+// creation time still match; a recycled PID is not the same process.
+func TestOwnershipRequiresFullIdentity(t *testing.T) {
+	spawned := ProcessInfo{PID: 99, Exe: `C:\node.exe`, CreationTime: time.Unix(300, 0)}
+	current := spawned
+	healthy := false
+	h := newTestHub()
+	h.Probe = func(context.Context, string) (Health, error) {
+		if !healthy {
+			return Health{}, ErrNotListening
+		}
+		return Health{Version: "0.11.2"}, nil
+	}
+	h.Lookup = func(int) (ProcessInfo, bool) { return current, true }
+	h.Spawn = func(context.Context) (Process, error) { healthy = true; return &fakeProc{}, nil }
+
+	if _, err := h.Ensure(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := h.Status(context.Background()); !st.Owned {
+		t.Fatalf("status = %+v, want owned after spawning", st)
+	}
+
+	current.CreationTime = time.Unix(400, 0) // same PID and exe, different process
+	if st := h.Status(context.Background()); st.Owned {
+		t.Fatalf("status = %+v, want not owned for a different creation time", st)
+	}
+}

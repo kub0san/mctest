@@ -23,6 +23,7 @@ import (
 	"mctest/internal/daemon/api"
 	"mctest/internal/daemon/auth"
 	"mctest/internal/daemon/eula"
+	"mctest/internal/daemon/hub"
 	"mctest/internal/daemon/ws"
 	"mctest/internal/instance"
 	"mctest/internal/instance/winproc"
@@ -164,6 +165,10 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// Revoking an agent credential also revokes its Craftwire hub token.
+	const craftwireHubURL = "http://127.0.0.1:7777"
+	hubTokens := hub.NewAgentHubTokens(st.DB(), dataRoot, craftwireHubURL)
+	a.OnRevoke = hubTokens.RevokeCredential
 	events := ws.NewEventBus(st.DB())
 	events.Retention = cfg.EventRetention
 	lc := rec.Lifecycle()
@@ -201,7 +206,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		StartProcess:    startProcess,
 		JarCacheDir:     jarCacheDir,
 		ApprovedRoots:   cfg.ApprovedRoots,
-		CraftwireHubURL: "http://127.0.0.1:7777",
+		CraftwireHubURL: craftwireHubURL,
 		Readiness: instance.ReadinessConfig{
 			StartupTimeout: time.Duration(cfg.StartupTimeoutSeconds) * time.Second,
 			Stabilization:  time.Duration(cfg.StabilizationSeconds) * time.Second,

@@ -33,6 +33,10 @@ type Credential struct {
 type Authenticator struct {
 	db       *sql.DB
 	tokenDir string
+
+	// OnRevoke, when set, runs after a credential is revoked: derived
+	// credentials (hub tokens) are invalidated together with it.
+	OnRevoke func(credentialID string) error
 }
 
 // HashToken is the only form a token takes at rest.
@@ -128,6 +132,7 @@ func (a *Authenticator) Verify(token string) (Credential, error) {
 
 // Revoke deletes a credential, closes its live sessions and removes its token
 // file (admin tokens included - revoking ui/cli means editing files on disk).
+// The OnRevoke hook invalidates derived credentials (hub tokens) as well.
 func (a *Authenticator) Revoke(id string) error {
 	if err := a.closeSessions(id); err != nil {
 		return err
@@ -135,7 +140,13 @@ func (a *Authenticator) Revoke(id string) error {
 	if _, err := a.db.Exec(`DELETE FROM credentials WHERE id = ?`, id); err != nil {
 		return err
 	}
-	return a.removeTokenFile(id)
+	if err := a.removeTokenFile(id); err != nil {
+		return err
+	}
+	if a.OnRevoke != nil {
+		return a.OnRevoke(id)
+	}
+	return nil
 }
 
 // Rotate replaces the credential's token: old token stops working, sessions
