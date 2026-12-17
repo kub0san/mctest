@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"mctest/internal/baseline"
 	"mctest/internal/config"
 	"mctest/internal/daemon"
 	"mctest/internal/daemon/api"
@@ -173,6 +174,22 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 	events.Retention = cfg.EventRetention
 	lc := rec.Lifecycle()
 
+	// Baselines: discard staging dirs a killed capture left behind, then wire
+	// the capture policy from config.
+	identities := make([]baseline.Identity, 0, len(cfg.AllowedPlayerIdentities))
+	for _, name := range cfg.AllowedPlayerIdentities {
+		identities = append(identities, baseline.Identity{Name: name})
+	}
+	baselines := &baseline.Baselines{
+		DB:       st.DB(),
+		Root:     filepath.Join(dataRoot, "baselines"),
+		DataRoot: dataRoot,
+		Profile:  baseline.CaptureProfile{Allowed: identities},
+	}
+	if err := baselines.DiscardStaging(); err != nil {
+		return err
+	}
+
 	pluginCache := filepath.Join(jarCacheDir, "plugins")
 	catalog := provision.OpenCatalog(st.DB(), pluginCache, func(ctx context.Context, rawURL, sha string) (string, error) {
 		u, err := url.Parse(rawURL)
@@ -229,6 +246,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 			},
 		},
 		Recovery:   rec,
+		Baselines:  baselines,
 		Tickets:    ws.NewTicketIssuer(),
 		Events:     events,
 		ConfigPath: cfgPath,

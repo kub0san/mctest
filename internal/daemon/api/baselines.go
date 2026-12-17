@@ -1,0 +1,106 @@
+package api
+
+import (
+	"net/http"
+
+	"mctest/internal/baseline"
+	"mctest/internal/daemon/auth"
+	"mctest/internal/instance"
+)
+
+// BaselinesAPI lists, creates and reads baselines. Visibility follows the
+// permissions matrix: admins see everything, agents only their own.
+type BaselinesAPI struct {
+	Lifecycle *instance.Lifecycle
+	Baselines *baseline.Baselines
+}
+
+// RegisterRoutes mounts the baseline endpoints on mux.
+func (h *BaselinesAPI) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/baselines", h.list)
+	mux.HandleFunc("POST /api/v1/baselines", h.create)
+	mux.HandleFunc("GET /api/v1/baselines/{id}", h.get)
+}
+
+// baselineScope resolves the caller's visibility: owner "" means all rows.
+func baselineScope(r *http.Request) (owner string, all bool, err error) {
+	p, ok := auth.PrincipalFrom(r.Context())
+	if !ok {
+		return "", false, auth.Coded("UNAUTHORIZED", "authentication required")
+	}
+	if p.Internal || p.Class == "admin" {
+		return "", true, nil
+	}
+	if p.Class != "agent" {
+		return "", false, auth.Coded("FORBIDDEN_SCOPE", "agent credential required")
+	}
+	return instance.OwnerOf(p), false, nil
+}
+
+func (h *BaselinesAPI) list(w http.ResponseWriter, r *http.Request) {
+	owner, _, err := baselineScope(r)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	out, err := h.Baselines.List(r.Context(), owner)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+type createBaselineRequest struct {
+	InstanceID string `json:"instance_id"`
+	Kind       string `json:"kind"`
+}
+
+func (h *BaselinesAPI) create(w http.ResponseWriter, r *http.Request) {
+	var req createBaselineRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.InstanceID == "" {
+		http.Error(w, "INVALID_REQUEST: instance_id is required", http.StatusBadRequest)
+		return
+	}
+	kind := req.Kind
+	if kind == "" {
+		kind = baseline.KindBaseline
+	}
+	if kind != baseline.KindBaseline && kind != baseline.KindSnapshot {
+		http.Error(w, "INVALID_REQUEST: kind must be snapshot or baseline", http.StatusBadRequest)
+		return
+	}
+	if _, err := h.Lifecycle.Get(r.Context(), req.InstanceID); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	bl, err := h.Baselines.CaptureStopped(r.Context(), req.InstanceID, kind)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, bl)
+}
+
+func (h *BaselinesAPI) get(w http.ResponseWriter, r *http.Request) {
+	owner, all, err := baselineScope(r)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	bl, err := h.Baselines.Get(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	// Same shape as NOT_FOUND: an agent never learns whether another
+	// owner's baseline exists.
+	if !all && bl.Owner != owner {
+		writeServiceError(w, auth.Coded("NOT_FOUND", "baseline not found"))
+		return
+	}
+	writeJSON(w, http.StatusOK, bl)
+}

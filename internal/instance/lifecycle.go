@@ -280,6 +280,10 @@ func ownerOf(p auth.Principal) string {
 	return "user"
 }
 
+// OwnerOf is the canonical owner string a principal's instances carry. It is
+// exported so sibling services (baselines) scope rows with the same rule.
+func OwnerOf(p auth.Principal) string { return ownerOf(p) }
+
 // checkPrincipal resolves the authenticated identity and rejects revoked
 // credentials (a principal whose credential row no longer exists).
 func (l *Lifecycle) checkPrincipal(ctx context.Context, q queryer) (auth.Principal, error) {

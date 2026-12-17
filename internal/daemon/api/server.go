@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"mctest/internal/baseline"
 	"mctest/internal/buildinfo"
 	"mctest/internal/daemon"
 	"mctest/internal/daemon/auth"
@@ -37,6 +38,7 @@ type Server struct {
 	Lifecycle    *instance.Lifecycle
 	Provisioner  *instance.Provisioner
 	Provisioning *ProvisioningAPI
+	Baselines    *baseline.Baselines
 	Recovery     *daemon.Recovery
 	Eula         *eula.Eula
 	Tickets      *ws.TicketIssuer

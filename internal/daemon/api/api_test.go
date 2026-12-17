@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"mctest/internal/baseline"
 	"mctest/internal/daemon/auth"
 	"mctest/internal/daemon/sessions"
 	"mctest/internal/daemon/ws"
@@ -226,6 +227,7 @@ func newAPIDaemon(t *testing.T) *testDaemon {
 		Lifecycle:  d.Lifecycle,
 		Tickets:    d.Tickets,
 		Events:     d.Events,
+		Baselines:  &baseline.Baselines{DB: st.DB(), Root: filepath.Join(dir, "baselines"), DataRoot: dir},
 		ConfigPath: filepath.Join(dir, "config.toml"),
 		DataRoot:   dir,
 		Port:       24817,

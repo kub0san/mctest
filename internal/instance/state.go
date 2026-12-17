@@ -159,6 +159,11 @@ func (i Instance) WorkingDir(dataRoot string) string {
 	return filepath.Join(root, "server")
 }
 
+// ServerDir is the Minecraft server root under the recorded instance
+// directory. Unlike WorkingDir it has no data-root fallback: callers that may
+// hold an unprovisioned row use WorkingDir.
+func (i Instance) ServerDir() string { return filepath.Join(i.Dir, "server") }
+
 // CreateRequest is the create call's input. Owner, CredentialID, SessionID and
 // Migration are set by the service, never trusted from an agent's body.
 type CreateRequest struct {

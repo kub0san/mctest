@@ -92,8 +92,10 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		status = http.StatusTooManyRequests
 	case "PORT_UNAVAILABLE", "RECOVERY_UNCONFIRMED", "CONFLICT":
 		status = http.StatusConflict
-	case "PATH_ESCAPE", "INVALID_REQUEST", "VALIDATION":
+	case "PATH_ESCAPE", "INVALID_REQUEST", "VALIDATION", "UNRESOLVABLE_IDENTITY", "CORRUPT_USERCACHE":
 		status = http.StatusBadRequest
+	case "SERVER_RUNNING":
+		status = http.StatusConflict
 	case "TOO_LARGE":
 		status = http.StatusRequestEntityTooLarge
 	case "TIMEOUT":

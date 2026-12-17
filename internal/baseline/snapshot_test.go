@@ -1,0 +1,305 @@
+package baseline
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"mctest/internal/daemon/auth"
+	"mctest/internal/instance"
+	"mctest/internal/store"
+)
+
+func newBaselineStore(t *testing.T) (*Baselines, *sql.DB) {
+	t.Helper()
+	dir := t.TempDir()
+	s, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	b := &Baselines{DB: s.DB(), Root: filepath.Join(dir, "baselines"), DataRoot: dir}
+	return b, s.DB()
+}
+
+func seedInstance(t *testing.T, db *sql.DB, id string, st instance.State, owner, dir string) {
+	t.Helper()
+	_, err := db.Exec(`INSERT INTO instances(id, state, category, owner, cleanup_policy, heap_mb, dir)
+		VALUES (?,?,?,?,?,?,?)`, id, string(st), "temporary", owner, "immediate", 1024, dir)
+	if err != nil {
+		t.Fatalf("seed instance: %v", err)
+	}
+}
+
+func countRows(t *testing.T, db *sql.DB, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(query, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// captureFixture builds a stopped instance with a real server tree and seeds
+// its STOPPED row. It returns the instance.
+func captureFixture(t *testing.T, b *Baselines, db *sql.DB) instance.Instance {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "instances", "i1")
+	server := filepath.Join(root, "server")
+	av := testUUID("AgentView")
+	writeFixtureFile(t, filepath.Join(server, "world", "playerdata", av+".dat"), "player")
+	writeFixtureFile(t, filepath.Join(server, "world", "playerdata", testUUID("stranger")+".dat"), "player")
+	writeFixtureFile(t, filepath.Join(server, "world", "region", "r.0.0.mca"), "region")
+	writeFixtureFile(t, filepath.Join(server, "plugins", "Essentials", "userdata", "x.yml"), "plugin data")
+	writeFixtureFile(t, filepath.Join(server, "plugins", "Foo.jar"), "fake plugin jar")
+	writeFixtureFile(t, filepath.Join(server, "server.jar"), "fake server jar")
+	writeFixtureFile(t, filepath.Join(server, "server.properties"), "level-name=world\nserver-port=25565\n")
+	writeFixtureFile(t, filepath.Join(server, "config", "mctest.yml"), "secret: true\n")
+	writeFixtureFile(t, filepath.Join(server, "ops.json"), "[]")
+	writeFixtureFile(t, filepath.Join(server, "logs", "latest.log"), "not captured")
+	b.Profile = CaptureProfile{
+		Allowed:   []Identity{{Name: "AgentView"}, {Name: "qcart"}},
+		Usercache: usercacheFor("AgentView", "qcart"),
+	}
+	seedInstance(t, db, "i1", instance.STOPPED, "user", root)
+	inst, err := b.loadInstance(context.Background(), "i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return inst
+}
+
+func TestCaptureRequiresStopped(t *testing.T) {
+	b, db := newBaselineStore(t)
+	root := filepath.Join(t.TempDir(), "instances", "i1")
+	if err := os.MkdirAll(filepath.Join(root, "server"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "i1", instance.READY, "user", root)
+	_, err := b.CaptureStopped(context.Background(), "i1", "snapshot")
+	if auth.CodeOf(err) != "INVALID_STATE" {
+		t.Fatalf("err = %v, want INVALID_STATE", err)
+	}
+}
+
+func TestCaptureContentsAndAtomicity(t *testing.T) {
+	b, db := newBaselineStore(t)
+	inst := captureFixture(t, b, db)
+	ctx := context.Background()
+
+	bl, err := b.CaptureStopped(ctx, inst.ID, "snapshot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bl.State != BaselineReady || bl.Kind != "snapshot" || bl.Owner != "user" {
+		t.Fatalf("baseline = %+v", bl)
+	}
+	dir := filepath.Join(b.Root, bl.ID)
+	av := testUUID("AgentView")
+	for _, rel := range []string{
+		"manifest.json",
+		filepath.Join("world", "playerdata", av+".dat"),
+		filepath.Join("world", "region", "r.0.0.mca"),
+		filepath.Join("plugins", "Essentials", "userdata", "x.yml"),
+		"config" + string(filepath.Separator) + "mctest.yml",
+		"server.properties",
+		"ops.json",
+	} {
+		if _, err := os.Stat(filepath.Join(dir, rel)); err != nil {
+			t.Fatalf("%s not captured: %v", rel, err)
+		}
+	}
+	for _, rel := range []string{"server.jar", filepath.Join("plugins", "Foo.jar"), filepath.Join("logs", "latest.log")} {
+		if _, err := os.Stat(filepath.Join(dir, rel)); err == nil {
+			t.Fatalf("%s must not be copied", rel)
+		}
+	}
+	if hasPlayerFile(dir, "stranger") {
+		t.Fatal("stranger playerdata kept in the baseline")
+	}
+
+	// Jars are recorded by name + sha256 instead of copied.
+	got, err := b.Get(ctx, bl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantJars := map[string]bool{"server.jar": false, "plugins/Foo.jar": false}
+	for _, j := range got.Manifest.Jars {
+		if _, ok := wantJars[filepath.ToSlash(j.Path)]; ok {
+			wantJars[filepath.ToSlash(j.Path)] = true
+			if j.SHA256 == "" {
+				t.Fatalf("jar %s has no sha256", j.Path)
+			}
+		}
+	}
+	for name, seen := range wantJars {
+		if !seen {
+			t.Fatalf("jar %s not recorded", name)
+		}
+	}
+
+	// Every manifest file hash matches what is on disk.
+	for _, f := range got.Manifest.Files {
+		sum, err := hashFile(filepath.Join(dir, filepath.FromSlash(f.Path)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum != f.SHA256 {
+			t.Fatalf("%s: manifest %s != disk %s", f.Path, f.SHA256, sum)
+		}
+	}
+
+	// A copy failure leaves no row and no staging debris.
+	copyFileHook = func(src, dst string) error {
+		if strings.HasSuffix(src, "server.properties") {
+			return errors.New("simulated killed copier")
+		}
+		return nil
+	}
+	if _, err := b.CaptureStopped(ctx, inst.ID, "snapshot"); err == nil {
+		t.Fatal("capture must fail when a copy fails")
+	}
+	copyFileHook = nil
+	if n := countRows(t, db, `SELECT COUNT(*) FROM baselines`); n != 1 {
+		t.Fatalf("baselines=%d, want 1 (no half-registered row)", n)
+	}
+	entries, err := os.ReadDir(filepath.Join(b.Root, ".staging"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("staging not discarded: %v", entries)
+	}
+
+	// A staging dir left by a killed process is discarded at startup.
+	stale := filepath.Join(b.Root, ".staging", "dead", "world")
+	if err := os.MkdirAll(stale, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.DiscardStaging(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(b.Root, ".staging", "dead")); !os.IsNotExist(err) {
+		t.Fatalf("stale staging survived: %v", err)
+	}
+}
+
+func TestReportMatchesSnapshotContents(t *testing.T) {
+	b, db := newBaselineStore(t)
+	inst := captureFixture(t, b, db)
+	av := testUUID("AgentView")
+
+	afterCopyHook = func(staging string) {
+		// A plugin dir created only in the live tree must not be reported.
+		writeFixtureFile(t, filepath.Join(inst.ServerDir(), "plugins", "Ghost", "config.yml"), "live only")
+		// A file removed from the staged copy must not be listed.
+		_ = os.Remove(filepath.Join(staging, "world", "playerdata", av+".dat"))
+	}
+	defer func() { afterCopyHook = nil }()
+
+	bl, err := b.CaptureStopped(context.Background(), inst.ID, "snapshot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range bl.Manifest.UnsanitizedCategories {
+		if strings.HasPrefix(c, "Ghost:") {
+			t.Fatalf("live-only plugin dir reported: %v", bl.Manifest.UnsanitizedCategories)
+		}
+	}
+	foundEssentials := false
+	for _, c := range bl.Manifest.UnsanitizedCategories {
+		if c == "Essentials:userdata" {
+			foundEssentials = true
+		}
+	}
+	if !foundEssentials {
+		t.Fatalf("staged plugin data missing from report: %v", bl.Manifest.UnsanitizedCategories)
+	}
+	for _, f := range bl.Manifest.Files {
+		if strings.Contains(f.Path, av) {
+			t.Fatalf("removed staged file still listed: %s", f.Path)
+		}
+	}
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	return port
+}
+
+func TestCaptureExternalStoppedNeverUsesInstanceID(t *testing.T) {
+	b, db := newBaselineStore(t)
+	root := t.TempDir()
+	port := freePort(t)
+	writeFixtureFile(t, filepath.Join(root, "server.properties"), "level-name=world\nserver-port="+strconv.Itoa(port)+"\n")
+	writeFixtureFile(t, filepath.Join(root, "world", "playerdata", testUUID("AgentView")+".dat"), "player")
+	writeFixtureFile(t, filepath.Join(root, "plugins", "Essentials", "userdata", "x.yml"), "plugin data")
+
+	profile := CaptureProfile{
+		Owner:     "migration",
+		Allowed:   []Identity{{Name: "AgentView"}},
+		Usercache: usercacheFor("AgentView"),
+	}
+	id, err := b.CaptureExternalStopped(root, profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id == "" {
+		t.Fatal("no baseline id")
+	}
+	bl, err := b.Get(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bl.State != BaselineReady {
+		t.Fatalf("state = %s, want READY", bl.State)
+	}
+	if bl.InstanceID != "" {
+		t.Fatalf("external capture fabricated instance id %q", bl.InstanceID)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM instances`); n != 0 {
+		t.Fatalf("instances=%d, external capture must not create one", n)
+	}
+	// Hashes were verified: every manifest entry matches the baseline copy.
+	for _, f := range bl.Manifest.Files {
+		sum, err := hashFile(filepath.Join(b.Root, id, filepath.FromSlash(f.Path)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum != f.SHA256 {
+			t.Fatalf("%s: %s != %s", f.Path, sum, f.SHA256)
+		}
+	}
+
+	// A live session lock refuses the capture.
+	writeFixtureFile(t, filepath.Join(root, "world", "session.lock"), "locked")
+	if _, err := b.CaptureExternalStopped(root, profile); err == nil {
+		t.Fatal("session.lock must refuse the capture")
+	}
+	os.Remove(filepath.Join(root, "world", "session.lock"))
+
+	// A listening server port refuses the capture.
+	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if _, err := b.CaptureExternalStopped(root, profile); err == nil {
+		t.Fatal("a listening server port must refuse the capture")
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM baselines`); n != 1 {
+		t.Fatalf("baselines=%d, refused captures must not register", n)
+	}
+}
