@@ -1,0 +1,207 @@
+// Package mcp is the stdio MCP proxy of the daemon API. It authenticates with
+// one agent credential, registers an authoritative session at startup and
+// exposes the design §16.3 tool set. Tool inputs never carry identity: owner,
+// category, credential, session and migration come from the authenticated
+// principal only.
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// DaemonClient is the proxy's view of the daemon: authenticated HTTP calls
+// tagged with the proxy's session.
+type DaemonClient interface {
+	// Authenticate installs the bearer token read from the credential file.
+	Authenticate(token string)
+	// RegisterSession opens the authoritative session and returns its id.
+	RegisterSession(ctx context.Context, externalID string) (string, error)
+	// CloseSession closes the session (best effort on stdio EOF).
+	CloseSession(ctx context.Context, sessionID string) error
+	// Call performs one daemon request with the session header attached.
+	Call(ctx context.Context, method, path string, body any) ([]byte, error)
+}
+
+// DaemonError is one failed daemon call: the HTTP status and the API error
+// code/message the daemon reported.
+type DaemonError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *DaemonError) Error() string {
+	if e.Code != "" {
+		return e.Code + ": " + e.Message
+	}
+	return e.Message
+}
+
+// HTTPClient is the real DaemonClient over the loopback v1 API.
+type HTTPClient struct {
+	Base string
+	HTTP *http.Client
+
+	mu        sync.Mutex
+	token     string
+	sessionID string
+}
+
+// NewHTTPClient builds a client for base; hc nil means http.DefaultClient.
+func NewHTTPClient(base string, hc *http.Client) *HTTPClient {
+	return &HTTPClient{Base: strings.TrimRight(base, "/"), HTTP: hc}
+}
+
+// Authenticate installs the bearer token.
+func (c *HTTPClient) Authenticate(token string) {
+	c.mu.Lock()
+	c.token = token
+	c.mu.Unlock()
+}
+
+// SessionID is the registered session ("" before RegisterSession).
+func (c *HTTPClient) SessionID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessionID
+}
+
+func (c *HTTPClient) httpClient() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return &http.Client{Timeout: 30 * time.Second}
+}
+
+// RegisterSession posts /sessions and remembers the returned id: every later
+// request carries it as X-Mctest-Session.
+func (c *HTTPClient) RegisterSession(ctx context.Context, externalID string) (string, error) {
+	raw, err := c.call(ctx, http.MethodPost, "/api/v1/sessions", map[string]string{"external_id": externalID})
+	if err != nil {
+		return "", err
+	}
+	var sess struct{ ID string }
+	if err := json.Unmarshal(raw, &sess); err != nil {
+		return "", err
+	}
+	if sess.ID == "" {
+		return "", fmt.Errorf("daemon returned no session id")
+	}
+	c.mu.Lock()
+	c.sessionID = sess.ID
+	c.mu.Unlock()
+	return sess.ID, nil
+}
+
+// CloseSession posts /sessions/{id}/close.
+func (c *HTTPClient) CloseSession(ctx context.Context, sessionID string) error {
+	_, err := c.call(ctx, http.MethodPost, "/api/v1/sessions/"+sessionID+"/close", nil)
+	return err
+}
+
+// Call performs one request with the session header attached.
+func (c *HTTPClient) Call(ctx context.Context, method, path string, body any) ([]byte, error) {
+	return c.call(ctx, method, path, body)
+}
+
+func (c *HTTPClient) call(ctx context.Context, method, path string, body any) ([]byte, error) {
+	var rd io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.Base+path, rd)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	if c.sessionID != "" {
+		req.Header.Set("X-Mctest-Session", c.sessionID)
+	}
+	c.mu.Unlock()
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("DAEMON_UNREACHABLE: %w", err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(data))
+		if msg == "" {
+			msg = resp.Status
+		}
+		de := &DaemonError{Status: resp.StatusCode, Message: msg}
+		if code, rest, ok := strings.Cut(msg, ": "); ok && isErrorCode(code) {
+			de.Code, de.Message = code, rest
+		}
+		return nil, de
+	}
+	return data, nil
+}
+
+func isErrorCode(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'A' && r <= 'Z') && r != '_' && !(r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// Run serves the MCP stdio protocol on in/out until EOF or ctx ends. It reads
+// credFile (when non-empty) for the agent token, registers a session first and
+// closes it best-effort on exit.
+func Run(ctx context.Context, in io.Reader, out io.Writer, client DaemonClient, credFile string) error {
+	if credFile != "" {
+		b, err := os.ReadFile(credFile)
+		if err != nil {
+			return err
+		}
+		client.Authenticate(strings.TrimSpace(string(b)))
+	}
+	sessionID, err := client.RegisterSession(ctx, os.Getenv("OPENCODE_SESSION_ID"))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = client.CloseSession(closeCtx, sessionID)
+	}()
+
+	s := sdk.NewServer(&sdk.Implementation{Name: "mctest", Version: "0.1"}, nil)
+	registerTools(s, client)
+	transport := &sdk.IOTransport{Reader: io.NopCloser(in), Writer: nopWriteCloser{out}}
+	return s.Run(ctx, transport)
+}
+
+// nopWriteCloser adapts an io.Writer to the transport's io.WriteCloser.
+type nopWriteCloser struct{ io.Writer }
+
+func (nopWriteCloser) Close() error { return nil }

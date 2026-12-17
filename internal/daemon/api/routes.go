@@ -44,10 +44,10 @@ func (s *Server) routes() http.Handler {
 	return limitBody(auth.Protect(s.Port)(mux))
 }
 
-// withSession resolves X-Mctest-Session for agent credentials: the session row
-// is authoritative, must be open and must belong to the presented credential.
-// It is optional here because POST /sessions runs before the agent has one;
-// ownership checks later require the resulting Principal.SessionID.
+// withSession resolves X-Mctest-Session when a principal presents one: the
+// session row is authoritative, must be open and must belong to the presented
+// credential. It is optional here because POST /sessions runs before the agent
+// has one; ownership checks later require the resulting Principal.SessionID.
 func (s *Server) withSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, ok := auth.PrincipalFrom(r.Context())
@@ -55,17 +55,15 @@ func (s *Server) withSession(next http.Handler) http.Handler {
 			http.Error(w, "UNAUTHORIZED", http.StatusUnauthorized)
 			return
 		}
-		if p.Class == "agent" {
-			if sid := r.Header.Get("X-Mctest-Session"); sid != "" {
-				sess, err := s.Sessions.Validate(sid)
-				if err != nil || sess.CredentialID != p.CredentialID {
-					http.Error(w, "UNAUTHORIZED: invalid session", http.StatusUnauthorized)
-					return
-				}
-				p.SessionID = sid
-				r = r.WithContext(auth.WithPrincipal(r.Context(), p))
-				_ = s.Sessions.Touch(sid)
+		if sid := r.Header.Get("X-Mctest-Session"); sid != "" {
+			sess, err := s.Sessions.Validate(sid)
+			if err != nil || sess.CredentialID != p.CredentialID {
+				http.Error(w, "UNAUTHORIZED: invalid session", http.StatusUnauthorized)
+				return
 			}
+			p.SessionID = sid
+			r = r.WithContext(auth.WithPrincipal(r.Context(), p))
+			_ = s.Sessions.Touch(sid)
 		}
 		next.ServeHTTP(w, r)
 	})

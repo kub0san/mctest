@@ -54,8 +54,9 @@ func (h *ConsoleAPI) exec(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = h.S.Lifecycle.RecordActivity(r.Context(), inst.ID)
 	if h.S.Events != nil {
+		p, _ := auth.PrincipalFrom(r.Context())
 		_, _ = h.S.Events.Publish(ws.Event{
-			Type: "activity", InstanceID: inst.ID, Owner: inst.Owner,
+			Type: "activity", InstanceID: inst.ID, Owner: inst.Owner, SessionID: p.SessionID,
 			Action: "console.exec", Result: "ok", Detail: req.Command,
 		})
 	}

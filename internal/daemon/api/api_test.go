@@ -105,6 +105,37 @@ func TestAgentCredentialAndSessionFlow(t *testing.T) {
 	}
 }
 
+// TestSessionHeaderOwnership: X-Mctest-Session is authoritative only when it
+// names an open session of the authenticated credential; anything else is 401.
+func TestSessionHeaderOwnership(t *testing.T) {
+	d := newAPIDaemon(t)
+	tokA := d.mintAgent(t, "sa", false)
+	sessA := d.openSession(t, tokA)
+	tokB := d.mintAgent(t, "sb", false)
+	sessB := d.openSession(t, tokB)
+
+	if rr := d.request(t, http.MethodGet, "/api/v1/instances", tokA, sessA, nil); rr.Code != http.StatusOK {
+		t.Fatalf("own session: %d %s", rr.Code, rr.Body)
+	}
+	if rr := d.request(t, http.MethodGet, "/api/v1/instances", tokA, sessB, nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("foreign session: %d, want 401", rr.Code)
+	}
+	if rr := d.request(t, http.MethodGet, "/api/v1/instances", tokA, "bogus", nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown session: %d, want 401", rr.Code)
+	}
+	// A session is never an admin credential: presenting an agent session as
+	// the admin principal is rejected, not silently ignored.
+	if rr := d.request(t, http.MethodGet, "/api/v1/instances", d.Admin, sessA, nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("agent session as admin: %d, want 401", rr.Code)
+	}
+	if err := d.Sessions.Close(sessA); err != nil {
+		t.Fatal(err)
+	}
+	if rr := d.request(t, http.MethodGet, "/api/v1/instances", tokA, sessA, nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("closed session: %d, want 401", rr.Code)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Full daemon harness: real store, auth, sessions, lifecycle, WS transport and
 // the v1 server behind an httptest listener.
