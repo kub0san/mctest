@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -50,7 +51,7 @@ func TestStartupRecoversBaselineDirs(t *testing.T) {
 	staging := filepath.Join(b.Root, ".staging", "capture-stale")
 	write(filepath.Join(staging, "partial"), "junk")
 
-	if err := recoverBaselineDirs(b); err != nil {
+	if err := recoverBaselineDirs(context.Background(), b); err != nil {
 		t.Fatal(err)
 	}
 

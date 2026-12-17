@@ -187,7 +187,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		DataRoot: dataRoot,
 		Profile:  baseline.CaptureProfile{Allowed: identities},
 	}
-	if err := recoverBaselineDirs(baselines); err != nil {
+	if err := recoverBaselineDirs(ctx, baselines); err != nil {
 		return err
 	}
 
@@ -454,9 +454,14 @@ func daemonStatus(args []string, stdout io.Writer) error {
 
 // recoverBaselineDirs repairs a killed restore before discarding staging: the
 // aside dir may be the only good copy of an instance, so recovery runs first.
-func recoverBaselineDirs(b *baseline.Baselines) error {
+// An interrupted prune/purge leaves DELETING rows; finishing them is
+// idempotent.
+func recoverBaselineDirs(ctx context.Context, b *baseline.Baselines) error {
 	if err := b.RecoverRestores(); err != nil {
 		return err
 	}
-	return b.DiscardStaging()
+	if err := b.DiscardStaging(); err != nil {
+		return err
+	}
+	return b.ReconcileDeleting(ctx)
 }
