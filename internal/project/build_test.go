@@ -88,6 +88,9 @@ func (f *fakeProc) WaitExit(time.Duration) error { <-f.release; return nil }
 func (f *fakeProc) ExitCode() (int, bool)        { return f.code, true }
 func (f *fakeProc) KillJob() error               { f.finish(1); return nil }
 
+// CloseJob models kill-on-close: the whole fake tree dies.
+func (f *fakeProc) CloseJob() { f.finish(1) }
+
 // Close mirrors winproc.Proc: it releases the handles (which unblocks a wait)
 // and closes the pipes.
 func (f *fakeProc) Close() {
@@ -470,6 +473,79 @@ func TestBuildDrainsAfterDescendantHoldsPipe(t *testing.T) {
 type failingKillProc struct{ *fakeProc }
 
 func (f failingKillProc) KillJob() error { return errors.New("access denied") }
+
+// killFailProc observes job-handle closure and wait completion.
+type killFailProc struct {
+	*fakeProc
+	jobClosed chan struct{}
+	waited    chan struct{}
+}
+
+func newKillFailProc() *killFailProc {
+	return &killFailProc{fakeProc: newFakeProc(), jobClosed: make(chan struct{}), waited: make(chan struct{})}
+}
+
+func (f *killFailProc) KillJob() error { return errors.New("access denied") }
+
+// CloseJob models kill-on-close: the whole tree dies, so the wait completes.
+func (f *killFailProc) CloseJob() {
+	select {
+	case <-f.jobClosed:
+	default:
+		close(f.jobClosed)
+		f.fakeProc.CloseJob()
+	}
+}
+
+func (f *killFailProc) WaitExit(d time.Duration) error {
+	err := f.fakeProc.WaitExit(d)
+	close(f.waited)
+	return err
+}
+
+// TestBuildFailedKillClosesJobAndWaits: when KillJob fails, closing the job
+// handle still kills the tree (kill-on-close), and the build must not return
+// (releasing the semaphore) before the wait sees the tree gone.
+func TestBuildFailedKillClosesJobAndWaits(t *testing.T) {
+	dir := projectDir(t, "pvp-core")
+	p := newProjects(t, dir)
+	proc := newKillFailProc()
+	oldWait := killWaitTimeout
+	killWaitTimeout = 500 * time.Millisecond
+	t.Cleanup(func() {
+		killWaitTimeout = oldWait
+		proc.fakeProc.Close()
+	})
+	p.Launch = func(winproc.LaunchOpts) (BuildProcess, error) { return proc, nil }
+
+	ctx, cancel := context.WithCancel(adminCtx())
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Build(ctx, "pvp-core")
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if auth.CodeOf(err) != "BUILD_KILL_FAILED" {
+			t.Fatalf("code = %q, err = %v", auth.CodeOf(err), err)
+		}
+		select {
+		case <-proc.jobClosed:
+		default:
+			t.Fatal("job handle was not closed after a failed kill (kill-on-close never fires)")
+		}
+		select {
+		case <-proc.waited:
+		default:
+			t.Fatal("build returned before the wait completed: the tree may still run while the semaphore is free")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Build hung")
+	}
+}
 
 func TestBuildKillFailureIsReported(t *testing.T) {
 	dir := projectDir(t, "pvp-core")

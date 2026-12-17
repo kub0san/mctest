@@ -28,6 +28,7 @@ func (p *Proc) ConsoleWrite(line string) error { return ErrUnsupported }
 func (p *Proc) WaitExit(timeout time.Duration) error {
 	return ErrUnsupported
 }
-func (p *Proc) KillJob() error               { return ErrUnsupported }
-func (p *Proc) JobPIDs() ([]uint32, error)   { return nil, ErrUnsupported }
-func (p *Proc) Close()                      {}
+func (p *Proc) KillJob() error             { return ErrUnsupported }
+func (p *Proc) CloseJob()                  {}
+func (p *Proc) JobPIDs() ([]uint32, error) { return nil, ErrUnsupported }
+func (p *Proc) Close()                     {}

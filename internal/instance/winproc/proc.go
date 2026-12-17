@@ -28,6 +28,7 @@ type Proc struct {
 	stdin     io.WriteCloser
 	stdout    io.ReadCloser
 	stderr    io.ReadCloser
+	jobOnce   sync.Once
 	closeOnce sync.Once
 }
 
@@ -79,12 +80,20 @@ func (p *Proc) ExitCode() (int, bool) {
 // JobPIDs lists the processes currently contained by the job.
 func (p *Proc) JobPIDs() ([]uint32, error) { return jobPIDs(p.job) }
 
+// CloseJob releases only the job handle. Because the job is created with
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, this terminates the whole tree even when
+// TerminateJobObject failed; the process handle stays with the wait goroutine.
+// It is idempotent.
+func (p *Proc) CloseJob() {
+	p.jobOnce.Do(func() { windows.CloseHandle(p.job) })
+}
+
 // Close releases handles and pipes. It is idempotent: a second call is a
 // no-op, so a handle value recycled by another open can never be closed twice.
 func (p *Proc) Close() {
 	p.closeOnce.Do(func() {
+		p.CloseJob()
 		windows.CloseHandle(p.process)
-		windows.CloseHandle(p.job)
 		p.stdin.Close()
 		p.stdout.Close()
 		p.stderr.Close()

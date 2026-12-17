@@ -36,6 +36,9 @@ type BuildProcess interface {
 	WaitExit(timeout time.Duration) error
 	ExitCode() (int, bool)
 	KillJob() error
+	// CloseJob releases the job handle only (kill-on-close), leaving the
+	// process handle to the wait. *winproc.Proc implements it.
+	CloseJob()
 	Close()
 }
 
@@ -275,6 +278,12 @@ func (p *Projects) runBuild(ctx context.Context, entry Entry) (string, error) {
 	}
 
 	if killed {
+		if killErr != nil {
+			// TerminateJobObject failed, but the job is kill-on-close:
+			// releasing the job handle kills the tree, and the wait goroutine
+			// can then finish and release the process handle itself.
+			proc.CloseJob()
+		}
 		select {
 		case res = <-waitCh:
 		case <-time.After(killWaitTimeout):
