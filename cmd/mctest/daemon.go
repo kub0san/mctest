@@ -162,6 +162,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		DB:       st.DB(),
 		Root:     filepath.Join(dataRoot, "baselines"),
 		DataRoot: dataRoot,
+		CacheDir: filepath.Join(dataRoot, "artifacts"),
 		Profile:  baseline.CaptureProfile{Allowed: identities},
 	}
 	if err := recoverBaselineDirs(ctx, baselines); err != nil {
