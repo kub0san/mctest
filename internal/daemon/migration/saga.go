@@ -692,16 +692,15 @@ func (s *Saga) deleteOld(ctx context.Context, r *sagaRow) error {
 	if !r.ConfirmDelete {
 		return ErrConfirmRequired
 	}
+	if s.cfg.Deleter == nil {
+		return errors.New("migration: no old-folder deleter is configured")
+	}
 	// Mark the attempt durably before touching the folder: once deletion may
 	// have begun there is nothing to roll back to.
 	if err := s.setDeleteStarted(ctx, r); err != nil {
 		return err
 	}
-	if _, err := os.Stat(r.OldRoot); err == nil {
-		if err := s.cfg.Deleter.DeleteOld(ctx, r.OldRoot); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if err := s.cfg.Deleter.DeleteOld(ctx, r.OldRoot); err != nil {
 		return err
 	}
 	// The irreversible boundary is durable before anything can be reversed.

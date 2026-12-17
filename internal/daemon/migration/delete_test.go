@@ -71,6 +71,15 @@ func (e *deleteEnv) committed(t *testing.T) string {
 	return at.String
 }
 
+func (e *deleteEnv) started(t *testing.T) string {
+	t.Helper()
+	var at sql.NullString
+	if err := e.db.QueryRow(`SELECT delete_started_at FROM migration_saga WHERE id = 's1'`).Scan(&at); err != nil {
+		t.Fatal(err)
+	}
+	return at.String
+}
+
 func (e *deleteEnv) exists(t *testing.T, path string) bool {
 	t.Helper()
 	_, err := os.Stat(path)
@@ -190,6 +199,97 @@ func TestDeleteRefusesEscapingTarget(t *testing.T) {
 	}
 	if e.committed(t) != "" {
 		t.Fatal("delete_committed_at persisted after a refused deletion")
+	}
+}
+
+// TestDeleteRefusesFlagMismatch: the saga's recorded old_root is authoritative;
+// a typo'd flag must never delete the flag path.
+func TestDeleteRefusesFlagMismatch(t *testing.T) {
+	e := newDeleteEnv(t)
+	typo := filepath.Join(e.parent, "global-test-server-typo")
+	if err := os.MkdirAll(typo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.seedSaga(t, StepChatBridge, verifiedBridge(), true)
+	m := New(Config{DB: e.db, OldServerDir: typo, OldServerParent: e.parent})
+	err := m.DeleteOld(context.Background(), true)
+	if err == nil {
+		t.Fatal("a flag that disagrees with the saga's old_root was accepted")
+	}
+	if !e.exists(t, e.target) {
+		t.Fatal("the saga's recorded old_root was deleted")
+	}
+	if !e.exists(t, typo) {
+		t.Fatal("the typo'd flag path was deleted")
+	}
+	if e.committed(t) != "" {
+		t.Fatal("delete_committed_at persisted after a refused deletion")
+	}
+}
+
+// TestDeleteRefusesMissingTarget: SafeDeleteTree treats a missing folder as
+// success, so it must be refused before anything is committed.
+func TestDeleteRefusesMissingTarget(t *testing.T) {
+	e := newDeleteEnv(t)
+	e.seedSaga(t, StepChatBridge, verifiedBridge(), true)
+	if err := os.RemoveAll(e.target); err != nil {
+		t.Fatal(err)
+	}
+	err := e.migrator().DeleteOld(context.Background(), true)
+	if err == nil {
+		t.Fatal("a missing target was accepted")
+	}
+	if e.started(t) != "" || e.committed(t) != "" {
+		t.Fatalf("recorded a deletion that never happened: started=%q committed=%q", e.started(t), e.committed(t))
+	}
+}
+
+// TestDeleteTrustedParentIsFixed: the trusted parent is C:\Tools, never
+// derived from the target.
+func TestDeleteTrustedParentIsFixed(t *testing.T) {
+	e := newDeleteEnv(t)
+	m := New(Config{DB: e.db, OldServerDir: e.target})
+	if m.cfg.OldServerParent != DefaultOldServerParent {
+		t.Fatalf("trusted parent = %q, want the fixed %q", m.cfg.OldServerParent, DefaultOldServerParent)
+	}
+}
+
+// TestSagaDeleteUsesConfirmedPath: the saga's S10 delegates to the same
+// implementation - S9-verified, confirmed and launcher-evidence-recording.
+func TestDeleteSagaUsesConfirmedPath(t *testing.T) {
+	e := newDeleteEnv(t)
+	if err := os.WriteFile(filepath.Join(e.target, "TestServer.ps1"), []byte("launcher"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.seedSaga(t, StepChatBridge, verifiedBridge(), true)
+	m := New(Config{DB: e.db, OldServerDir: e.target, OldServerParent: e.parent})
+	s := NewSaga(SagaConfig{DB: e.db, Deleter: m.OldFolder()})
+	if err := s.Resume(context.Background()); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if e.exists(t, e.target) {
+		t.Fatal("the saga-driven delete did not remove the target")
+	}
+	details := strings.Join(e.journalDetails(t), "\n")
+	if !strings.Contains(details, "retired: "+filepath.Join(e.target, "TestServer.ps1")) {
+		t.Errorf("the saga-driven delete did not report the retired launcher:\n%s", details)
+	}
+	if e.committed(t) == "" {
+		t.Fatal("the saga-driven delete did not persist delete_committed_at")
+	}
+}
+
+// TestSagaDeleteWithoutDeleterDoesNotPanic: a nil Deleter is an error, never a
+// nil dereference.
+func TestDeleteSagaWithoutDeleterDoesNotPanic(t *testing.T) {
+	e := newDeleteEnv(t)
+	e.seedSaga(t, StepChatBridge, verifiedBridge(), true)
+	s := NewSaga(SagaConfig{DB: e.db})
+	if err := s.Resume(context.Background()); err == nil {
+		t.Fatal("want an error for a saga with no deleter")
+	}
+	if !e.exists(t, e.target) {
+		t.Fatal("target was deleted without a deleter")
 	}
 }
 

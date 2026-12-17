@@ -26,6 +26,10 @@ const (
 	// its profile and ops from.
 	DefaultOldServerDir = `C:\Tools\global-test-server-26.3`
 
+	// DefaultOldServerParent is the trusted parent the old folder is deleted
+	// from. It is fixed, never derived from the target.
+	DefaultOldServerParent = `C:\Tools`
+
 	// PaperVersion and RequiredJavaMajor are the new global's software floor
 	// (A1: Paper 26.3 STABLE, Zulu 25).
 	PaperVersion      = "26.3"
@@ -68,8 +72,7 @@ func New(cfg Config) *Migrator {
 		cfg.OldServerDir = DefaultOldServerDir
 	}
 	if cfg.OldServerParent == "" {
-		// The trusted parent of the default target is exactly C:\Tools.
-		cfg.OldServerParent = filepath.Dir(cfg.OldServerDir)
+		cfg.OldServerParent = DefaultOldServerParent
 	}
 	if len(cfg.AllowedOps) == 0 {
 		cfg.AllowedOps = append([]string(nil), DefaultOps...)
