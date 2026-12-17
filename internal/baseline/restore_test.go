@@ -383,11 +383,17 @@ func TestStartupRestoreRecovery(t *testing.T) {
 		}
 	})
 
-	t.Run("stale staging discarded", func(t *testing.T) {
+	t.Run("staging is left to DiscardStaging", func(t *testing.T) {
 		e := newRestoreEnv(t)
 		stale := filepath.Join(e.b.Root, ".staging", "restore-stale")
 		writeFixtureFile(t, filepath.Join(stale, "partial"), "partial")
 		if err := e.b.RecoverRestores(); err != nil {
+			t.Fatal(err)
+		}
+		if !dirExists(stale) {
+			t.Error("RecoverRestores discarded staging on its own; startup must recover restores first")
+		}
+		if err := e.b.DiscardStaging(); err != nil {
 			t.Fatal(err)
 		}
 		if dirExists(stale) {

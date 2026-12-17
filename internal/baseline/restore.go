@@ -270,10 +270,11 @@ func uniqueSorted(in []string) []string {
 }
 
 // RecoverRestores repairs what a killed restore left behind. Run at startup
-// before serving: per instance, a leftover aside dir is moved back when the
-// target is missing (the kill hit between the swap's two renames) and deleted
-// when the target is present (the swap completed); restore-failed dirs and
-// stale staging are discarded.
+// before serving, BEFORE DiscardStaging: per instance, a leftover aside dir is
+// moved back when the target is missing (the kill hit between the swap's two
+// renames) and deleted when the target is present (the swap completed);
+// restore-failed dirs are discarded. Staging is left to DiscardStaging, which
+// startup runs after this.
 func (b *Baselines) RecoverRestores() error {
 	rows, err := b.DB.Query(`SELECT id, COALESCE(dir, '') FROM instances`)
 	if err != nil {
@@ -305,7 +306,7 @@ func (b *Baselines) RecoverRestores() error {
 			return err
 		}
 	}
-	return b.DiscardStaging()
+	return nil
 }
 
 func (b *Baselines) recoverInstanceRestores(root string) error {

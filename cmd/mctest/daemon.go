@@ -174,8 +174,9 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 	events.Retention = cfg.EventRetention
 	lc := rec.Lifecycle()
 
-	// Baselines: discard staging dirs a killed capture left behind, then wire
-	// the capture policy from config.
+	// Baselines: recover a killed restore (its aside dir may be the only good
+	// copy of an instance) before discarding staging, then wire the capture
+	// policy from config.
 	identities := make([]baseline.Identity, 0, len(cfg.AllowedPlayerIdentities))
 	for _, name := range cfg.AllowedPlayerIdentities {
 		identities = append(identities, baseline.Identity{Name: name})
@@ -186,7 +187,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		DataRoot: dataRoot,
 		Profile:  baseline.CaptureProfile{Allowed: identities},
 	}
-	if err := baselines.DiscardStaging(); err != nil {
+	if err := recoverBaselineDirs(baselines); err != nil {
 		return err
 	}
 
@@ -449,4 +450,13 @@ func daemonStatus(args []string, stdout io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "daemon running at %s\n", base)
 	return nil
+}
+
+// recoverBaselineDirs repairs a killed restore before discarding staging: the
+// aside dir may be the only good copy of an instance, so recovery runs first.
+func recoverBaselineDirs(b *baseline.Baselines) error {
+	if err := b.RecoverRestores(); err != nil {
+		return err
+	}
+	return b.DiscardStaging()
 }
