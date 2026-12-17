@@ -1,0 +1,33 @@
+//go:build windows
+
+package instance_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+// TestJunctionInsideWorldRemovedTargetIntact (T21): the reset walk unlinks a
+// junction inside the world instead of traversing it, so the world is deleted
+// while the junction's target survives.
+func TestJunctionInsideWorldRemovedTargetIntact(t *testing.T) {
+	f := newResetFixture(t)
+	outside := filepath.Join(f.root, "precious")
+	marker := filepath.Join(outside, "precious.txt")
+	mustWriteFile(t, marker, "keep me")
+	link := filepath.Join(f.serverDir, "world", "linked")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, outside).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J: %v\n%s", err, out)
+	}
+
+	if err := f.r.WorldReset(f.ctx, f.id, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	mustNotExist(t, filepath.Join(f.serverDir, "world"))
+	mustExist(t, marker)
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("junction target must survive: %v", err)
+	}
+}
