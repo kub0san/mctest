@@ -48,7 +48,7 @@ func (l *Lifecycle) ReserveCreateTx(ctx context.Context, tx *sql.Tx, req CreateR
 	countsRAM := req.Autostart
 	needRAM := 0
 	if countsRAM {
-		needRAM = req.HeapMB + NonHeapPerInstanceMB
+		needRAM = req.HeapMB + l.nonHeapMB()
 	}
 
 	active, err := activeCountTx(ctx, tx)
@@ -60,7 +60,7 @@ func (l *Lifecycle) ReserveCreateTx(ctx context.Context, tx *sql.Tx, req CreateR
 			"instance limit reached: %d active of %d", active, l.cfg.MaxConcurrentInstances)
 	}
 
-	ramUsed, err := ramUsedTx(ctx, tx, "")
+	ramUsed, err := l.ramUsedTx(ctx, tx, "")
 	if err != nil {
 		return Reservation{}, err
 	}
@@ -120,7 +120,7 @@ func (l *Lifecycle) ReserveCreateTx(ctx context.Context, tx *sql.Tx, req CreateR
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO reservations(id, instance_id, operation_id, heap_mb,
 			non_heap_mb, disk_estimate_bytes, slot, counts_ram) VALUES (?,?,?,?,?,?,?,?)`,
-		resID, instanceID, opID, req.HeapMB, NonHeapPerInstanceMB, DiskEstimatePerInstanceBytes, slot.Index, counts); err != nil {
+		resID, instanceID, opID, req.HeapMB, l.nonHeapMB(), DiskEstimatePerInstanceBytes, slot.Index, counts); err != nil {
 		return Reservation{}, err
 	}
 	return Reservation{
@@ -128,7 +128,7 @@ func (l *Lifecycle) ReserveCreateTx(ctx context.Context, tx *sql.Tx, req CreateR
 		InstanceID:        instanceID,
 		OperationID:       opID,
 		HeapMB:            req.HeapMB,
-		NonHeapMB:         NonHeapPerInstanceMB,
+		NonHeapMB:         l.nonHeapMB(),
 		DiskEstimateBytes: DiskEstimatePerInstanceBytes,
 		Slot:              slot.Index,
 	}, nil
@@ -174,14 +174,14 @@ func (l *Lifecycle) RecheckStartTx(ctx context.Context, tx *sql.Tx, instanceID s
 	if inst.State != STOPPED && inst.State != FAILED {
 		return auth.Coded("INVALID_STATE", "cannot start instance in state %s", inst.State)
 	}
-	ramUsed, err := ramUsedTx(ctx, tx, instanceID)
+	ramUsed, err := l.ramUsedTx(ctx, tx, instanceID)
 	if err != nil {
 		return err
 	}
-	if ramUsed+inst.HeapMB+NonHeapPerInstanceMB > l.cfg.RAMBudgetMB {
+	if ramUsed+inst.HeapMB+l.nonHeapMB() > l.cfg.RAMBudgetMB {
 		return auth.Coded("QUOTA_EXCEEDED",
 			"RAM quota exceeded at start: %d MB used + %d MB requested > %d MB budget",
-			ramUsed, inst.HeapMB+NonHeapPerInstanceMB, l.cfg.RAMBudgetMB)
+			ramUsed, inst.HeapMB+l.nonHeapMB(), l.cfg.RAMBudgetMB)
 	}
 	var slot int
 	err = tx.QueryRowContext(ctx, `SELECT slot FROM ports WHERE instance_id = ?`, instanceID).Scan(&slot)
@@ -216,12 +216,12 @@ func activeCountTx(ctx context.Context, tx *sql.Tx) (int, error) {
 // instances plus held reservations that count RAM. A running instance is not
 // double-counted with its own reservation. exclude drops one instance's
 // reservation (used by RecheckStartTx).
-func ramUsedTx(ctx context.Context, tx *sql.Tx, exclude string) (int, error) {
+func (l *Lifecycle) ramUsedTx(ctx context.Context, tx *sql.Tx, exclude string) (int, error) {
 	var running int
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(i.heap_mb + ?), 0) FROM instances i
 			WHERE i.state IN ('STARTING','READY','STOPPING')
 			  AND NOT EXISTS (SELECT 1 FROM reservations r WHERE r.instance_id = i.id AND r.released_at IS NULL)`,
-		NonHeapPerInstanceMB).Scan(&running); err != nil {
+		l.nonHeapMB()).Scan(&running); err != nil {
 		return 0, err
 	}
 	var reserved int
@@ -230,7 +230,7 @@ func ramUsedTx(ctx context.Context, tx *sql.Tx, exclude string) (int, error) {
 		exclude).Scan(&reserved); err != nil {
 		return 0, err
 	}
-	return DaemonReserveMB + running + reserved, nil
+	return l.daemonReserveMB() + running + reserved, nil
 }
 
 // diskUsedTx is the disk already committed: held reservations plus estimated

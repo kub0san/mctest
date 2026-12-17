@@ -543,42 +543,42 @@ func (s *Saga) reassignTx(ctx context.Context, r *sagaRow) (instance.Slot, error
 	}
 	defer tx.Rollback()
 
-	var global instance.Slot
-	globalErr := tx.QueryRowContext(ctx, `SELECT slot, game, devmcp, paperws FROM ports WHERE instance_id = 'global'`).
-		Scan(&global.Index, &global.Game, &global.DevMCP, &global.PaperWS)
-	if globalErr != nil && !errors.Is(globalErr, sql.ErrNoRows) {
-		return instance.Slot{}, globalErr
+	var newSlot sql.NullInt64
+	newErr := tx.QueryRowContext(ctx, `SELECT slot FROM ports WHERE instance_id = ?`, r.NewInstanceID).Scan(&newSlot)
+	if newErr != nil && !errors.Is(newErr, sql.ErrNoRows) {
+		return instance.Slot{}, newErr
 	}
-	var newRows, lockRows int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM ports WHERE instance_id = ?`, r.NewInstanceID).Scan(&newRows); err != nil {
-		return instance.Slot{}, err
-	}
+	var lockRows int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM ports WHERE instance_id = ?`, MigrationLockID).Scan(&lockRows); err != nil {
 		return instance.Slot{}, err
 	}
-	already := globalErr == nil && global.Index == 0 && global.Game == 25566 &&
-		global.DevMCP == 25374 && global.PaperWS == 25575 && newRows == 0 && lockRows == 0
+	// Already done: the instance itself holds slot 0 and the migration lock is
+	// released. No row under 'global' is required - the instance keeps its id.
+	already := newErr == nil && newSlot.Int64 == 0 && lockRows == 0
+	var global instance.Slot
 	if !already {
-		if newRows > 0 {
+		if newErr == nil {
 			global, err = s.cfg.Ports.ReassignGlobalTx(ctx, tx, r.NewInstanceID)
 			if err != nil {
 				return instance.Slot{}, err
 			}
 		} else {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM ports WHERE instance_id = 'global'`); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM ports WHERE instance_id IN (?, 'global')`, r.NewInstanceID); err != nil {
 				return instance.Slot{}, err
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO ports(instance_id, slot, game, devmcp, paperws)
-				VALUES ('global', 0, 25566, 25374, 25575)`); err != nil {
+				VALUES (?, 0, 25566, 25374, 25575)`, r.NewInstanceID); err != nil {
 				return instance.Slot{}, err
 			}
-			global = instance.Slot{Index: 0, InstanceID: "global", Game: 25566, DevMCP: 25374, PaperWS: 25575}
+			global = instance.Slot{Index: 0, InstanceID: r.NewInstanceID, Game: 25566, DevMCP: 25374, PaperWS: 25575}
 		}
 		// Exactly-once release: ReleaseTx only deletes the migration-lock row,
 		// so a resume can never free a slot another create now holds.
 		if err := s.cfg.Ports.ReleaseTx(ctx, tx, MigrationLockID); err != nil {
 			return instance.Slot{}, err
 		}
+	} else {
+		global = instance.Slot{Index: int(newSlot.Int64), InstanceID: r.NewInstanceID, Game: 25566, DevMCP: 25374, PaperWS: 25575}
 	}
 	// ReassignGlobalTx never updates instances.slot: do it here so the row
 	// agrees with the ports table after the cutover.
@@ -589,7 +589,6 @@ func (s *Saga) reassignTx(ctx context.Context, r *sagaRow) (instance.Slot, error
 	if err := tx.Commit(); err != nil {
 		return instance.Slot{}, err
 	}
-	global.InstanceID = "global"
 	return global, nil
 }
 
@@ -818,6 +817,12 @@ func (s *Saga) reverseSlot(ctx context.Context, r *sagaRow) error {
 	}
 	if (!recorded.Valid || recorded.Int64 != 0) && portsRows > 0 {
 		return tx.Commit() // already reversed
+	}
+
+	// The new instance holds slot 0 under its own id; free it before the old
+	// server's 'global' row can take slot 0 again.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM ports WHERE instance_id = ?`, r.NewInstanceID); err != nil {
+		return err
 	}
 
 	// The old server owns slot 0 again.

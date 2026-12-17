@@ -239,9 +239,9 @@ func TestReassignMovesAllThreePorts(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int
-	s.DB().QueryRow("SELECT COUNT(*) FROM ports WHERE instance_id='global'").Scan(&n)
+	s.DB().QueryRow("SELECT COUNT(*) FROM ports WHERE instance_id='migration-src'").Scan(&n)
 	if n != 1 {
-		t.Fatalf("global row count = %d", n)
+		t.Fatalf("migration-src row count = %d", n)
 	}
 	s.DB().QueryRow("SELECT COUNT(*) FROM ports WHERE slot=?", mig.Index).Scan(&n)
 	if n != 0 {

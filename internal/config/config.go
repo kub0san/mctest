@@ -42,6 +42,24 @@ type Config struct {
 	// EventRetention bounds the events/activity table (cursor replay window).
 	EventRetention int `toml:"event_retention"`
 
+	// SessionLeaseMinutes is an agent session's lease; activity renews it
+	// (default 10).
+	SessionLeaseMinutes int `toml:"session_lease_minutes"`
+	// AgentCredentialTTLDays expires minted agent credentials after N days;
+	// 0 means they never expire.
+	AgentCredentialTTLDays int `toml:"agent_credential_ttl_days"`
+	// NonHeapAllowanceMB is the per-instance non-heap RAM allowance and
+	// DaemonReserveMB is RAM kept for the daemon itself (§10.4).
+	NonHeapAllowanceMB int `toml:"non_heap_allowance_mb"`
+	DaemonReserveMB    int `toml:"daemon_reserve_mb"`
+	// RAMWarnPercent / RAMBlockPercent are the budget thresholds reported by
+	// diagnostics (70 / 85).
+	RAMWarnPercent  int `toml:"ram_warn_percent"`
+	RAMBlockPercent int `toml:"ram_block_percent"`
+	// ServerStopTimeoutSeconds bounds a graceful server stop before the job
+	// is terminated (default 120).
+	ServerStopTimeoutSeconds int `toml:"server_stop_timeout_seconds"`
+
 	// CleanupPlayerRecheckSeconds is the re-check interval while a destroy is
 	// deferred by online players (default 30).
 	CleanupPlayerRecheckSeconds int `toml:"cleanup_player_recheck_seconds"`
@@ -93,6 +111,14 @@ func Default() Config {
 		DBBackupRetention:       10,
 		EventRetention:          1000,
 
+		SessionLeaseMinutes:      10,
+		AgentCredentialTTLDays:   0,
+		NonHeapAllowanceMB:       512,
+		DaemonReserveMB:          256,
+		RAMWarnPercent:           70,
+		RAMBlockPercent:          85,
+		ServerStopTimeoutSeconds: 120,
+
 		CleanupPlayerRecheckSeconds: 30,
 		IdlePlayerPollSeconds:       60,
 		StartupTimeoutSeconds:       180,
@@ -126,6 +152,21 @@ func (c Config) Validate() error {
 	}
 	if c.EventRetention < 1 {
 		return fmt.Errorf("event_retention must be >= 1")
+	}
+	if c.SessionLeaseMinutes < 1 {
+		return fmt.Errorf("session_lease_minutes must be >= 1")
+	}
+	if c.AgentCredentialTTLDays < 0 {
+		return fmt.Errorf("agent_credential_ttl_days must be >= 0")
+	}
+	if c.NonHeapAllowanceMB < 0 || c.DaemonReserveMB < 0 {
+		return fmt.Errorf("non_heap_allowance_mb and daemon_reserve_mb must be >= 0")
+	}
+	if c.RAMWarnPercent < 0 || c.RAMWarnPercent > 100 || c.RAMBlockPercent < c.RAMWarnPercent || c.RAMBlockPercent > 100 {
+		return fmt.Errorf("ram_warn_percent/ram_block_percent must satisfy 0 <= warn <= block <= 100")
+	}
+	if c.ServerStopTimeoutSeconds < 1 {
+		return fmt.Errorf("server_stop_timeout_seconds must be >= 1")
 	}
 	if c.CleanupPlayerRecheckSeconds < 1 {
 		return fmt.Errorf("cleanup_player_recheck_seconds must be >= 1")

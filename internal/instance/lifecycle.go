@@ -50,6 +50,11 @@ type LifecycleConfig struct {
 	// TempTTLHours is the TTL of an agent temporary instance that requests
 	// none (config temp_ttl_hours, default 8).
 	TempTTLHours int
+	// NonHeapAllowanceMB is the per-instance non-heap RAM allowance and
+	// DaemonReserveMB is RAM kept for the daemon (config
+	// non_heap_allowance_mb / daemon_reserve_mb, §10.4).
+	NonHeapAllowanceMB int
+	DaemonReserveMB    int
 
 	// StartProcess launches a server process. Nil means this build cannot
 	// launch one yet: the operation stays running in STARTING for the
@@ -147,6 +152,20 @@ func nullStr(s string) any {
 		return nil
 	}
 	return s
+}
+
+func (l *Lifecycle) nonHeapMB() int {
+	if l.cfg.NonHeapAllowanceMB > 0 {
+		return l.cfg.NonHeapAllowanceMB
+	}
+	return NonHeapPerInstanceMB
+}
+
+func (l *Lifecycle) daemonReserveMB() int {
+	if l.cfg.DaemonReserveMB > 0 {
+		return l.cfg.DaemonReserveMB
+	}
+	return DaemonReserveMB
 }
 
 // ---------------------------------------------------------------------------

@@ -530,8 +530,8 @@ func TestJournalResumeInspectsActualState(t *testing.T) {
 		t.Fatalf("S4 after entries = %d, want 0 (the step was in flight)", n)
 	}
 	// The DB reassignment happened; the file/config reconcile did not.
-	if s := slotOf(t, e.db, "global"); s.Index != 0 {
-		t.Fatalf("global slot = %d, want 0", s.Index)
+	if s := slotOf(t, e.db, "i-new"); s.Index != 0 {
+		t.Fatalf("i-new slot = %d, want 0", s.Index)
 	}
 	propsPath := filepath.Join(e.inst.Dir, "server", "server.properties")
 	if got := parseProperties(t, propsPath)["server-port"]; got != itoa(e.newSlot.Game) {
@@ -781,9 +781,9 @@ func TestCutoverDryRun(t *testing.T) {
 		t.Fatalf("run: %v", err)
 	}
 
-	g := slotOf(t, e.db, "global")
+	g := slotOf(t, e.db, "i-new")
 	if g.Index != 0 || g.Game != 25566 || g.DevMCP != 25374 || g.PaperWS != 25575 {
-		t.Fatalf("global ports = %+v, want slot 0", g)
+		t.Fatalf("i-new ports = %+v, want slot 0", g)
 	}
 	if n := portCount(t, e.db, MigrationLockID); n != 0 {
 		t.Fatalf("migration slot rows = %d, want 0", n)

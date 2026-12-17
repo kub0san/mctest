@@ -122,7 +122,9 @@ func (pm *PortManager) ReleaseTx(ctx context.Context, tx *sql.Tx, instanceID str
 }
 
 // ReassignGlobalTx moves instanceID onto slot 0 in one transaction, freeing
-// its old slot and replacing any previous global row (migration cutover).
+// its old slot and replacing any previous global row (migration cutover). The
+// reservation stays keyed to instanceID: the instance keeps its id, and
+// loadInstance/RecheckStartTx look the row up by that id.
 func (pm *PortManager) ReassignGlobalTx(ctx context.Context, tx *sql.Tx, instanceID string) (Slot, error) {
 	var oldIndex int
 	err := tx.QueryRowContext(ctx, `SELECT slot FROM ports WHERE instance_id = ?`, instanceID).Scan(&oldIndex)
@@ -135,7 +137,7 @@ func (pm *PortManager) ReassignGlobalTx(ctx context.Context, tx *sql.Tx, instanc
 	if _, err := tx.ExecContext(ctx, `DELETE FROM ports WHERE instance_id IN (?, 'global')`, instanceID); err != nil {
 		return Slot{}, err
 	}
-	s := Slot{Index: 0, InstanceID: "global", Game: gameBase, DevMCP: devMCPBase, PaperWS: paperWSBase}
+	s := Slot{Index: 0, InstanceID: instanceID, Game: gameBase, DevMCP: devMCPBase, PaperWS: paperWSBase}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO ports(instance_id, slot, game, devmcp, paperws) VALUES (?,?,?,?,?)`,
 		s.InstanceID, s.Index, s.Game, s.DevMCP, s.PaperWS); err != nil {

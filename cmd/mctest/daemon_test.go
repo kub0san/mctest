@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"mctest/internal/baseline"
+	"mctest/internal/config"
 	"mctest/internal/store"
 )
 
@@ -62,5 +66,81 @@ func TestStartupRecoversBaselineDirs(t *testing.T) {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Errorf("%s was not cleaned up", path)
 		}
+	}
+}
+
+// TestDaemonMaintenanceSweepsExpiredTempInstance is the production wiring for
+// the cleanup sweeper: a running daemon (daemonServe, the same path as
+// `mctest daemon run`) must apply the TTL policy to an expired temporary
+// instance and delete it. Without the maintenance loop the instance leaks.
+func TestDaemonMaintenanceSweepsExpiredTempInstance(t *testing.T) {
+	root := t.TempDir()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+
+	cfg := config.Default()
+	cfg.DaemonPort = port
+	if err := config.Save(configPath(root), cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	instDir := filepath.Join(root, "instances", "i-expired")
+	if err := os.MkdirAll(instDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(root, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Hour).UTC().Format("2006-01-02T15:04:05.000Z07:00")
+	if _, err := st.DB().Exec(`INSERT INTO instances(id, state, category, owner, cleanup_policy,
+			ttl_hours, expires_at, heap_mb, dir, last_activity_at)
+		VALUES ('i-expired','STOPPED','temporary','agent:cred:sess','timeout',1,?,1024,?,?)`,
+		past, instDir, past); err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	st.Close()
+
+	old := maintenanceInterval
+	maintenanceInterval = 10 * time.Millisecond
+	defer func() { maintenanceInterval = old }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- daemonServe(ctx, root, io.Discard) }()
+
+	probe, err := store.Open(filepath.Join(root, "db.sqlite"))
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatal(err)
+	}
+	defer probe.Close()
+
+	deadline := time.Now().Add(15 * time.Second)
+	var state string
+	for {
+		err := probe.DB().QueryRow(`SELECT state FROM instances WHERE id = 'i-expired'`).Scan(&state)
+		if err == nil && state == "DELETED" {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatalf("the expired temporary instance was not cleaned by the running daemon (state %q, err %v)", state, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(instDir); !os.IsNotExist(err) {
+		t.Fatalf("instance dir still present after cleanup: %v", err)
+	}
+	cancel()
+	if err := <-done; err != nil && err != context.Canceled {
+		t.Fatalf("daemonServe: %v", err)
 	}
 }

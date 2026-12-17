@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -468,5 +469,74 @@ func TestRestartNeverRunsSessionCleanup(t *testing.T) {
 	}
 	if got := instanceState(t, db, "inst-1"); got != READY {
 		t.Fatalf("instance state after restart = %s, want READY", got)
+	}
+}
+
+// TestStartAfterReassignGlobal proves the cutover's slot-0 reassignment keeps
+// the ports row keyed to the instance id: loadInstance and RecheckStartTx look
+// it up by that id, so a migrated global can start (and reset) afterwards.
+func TestStartAfterReassignGlobal(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "i-new")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "i-new", STOPPED, Temporary, "migration", PreserveManual, dir)
+
+	cfg := LifecycleConfig{}
+	fakeHooks(&cfg)
+	l := testLifecycle(t, db, cfg)
+	ctx := internalCtx()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ports.AllocateTx(ctx, tx, "i-new"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ports.ReassignGlobalTx(ctx, tx, "i-new"); err != nil {
+		t.Fatal(err)
+	}
+	// The saga records the slot on the instance row in the same transaction.
+	if _, err := tx.ExecContext(ctx, `UPDATE instances SET slot = 0 WHERE id = 'i-new'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	inst, err := loadInstance(ctx, db, "i-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inst.Slot.Index != 0 || inst.Slot.Game != 25566 {
+		t.Fatalf("slot after reassign = %+v, want slot 0", inst.Slot)
+	}
+
+	tx, err = db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = l.RecheckStartTx(ctx, tx, "i-new")
+	tx.Rollback()
+	if err != nil {
+		t.Fatalf("RecheckStartTx after reassign: %v", err)
+	}
+
+	// Start bind-tests the real slot-0 ports; skip when this host already
+	// holds them (e.g. the real server is running) instead of touching it.
+	for _, port := range []int{25566, 25374, 25575} {
+		ln, lerr := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if lerr != nil {
+			t.Skipf("slot-0 port %d is in use on this host", port)
+		}
+		ln.Close()
+	}
+	op, err := l.Start(ctx, "i-new")
+	if err != nil {
+		t.Fatalf("start after reassign: %v", err)
+	}
+	if op.State != OpSucceeded {
+		t.Fatalf("start operation = %+v, want succeeded", op)
 	}
 }

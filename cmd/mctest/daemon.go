@@ -25,6 +25,7 @@ import (
 	"mctest/internal/daemon/auth"
 	"mctest/internal/daemon/eula"
 	"mctest/internal/daemon/hub"
+	"mctest/internal/daemon/sessions"
 	"mctest/internal/daemon/ws"
 	"mctest/internal/instance"
 	"mctest/internal/instance/winproc"
@@ -148,7 +149,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 			PlayerRecheck:  time.Duration(cfg.CleanupPlayerRecheckSeconds) * time.Second,
 			IdlePlayerPoll: time.Duration(cfg.IdlePlayerPollSeconds) * time.Second,
 		},
-		SessionLeaseMinutes: 10,
+		SessionLeaseMinutes: cfg.SessionLeaseMinutes,
 	})
 	if err != nil {
 		return err
@@ -276,13 +277,61 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 	}
 	// Periodic verified backups along the same path the recovery test uses.
 	if cfg.DBBackupIntervalHours > 0 {
+		st.ConfigureBackups(filepath.Join(dataRoot, "backups"), cfg.DBBackupRetention)
 		go st.StartBackupTimer(ctx, time.Duration(cfg.DBBackupIntervalHours)*time.Hour, nil)
 	}
+	// Periodic maintenance: the session sweeper is what makes TTL/idle/session-
+	// end cleanup and the §10.6 policies real in production. Baseline retention
+	// and artifact GC ride the same loop.
+	retention := &baseline.Retention{
+		Baselines:       baselines,
+		MaxCount:        cfg.RetentionMaxBaselines,
+		DiskBudgetBytes: int64(cfg.DiskBudgetGB) << 30,
+	}
+	refs := &baseline.ArtifactRefs{DB: st.DB(), CacheDir: baselines.CacheDir}
+	go runMaintenance(ctx, sessions.NewSweeper(rec.Sessions(), rec.Cleanup()), retention, refs, stdout)
 	fmt.Fprintf(stdout, "mctest daemon listening on 127.0.0.1:%d\n", cfg.DaemonPort)
 	return srv.ListenAndServe(ctx)
 }
 
 func pidFilePath(root string) string { return filepath.Join(root, "daemon.pid") }
+
+// maintenanceInterval is how often the daemon runs the session sweeper,
+// baseline retention and artifact GC. A variable so tests can shorten it.
+var maintenanceInterval = 30 * time.Second
+
+// runMaintenance drives the periodic cleanup until ctx ends. Each pass is the
+// same policy applier used by the API: expired sessions, TTL/idle instances,
+// then baseline retention and unreferenced artifact GC. Failures are logged and
+// retried on the next tick, never fatal to the daemon.
+func runMaintenance(ctx context.Context, sweeper *sessions.Sweeper, retention *baseline.Retention, refs *baseline.ArtifactRefs, out io.Writer) {
+	pass := func() {
+		if err := sweeper.RunOnce(ctx); err != nil && ctx.Err() == nil {
+			fmt.Fprintf(out, "maintenance: session sweep: %v\n", err)
+		}
+		if retention != nil {
+			if _, err := retention.Prune(ctx); err != nil && ctx.Err() == nil {
+				fmt.Fprintf(out, "maintenance: baseline retention: %v\n", err)
+			}
+		}
+		if refs != nil && refs.CacheDir != "" {
+			if _, err := refs.GC(ctx); err != nil && ctx.Err() == nil {
+				fmt.Fprintf(out, "maintenance: artifact GC: %v\n", err)
+			}
+		}
+	}
+	pass()
+	ticker := time.NewTicker(maintenanceInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pass()
+		}
+	}
+}
 
 // projectOverrides converts the config table into the registry's override type.
 func projectOverrides(in map[string]config.ProjectOverride) map[string]project.Override {

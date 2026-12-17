@@ -169,8 +169,8 @@ func (d *Diagnostics) checkPorts(ctx context.Context) Check {
 
 	if len(running) == 0 {
 		var s instance.Slot
-		err := d.Store.DB().QueryRowContext(ctx, `SELECT game, devmcp, paperws FROM ports WHERE instance_id = 'global'`).
-			Scan(&s.Game, &s.DevMCP, &s.PaperWS)
+		err := d.Store.DB().QueryRowContext(ctx, `SELECT instance_id, game, devmcp, paperws FROM ports WHERE slot = 0`).
+			Scan(&s.InstanceID, &s.Game, &s.DevMCP, &s.PaperWS)
 		if errors.Is(err, sql.ErrNoRows) {
 			c.Status, c.Detail = CheckOK, "no running instances and no global reservation"
 			return c
@@ -179,9 +179,9 @@ func (d *Diagnostics) checkPorts(ctx context.Context) Check {
 			c.Status, c.Detail = CheckFAIL, "read global slot: "+err.Error()
 			return c
 		}
-		test("global", s.Game, "game", false)
-		test("global", s.DevMCP, "DeveloperMCP", false)
-		test("global", s.PaperWS, "PaperWS", false)
+		test(s.InstanceID, s.Game, "game", false)
+		test(s.InstanceID, s.DevMCP, "DeveloperMCP", false)
+		test(s.InstanceID, s.PaperWS, "PaperWS", false)
 	} else {
 		for _, o := range running {
 			test(o.id, o.slot.Game, "game", true)

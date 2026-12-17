@@ -1,6 +1,7 @@
 package main
 
 import (
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -64,5 +65,8 @@ func lifecycleConfig(dataRoot string, cfg config.Config) instance.LifecycleConfi
 		DefaultHeapMB:          cfg.DefaultHeapMB,
 		MinHeapMB:              cfg.MinHeapMB,
 		TempTTLHours:           cfg.TempTTLHours,
+		StopTimeout:            time.Duration(cfg.ServerStopTimeoutSeconds) * time.Second,
+		NonHeapAllowanceMB:     cfg.NonHeapAllowanceMB,
+		DaemonReserveMB:        cfg.DaemonReserveMB,
 	}
 }
