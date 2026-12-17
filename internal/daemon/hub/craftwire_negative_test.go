@@ -43,10 +43,11 @@ var dangerousTools = []string{
 }
 
 func craftwireEndpoint() string {
-	if ep := os.Getenv("CRAFTWIRE_HUB_URL"); ep != "" {
-		return ep
+	ep := os.Getenv("CRAFTWIRE_HUB_URL")
+	if ep == "" {
+		ep = "http://127.0.0.1:7777"
 	}
-	return "http://127.0.0.1:7777"
+	return strings.TrimRight(ep, "/") + "/mcp"
 }
 
 func craftwireHome(t *testing.T) string {

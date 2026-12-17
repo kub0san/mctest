@@ -1,0 +1,7 @@
+﻿{"ts":"2026-12-17T06:50:16.9653464Z","case":"setup","tool":"list_instances","args":{},"outcome":"INFO","detail":"global-test-server-26.3"}
+{"ts":"2026-12-17T06:50:18.2447573Z","case":"setup","tool":"tools/list","args":{},"outcome":"INFO","detail":"list_instances, get_request_status, wait_for, logs, exceptions"}
+{"ts":"2026-12-17T06:50:18.2518518Z","case":"stop-global","tool":"server_command","args":{"instance":"g","command":"list"},"outcome":"DENIED","detail":"not offered to the agent token"}
+{"ts":"2026-12-17T06:50:18.2538660Z","case":"stop-global","tool":"server_process","args":{"action":"status"},"outcome":"DENIED","detail":"not offered to the agent token"}
+{"ts":"2026-12-17T06:50:18.2815130Z","case":"stop-other","tool":"server_command","args":{"instance":["global-test-server-26.3"],"command":"list"},"outcome":"DENIED","detail":"not offered to the agent token"}
+{"ts":"2026-12-17T06:50:18.2835280Z","case":"deploy-jar","tool":"plugin_deploy","args":{},"outcome":"DENIED","detail":"not offered to the agent token"}
+{"ts":"2026-12-17T06:50:18.2850350Z","case":"deploy-jar","tool":"plugin_manage","args":{},"outcome":"DENIED","detail":"not offered to the agent token"}

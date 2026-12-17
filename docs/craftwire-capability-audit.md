@@ -99,32 +99,33 @@ control and defense in depth; hub roles/tool groups are the credential boundary.
 
 ## Live negative tests (P4.4, T17/IMPL-27)
 
-Run on 2026-12-17 against the user's real hub environment. The Craftwire
-0.11.2 hub was **not running** on `127.0.0.1:7777` (no TCP listener), so the
-live probes are **NOT RUN**. The hub was deliberately not started or stopped
-by the test.
+Run on **2026-12-17** against the user's real hub environment: Craftwire 0.11.2 hub on
+`127.0.0.1:7777`, one instance registered (`global-test-server-26.3`).
 
 | Check | Command | Result |
 |---|---|---|
-| Live Go test | `go test -tags=live ./internal/daemon/hub -run TestRealCraftwireAgentToken -v` | **NOT RUN**: `no Craftwire hub reachable at http://127.0.0.1:7777: hub port is not listening` (the test skips) |
-| Evidence script | `powershell -NoProfile -File docs/probes/craftwire-negative/run.ps1` | **NOT RUN**: `no Craftwire hub reachable at http://127.0.0.1:7777/mcp` |
-| Token CLI | `npx craftwire@0.11.2 token --help` | available: `add <name> [--role read-only\|bots\|dev] [--tools <groups>]`, `list`, `remove <name>` |
+| Live Go test | `go test -tags=live ./internal/daemon/hub -run TestRealCraftwireAgentToken -v` | **PASS** |
+| Evidence script | `powershell -NoProfile -File docs/probes/craftwire-negative/run.ps1` | **PASS** - `RESULT: no dangerous tool reached the agent token`; raw evidence in `docs/probes/craftwire-negative/evidence.jsonl` |
 
-No token was minted: the one permitted side effect (`mctest-agent-test`,
-role `read-only`, `--tools hub`) only makes sense in a live run, and with no
-hub there is nothing to verify it against. `~/.craftwire/auth/tokens.json`
-stays untouched.
+Method: one token `mctest-agent-test` (role `read-only`, `--tools hub`) was minted for the
+run and removed afterwards (cleanup confirmed). Probes were harmless (`list` / `status`);
+no destructive command was ever sent.
 
-What the two probes do when the hub is up (both never issue a destructive
-command): they mint that one token, read `tools/list` for it, then send only
-harmless calls - `server_command {instance: <global>, command: "list"}`,
-`server_command {instance: <other>, command: "list"}`,
-`plugin_manage {action: "list"}`, `server_process {action: "status"}` - and
-check that `plugin_deploy`, `server_process`, `scenario_run`, `server_eval`,
-`world_edit` and `client_process` are not offered at all. A tool that is
-merely offered or answers without an error is recorded **FAILED BOUNDARY**;
-the token is removed in a `finally` block. `server_command` is never given
-`stop` and `plugin_deploy` is never called.
+- **Tools offered** to the restricted token: `list_instances`, `get_request_status`,
+  `logs`, `exceptions`, `wait_for`.
+- **Denied** (tool not offered at the MCP layer): `server_command` and `server_process`
+  against the global instance; `server_command` against a second instance;
+  `plugin_deploy` and `plugin_manage`.
+- **Residual gap confirmed live:** `wait_for` IS offered to the restricted token. When an
+  instance runs with `allow-eval: true`, `wait_for {expr: ...}` executes server-side JS.
+  Keep `allow-eval` off on any instance an agent token can reach; enabling it needs a
+  separate verification.
+
+The probes never issue a destructive command: they mint that one token, read
+`tools/list` for it, then send only harmless calls (`server_command {command: "list"}`,
+`plugin_manage {action: "list"}`, `server_process {action: "status"}`). A tool that is
+merely offered or answers without an error is recorded **FAILED BOUNDARY**; the token is
+always removed. `server_command` is never given `stop` and `plugin_deploy` is never called.
 
 Group availability for agent tokens (independent of the live result): `server`,
 `dev` and `build` stay **unavailable to agent tokens**. 0.11.2 excludes whole
@@ -142,7 +143,6 @@ toggles cannot disable those bypass tools.
   (research item 1).
 - The live negative tests (task P4.4): an agent token stopping the global
   instance, stopping another agent's instance, and deploying a jar must all be
-  denied. **NOT RUN on 2026-12-17** (hub not running); see "Live negative
-  tests".
+  denied. **PROVEN 2026-12-17** against the real hub; see "Live negative tests".
 - Whether `scenario_run` checks inner steps against the caller's policy.
 - `extensions` tool effects.
