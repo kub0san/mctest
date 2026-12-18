@@ -39,7 +39,13 @@ if ($rows.Count -eq 0) { throw "no rows parsed from $inventory" }
 
 function Get-Hits([string]$file) {
   if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return @() }
-  @(Select-String -LiteralPath $file -Pattern $pattern -AllMatches -ErrorAction SilentlyContinue)
+  $leaf = Split-Path $file -Leaf
+  @(Select-String -LiteralPath $file -Pattern $pattern -AllMatches -ErrorAction SilentlyContinue) |
+    Where-Object {
+      # A file referencing its OWN name (usage examples) is not an old-path
+      # reference: keep the line only when some match is not the file's leaf.
+      @($_.Matches | Where-Object { $_.Value -ne $leaf }).Count -gt 0
+    }
 }
 
 function Test-HistoricalLine($line) { return ($line -match $marker) }
