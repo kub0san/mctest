@@ -87,8 +87,11 @@ func TestOriginPolicyPerRuntime(t *testing.T) {
 	}{
 		{"", true},                       // CLI/MCP: no Origin
 		{"http://127.0.0.1:24817", true}, // browser fallback
-		{"http://localhost:34115", true}, // Wails dev (VERIFY-AT-P3)
-		{"wails://wails", true},          // Wails production (VERIFY-AT-P3)
+		{"http://localhost:34115", true}, // Wails dev server
+		{"http://127.0.0.1:9245", true},  // Vite dev server
+		{"http://localhost:9245", true},  // Vite dev server
+		{"http://wails.localhost", true}, // Wails production
+		{"wails://wails", true},          // Wails production
 		{"http://evil.com", false},
 		{"null", false},
 	}

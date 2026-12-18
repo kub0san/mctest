@@ -57,6 +57,72 @@ func TestMiddlewareHostOriginAndToken(t *testing.T) {
 	}
 }
 
+func TestCORSPreflightAndHeaders(t *testing.T) {
+	d := newTestDaemon(t)
+	h := Middleware(d.Auth, 24817)(okHandler())
+
+	// Preflight from the Wails production origin: 204, CORS headers, no token.
+	preflight := httptest.NewRequest(http.MethodOptions, "http://127.0.0.1:24817/api/v1/instances", nil)
+	preflight.Header.Set("Origin", "http://wails.localhost")
+	preflight.Header.Set("Access-Control-Request-Method", "GET")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, preflight)
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("preflight: code %d, want 204", rr.Code)
+	}
+	if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "http://wails.localhost" {
+		t.Fatalf("preflight ACAO = %q, want the request origin", got)
+	}
+	for header, want := range map[string]string{
+		"Vary":                         "Origin",
+		"Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
+		"Access-Control-Allow-Headers": "Authorization, Content-Type, X-Mctest-Session",
+		"Access-Control-Max-Age":       "600",
+	} {
+		if got := rr.Header().Get(header); got != want {
+			t.Errorf("preflight %s = %q, want %q", header, got, want)
+		}
+	}
+	if rr.Body.Len() != 0 {
+		t.Errorf("preflight body = %q, want empty", rr.Body.String())
+	}
+
+	// A disallowed origin gets no CORS headers at all.
+	evil := httptest.NewRequest(http.MethodOptions, "http://127.0.0.1:24817/api/v1/instances", nil)
+	evil.Header.Set("Origin", "http://evil.com")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, evil)
+	if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("evil.com ACAO = %q, want none", got)
+	}
+
+	// A normal authenticated request from an allowed origin carries ACAO.
+	get := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:24817/api/v1/instances", nil)
+	get.Header.Set("Origin", "http://wails.localhost")
+	get.Header.Set("Authorization", "Bearer "+adminToken(t, d))
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, get)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("authenticated GET: code %d, want 200", rr.Code)
+	}
+	if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "http://wails.localhost" {
+		t.Fatalf("GET ACAO = %q, want the request origin", got)
+	}
+
+	// A normal request from a disallowed origin keeps the old rejection.
+	bad := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:24817/api/v1/instances", nil)
+	bad.Header.Set("Origin", "http://evil.com")
+	bad.Header.Set("Authorization", "Bearer "+adminToken(t, d))
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, bad)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("evil.com GET: code %d, want 403", rr.Code)
+	}
+	if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("evil.com GET ACAO = %q, want none", got)
+	}
+}
+
 func TestAgentForbiddenOnAdminRoute(t *testing.T) {
 	d := newTestDaemon(t)
 	agentTok := d.MintAgent(t, "opencode", false)

@@ -8,6 +8,7 @@ import (
 // Protect enforces the loopback Host and Origin policy without requiring a
 // credential. /health and ticket-authenticated WebSocket upgrades use it; the
 // WS ticket itself is presented in the first frame, never in a header or URL.
+// It also answers CORS preflights, so OPTIONS never reaches the auth check.
 func Protect(port int) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -15,8 +16,21 @@ func Protect(port int) func(http.Handler) http.Handler {
 				http.Error(w, "FORBIDDEN_HOST", http.StatusForbidden)
 				return
 			}
-			if origin := r.Header.Get("Origin"); !AllowedOrigin(origin, port) {
+			origin := r.Header.Get("Origin")
+			if !AllowedOrigin(origin, port) {
 				http.Error(w, "FORBIDDEN_ORIGIN", http.StatusForbidden)
+				return
+			}
+			if origin != "" {
+				h := w.Header()
+				h.Set("Access-Control-Allow-Origin", origin)
+				h.Add("Vary", "Origin")
+				h.Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Mctest-Session")
+			}
+			if r.Method == http.MethodOptions && origin != "" {
+				w.Header().Set("Access-Control-Max-Age", "600")
+				w.WriteHeader(http.StatusNoContent)
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -67,7 +81,9 @@ func AllowedOrigin(origin string, port int) bool {
 	case "http://127.0.0.1:" + itoa(port), "http://localhost:" + itoa(port):
 		return true // local browser fallback
 	case "http://localhost:34115":
-		return true // VERIFY-AT-P3: Wails v3 dev-server origin
+		return true // Wails v3 dev-server origin
+	case "http://127.0.0.1:9245", "http://localhost:9245":
+		return true // Vite dev server (app/frontend/vite.config.ts)
 	case "wails://wails", "http://wails.localhost":
 		return true // VERIFY-AT-P3: Wails v3 production runtime origin
 	}

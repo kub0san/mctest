@@ -27,6 +27,7 @@ const TABS: { id: Tab; label: string }[] = [
 function App() {
   const [status, setStatus] = useState<Status>("starting");
   const [message, setMessage] = useState("Locating the daemon...");
+  const [detail, setDetail] = useState("");
   const [config, setConfig] = useState<APIConfig | null>(null);
   const [tab, setTab] = useState<Tab>("dashboard");
   const [attempt, setAttempt] = useState(0);
@@ -64,7 +65,15 @@ function App() {
           return;
         }
         setStatus("error");
-        setMessage(text);
+        if (/failed to fetch|fetch failed|networkerror/i.test(text)) {
+          // The webview could not reach the daemon at all: lead with the likely
+          // cause, keep the raw error as secondary detail.
+          setMessage("Daemon unreachable - is mctest running?");
+          setDetail(text);
+        } else {
+          setMessage(text);
+          setDetail("");
+        }
       }
     };
 
@@ -114,9 +123,12 @@ function App() {
         ))}
       </nav>
       {status !== "ready" || !client ? (
-        <p data-testid="status">
-          [{status}] {message}
-        </p>
+        <div data-testid="status">
+          <p>
+            [{status}] {message}
+          </p>
+          {detail && <p style={{ fontSize: "0.75rem", opacity: 0.6 }}>{detail}</p>}
+        </div>
       ) : (
         <>
           {tab === "dashboard" && (
