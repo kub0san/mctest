@@ -263,12 +263,15 @@ func (a *AgentHubTokens) MCPConfig(name string) (MCPConfig, error) {
 }
 
 func writeTokenFile(path, token string) error {
-	// 0700/0600 plus the user-profile ACL: this scopes honest agents and
-	// other OS users, not processes of the same user (see daemon/auth).
+	// 0700/0600 plus an owner-only DACL on Windows: this scopes honest agents
+	// and other OS users, not processes of the same user (see daemon/auth).
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte(token+"\n"), 0o600)
+	if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
+		return err
+	}
+	return auth.SetOwnerOnly(path)
 }
 
 func marshalTools(tools []string) string {

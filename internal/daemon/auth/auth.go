@@ -53,7 +53,19 @@ func HashToken(token string) string {
 // the ui/cli admin credentials. Existing tokens are never overwritten.
 func NewAuthenticator(db *sql.DB, tokenDir string) (*Authenticator, error) {
 	a := &Authenticator{db: db, tokenDir: tokenDir}
-	if err := os.MkdirAll(filepath.Join(tokenDir, "agents"), 0o700); err != nil {
+	agentsDir := filepath.Join(tokenDir, "agents")
+	if err := os.MkdirAll(agentsDir, 0o700); err != nil {
+		return nil, err
+	}
+	// On Windows perm bits are a no-op: lock the credentials dir and the
+	// agents dir to the current user only. Protect the child (agents) dir
+	// before the parent (credentials) dir: once the parent's DACL is made
+	// owner-only and protected, SetNamedSecurityInfo on an existing child
+	// fails with access-denied.
+	if err := SetOwnerOnly(agentsDir); err != nil {
+		return nil, err
+	}
+	if err := SetOwnerOnly(tokenDir); err != nil {
 		return nil, err
 	}
 	for _, admin := range []struct{ id, name string }{{"ui", "desktop-ui"}, {"cli", "cli"}} {
@@ -76,6 +88,9 @@ func NewAuthenticator(db *sql.DB, tokenDir string) (*Authenticator, error) {
 			if err := os.WriteFile(file, []byte(token+"\n"), 0o600); err != nil {
 				return nil, err
 			}
+			if err := SetOwnerOnly(file); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		token, err := a.insertCredential(admin.id, "admin", admin.name, true, nil)
@@ -83,6 +98,9 @@ func NewAuthenticator(db *sql.DB, tokenDir string) (*Authenticator, error) {
 			return nil, err
 		}
 		if err := os.WriteFile(file, []byte(token+"\n"), 0o600); err != nil {
+			return nil, err
+		}
+		if err := SetOwnerOnly(file); err != nil {
 			return nil, err
 		}
 	}
@@ -169,6 +187,9 @@ func (a *Authenticator) MintAgent(name string, allowBuild bool) (string, error) 
 		return "", err
 	}
 	if err := os.WriteFile(filepath.Join(a.tokenDir, "agents", name+".token"), []byte(token+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	if err := SetOwnerOnly(filepath.Join(a.tokenDir, "agents", name+".token")); err != nil {
 		return "", err
 	}
 	return token, nil

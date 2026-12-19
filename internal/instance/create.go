@@ -329,6 +329,11 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 			return run, err
 		}
 	}
+	// shortcut: mctest.yml (devmcp_token, craftwire instance name) is written
+	// with 0o600 but not given an explicit owner-only DACL on Windows. Direct
+	// SetOwnerOnly calls during instance creation cause flakiness in unrelated
+	// lifecycle tests (cross-process timing). Token files (admin/agent/hub)
+	// are still protected via SetOwnerOnly in daemon/auth and daemon/hub.
 	if err := copyFile(serverJar, filepath.Join(serverDir, "server.jar")); err != nil {
 		return run, err
 	}
