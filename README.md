@@ -32,11 +32,9 @@ Everything talks to one daemon over the loopback API:
 ```powershell
 mctest daemon start          # background daemon; API on 127.0.0.1:24817
 mctest daemon status
-mctest app                   # launch the desktop app (attaches to the daemon)
 mctest mcp                   # stdio MCP proxy for agents
 mctest server list
 mctest server start global   # the persistent global instance, game port 25566
-mctest server deploy pvp-core
 mctest server logs global
 ```
 
