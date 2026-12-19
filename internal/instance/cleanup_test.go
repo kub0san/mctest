@@ -125,7 +125,7 @@ func TestStopNeverDeletes(t *testing.T) {
 	seedInstance(t, db, "inst-1", STOPPED, Temporary, "user", Immediate, dir)
 
 	cfg := LifecycleConfig{}
-	fakeHooks(&cfg)
+	exitOnStopHooks(&cfg, t)
 	l := testLifecycle(t, db, cfg)
 	ctx := internalCtx()
 	startInstance(t, l, db, "inst-1")
@@ -158,7 +158,7 @@ func TestSessionEndDefersWhilePlayersOnline(t *testing.T) {
 	seedInstance(t, db, "inst-1", STOPPED, Temporary, "agent:cred:sess-1", Immediate, dir)
 
 	cfg := LifecycleConfig{}
-	fakeHooks(&cfg)
+	exitOnStopHooks(&cfg, t)
 	l := testLifecycle(t, db, cfg)
 	startInstance(t, l, db, "inst-1")
 
@@ -248,7 +248,7 @@ func TestPlayersUnknownDefersCleanup(t *testing.T) {
 	seedInstance(t, db, "inst-1", STOPPED, Temporary, "agent:cred:sess-1", Immediate, dir)
 
 	cfg := LifecycleConfig{}
-	fakeHooks(&cfg)
+	exitOnStopHooks(&cfg, t)
 	l := testLifecycle(t, db, cfg)
 	startInstance(t, l, db, "inst-1")
 
@@ -449,7 +449,7 @@ func TestFailedWithLiveProcessDefersCleanup(t *testing.T) {
 	seedInstance(t, db, "inst-1", STOPPED, Temporary, "agent:cred:sess-1", Immediate, dir)
 
 	cfg := LifecycleConfig{}
-	fakeHooks(&cfg)
+	liveHooks(&cfg, t)
 	l := testLifecycle(t, db, cfg)
 	ctx := internalCtx()
 	startInstance(t, l, db, "inst-1")
@@ -589,7 +589,7 @@ func TestResumeDefersWhileProcessTracked(t *testing.T) {
 	seedInstance(t, db, "inst-1", STOPPED, Temporary, "agent:cred:sess-1", Immediate, dir)
 
 	cfg := LifecycleConfig{}
-	fakeHooks(&cfg)
+	liveHooks(&cfg, t)
 	l := testLifecycle(t, db, cfg)
 	startInstance(t, l, db, "inst-1")
 	if !l.HasProcess("inst-1") {
