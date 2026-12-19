@@ -1,6 +1,9 @@
 package main
 
 import (
+	"path/filepath"
+
+	"mctest/internal/fsutil"
 	"time"
 	"unsafe"
 
@@ -68,5 +71,10 @@ func lifecycleConfig(dataRoot string, cfg config.Config) instance.LifecycleConfi
 		StopTimeout:            time.Duration(cfg.ServerStopTimeoutSeconds) * time.Second,
 		NonHeapAllowanceMB:     cfg.NonHeapAllowanceMB,
 		DaemonReserveMB:        cfg.DaemonReserveMB,
+		// Destroy deletes through the reparse-safe deleter contained by the
+		// instance root, never raw os.RemoveAll.
+		RemoveInstanceDir: func(dir string) error {
+			return fsutil.SafeDeleteTree(filepath.Join(dataRoot, "instances"), dir)
+		},
 	}
 }
