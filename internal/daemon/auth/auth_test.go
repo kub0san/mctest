@@ -128,3 +128,20 @@ func TestRevokeRemovesAgentTokenFile(t *testing.T) {
 		t.Fatalf("revoke left the token file behind: %v", err)
 	}
 }
+
+func TestBootstrapAdminRestoresMirrorRebuild(t *testing.T) {
+	a := newTestDaemon(t).Auth
+	if _, err := a.db.Exec(`DELETE FROM credentials WHERE id = 'ui'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.BootstrapAdmin("ui"); err != nil {
+		t.Fatalf("bootstrap after mirror rebuild: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(a.TokenDir(), "ui.token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Verify(strings.TrimSpace(string(b))); err != nil {
+		t.Fatalf("admin token no longer verifies after bootstrap: %v", err)
+	}
+}

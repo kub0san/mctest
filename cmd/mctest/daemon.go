@@ -155,6 +155,16 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		return err
 	}
 	a.AgentTTL = time.Duration(cfg.AgentCredentialTTLDays) * 24 * time.Hour
+	// A mirror rebuild empties the DB but leaves credentials/ui.token and
+	// cli.token: re-derive the admin rows from the files (design: credentials
+	// are re-derived from the files) before any admin call can 401.
+	for _, id := range []string{"ui", "cli"} {
+		if _, serr := os.Stat(filepath.Join(a.TokenDir(), id+".token")); serr == nil {
+			if berr := a.BootstrapAdmin(id); berr != nil {
+				return berr
+			}
+		}
+	}
 	// Revoking an agent credential also revokes its Craftwire hub token.
 	const craftwireHubURL = "http://127.0.0.1:7777"
 	hubTokens := hub.NewAgentHubTokens(st.DB(), dataRoot, craftwireHubURL)

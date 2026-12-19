@@ -17,6 +17,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -60,6 +61,23 @@ func NewAuthenticator(db *sql.DB, tokenDir string) (*Authenticator, error) {
 		if _, err := os.Stat(file); err == nil {
 			continue
 		}
+		var rowExists bool
+		_ = a.db.QueryRow(`SELECT 1 FROM credentials WHERE id = ?`, admin.id).Scan(&rowExists)
+		if rowExists {
+			// Row without a token file (crash between INSERT and write): rotate
+			// the token so the daemon can start instead of dying on a conflict.
+			token, err := randomToken()
+			if err != nil {
+				return nil, err
+			}
+			if _, err := a.db.Exec(`UPDATE credentials SET token_sha256 = ? WHERE id = ?`, HashToken(token), admin.id); err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(file, []byte(token+"\n"), 0o600); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		token, err := a.insertCredential(admin.id, "admin", admin.name, true, nil)
 		if err != nil {
 			return nil, err
@@ -69,6 +87,23 @@ func NewAuthenticator(db *sql.DB, tokenDir string) (*Authenticator, error) {
 		}
 	}
 	return a, nil
+}
+
+// BootstrapAdmin re-creates an admin credential row from an existing token
+// file (mirror rebuild leaves the files but an empty DB, which locked every
+// admin call out) and fills a missing token file from an existing row's hash
+// path only when the file is absent: insert-or-ignore so a healthy daemon is a
+// no-op.
+func (a *Authenticator) BootstrapAdmin(id string) error {
+	file := filepath.Join(a.tokenDir, id+".token")
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	token := strings.TrimSpace(string(b))
+	_, err = a.db.Exec(`INSERT OR IGNORE INTO credentials(id, class, name, allow_build, token_sha256, expires_at)
+		VALUES (?,?,?,1,?,NULL)`, id, "admin", id, HashToken(token))
+	return err
 }
 
 func randomToken() (string, error) {
