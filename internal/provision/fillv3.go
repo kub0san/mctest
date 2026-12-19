@@ -112,6 +112,32 @@ func (f *FillV3) ListBuilds(ctx context.Context, version string) ([]Build, error
 	return out, nil
 }
 
+// VersionMinimum returns the server's minimum Java major from Fill v3
+// version metadata (java.version.minimum). It fails closed when the version
+// is unknown or the field is missing.
+func (f *FillV3) VersionMinimum(ctx context.Context, version string) (int, error) {
+	body, err := f.get(ctx, fmt.Sprintf("/projects/%s/versions/%s", f.Project, url.PathEscape(version)))
+	if err != nil {
+		return 0, err
+	}
+	var detail struct {
+		Version struct {
+			Java struct {
+				Version struct {
+					Minimum int `json:"minimum"`
+				} `json:"version"`
+			} `json:"java"`
+		} `json:"version"`
+	}
+	if err := json.Unmarshal(body, &detail); err != nil {
+		return 0, err
+	}
+	if detail.Version.Java.Version.Minimum <= 0 {
+		return 0, fmt.Errorf("PROVISIONING_FAILED: %s %s has no java.version.minimum", f.Project, version)
+	}
+	return detail.Version.Java.Version.Minimum, nil
+}
+
 // SelectBuild resolves the channel policy against a version's real build list.
 func (f *FillV3) SelectBuild(ctx context.Context, version, want string) (Build, string, error) {
 	builds, err := f.ListBuilds(ctx, version)
