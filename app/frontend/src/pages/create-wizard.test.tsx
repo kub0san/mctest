@@ -60,6 +60,20 @@ function reviewPayload(): Record<string, unknown> {
 describe("CreateWizard", () => {
   afterEach(cleanup);
 
+  it("accepts the daemon's string provider/version lists", async () => {
+    const client = createClient();
+    (client.provisioning.providers as ReturnType<typeof vi.fn>).mockResolvedValue(["paper"] as never);
+    (client.provisioning.versions as ReturnType<typeof vi.fn>).mockResolvedValue(["26.4.1"] as never);
+    const builds = client.provisioning.builds as ReturnType<typeof vi.fn>;
+    builds.mockClear();
+
+    render(<CreateWizard client={client} isAdmin />);
+    await pick(/software/i, "paper");
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    await pick(/minecraft version/i, "26.4.1");
+    await waitFor(() => expect(builds).toHaveBeenCalledWith("paper", "26.4.1"));
+  });
+
   it("walks every step and reviews the exact CreateRequest", async () => {
     const client = createClient();
     const onCreate = vi.fn();

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -127,7 +128,8 @@ func (h *ProvisioningAPI) listVersions(w http.ResponseWriter, r *http.Request) {
 		provisioningError(w, err)
 		return
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(versions)))
+	// Natural order: 1.21.10 > 1.21.9 (lexicographic sort puts them backwards).
+	sort.Slice(versions, func(i, j int) bool { return versionGreater(versions[i], versions[j]) })
 
 	h.mu.Lock()
 	if h.versions == nil {
@@ -136,6 +138,65 @@ func (h *ProvisioningAPI) listVersions(w http.ResponseWriter, r *http.Request) {
 	h.versions[id] = cachedVersions{at: time.Now(), versions: append([]string(nil), versions...)}
 	h.mu.Unlock()
 	writeJSON(w, http.StatusOK, versions)
+}
+
+// versionGreater reports whether a is a newer version than b. Core versions
+// compare numeric dot segments (1.21.10 > 1.21.9); a prerelease (after "-")
+// sorts below its release and numeric prerelease identifiers compare
+// numerically (26.4-rc-2 < 26.4-rc-10).
+func versionGreater(a, b string) bool {
+	ac, ap, _ := strings.Cut(a, "-")
+	bc, bp, _ := strings.Cut(b, "-")
+	if c := compareVersionCores(ac, bc); c != 0 {
+		return c > 0
+	}
+	if ap == "" && bp == "" {
+		return false
+	}
+	if ap == "" {
+		return true // release newer than prerelease
+	}
+	if bp == "" {
+		return false
+	}
+	return comparePrerelease(ap, bp) > 0
+}
+
+func compareVersionCores(a, b string) int {
+	at := strings.Split(a, ".")
+	bt := strings.Split(b, ".")
+	for i := 0; i < len(at) && i < len(bt); i++ {
+		if c := compareVersionToken(at[i], bt[i]); c != 0 {
+			return c
+		}
+	}
+	return len(at) - len(bt)
+}
+
+func compareVersionToken(a, b string) int {
+	ai, aerr := strconv.Atoi(a)
+	bi, berr := strconv.Atoi(b)
+	if aerr == nil && berr == nil {
+		switch {
+		case ai < bi:
+			return -1
+		case ai > bi:
+			return 1
+		}
+		return 0
+	}
+	return strings.Compare(a, b)
+}
+
+func comparePrerelease(a, b string) int {
+	at := strings.FieldsFunc(a, func(r rune) bool { return r == '.' || r == '-' })
+	bt := strings.FieldsFunc(b, func(r rune) bool { return r == '.' || r == '-' })
+	for i := 0; i < len(at) && i < len(bt); i++ {
+		if c := compareVersionToken(at[i], bt[i]); c != 0 {
+			return c
+		}
+	}
+	return len(at) - len(bt)
 }
 
 // listBuilds returns a version's builds in Fill's order (newest first).

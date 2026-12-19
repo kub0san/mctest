@@ -91,22 +91,26 @@ function field(o: JsonObject, names: string[]): string {
   return "";
 }
 
-function providerID(p: Provider): string {
+function providerID(p: Provider | string): string {
+  if (typeof p === "string") return p;
   return field(p, ["id", "ID", "name", "Name"]);
 }
 
-function providerName(p: Provider): string {
+function providerName(p: Provider | string): string {
+  if (typeof p === "string") return p;
   return field(p, ["name", "Name"]) || providerID(p);
 }
 
-function versionID(v: Version): string {
+function versionID(v: Version | string): string {
+  if (typeof v === "string") return v;
   return field(v, ["version", "Version", "id", "ID", "name", "Name"]);
 }
 
 // The daemon's version metadata carries the server's Java minimum as
-// {java: {minimum: N}} (§9.3). Unknown shapes mean "no minimum known".
-function javaMinimum(v: Version | undefined): number | null {
-  if (!v) return null;
+// {java: {minimum: N}} (§9.3). String entries (the API's plain version list)
+// carry no metadata, so the minimum is unknown.
+function javaMinimum(v: (Version | string) | undefined): number | null {
+  if (!v || typeof v === "string") return null;
   const j = v["java"];
   if (typeof j !== "object" || j === null) return null;
   const min = (j as JsonObject)["minimum"];
