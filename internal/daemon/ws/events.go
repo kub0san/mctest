@@ -5,10 +5,13 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
+
+	"mctest/internal/daemon/auth"
 )
 
 // ErrResyncRequired is reported to a consumer that fell behind the bounded
@@ -91,6 +94,9 @@ func (b *EventBus) Publish(ev Event) (int64, error) {
 	b.mu.Lock()
 	var dead []*Subscription
 	for sub := range b.subs {
+		if sub.ownerPrefix != "" && !strings.HasPrefix(ev.Owner, sub.ownerPrefix) {
+			continue // this subscriber never sees other owners' events
+		}
 		if !sub.deliver(ev) {
 			dead = append(dead, sub)
 		}
@@ -102,9 +108,10 @@ func (b *EventBus) Publish(ev Event) (int64, error) {
 	return seq, nil
 }
 
-// Replay returns events after cursor. resync=true means the cursor fell out of
-// the retention window (or is invalid) and the client must fetch full state.
-func (b *EventBus) Replay(cursor int64) (events []Event, resync bool, err error) {
+// Replay returns events after cursor scoped to one owner prefix ("" = all).
+// resync=true means the cursor fell out of the retention window (or is
+// invalid) and the client must fetch full state.
+func (b *EventBus) Replay(cursor int64, ownerPrefix string) (events []Event, resync bool, err error) {
 	var minSeq, maxSeq sql.NullInt64
 	if err := b.DB.QueryRow(`SELECT MIN(seq), MAX(seq) FROM events`).Scan(&minSeq, &maxSeq); err != nil {
 		return nil, false, err
@@ -118,7 +125,7 @@ func (b *EventBus) Replay(cursor int64) (events []Event, resync bool, err error)
 	if cursor > maxSeq.Int64 || cursor < minSeq.Int64-1 {
 		return nil, true, nil
 	}
-	events, err = b.read(cursor, 0, "")
+	events, err = b.read(cursor, 0, ownerPrefix)
 	return events, false, err
 }
 
@@ -160,9 +167,9 @@ func (b *EventBus) read(cursor int64, limit int, ownerPrefix string) ([]Event, e
 	return out, rows.Err()
 }
 
-// Subscribe registers a live consumer with a bounded buffer.
-func (b *EventBus) Subscribe() *Subscription {
-	sub := &Subscription{ch: make(chan Event, b.buffer()), bus: b}
+// Subscribe registers a live consumer scoped to one owner prefix ("" = all).
+func (b *EventBus) Subscribe(ownerPrefix string) *Subscription {
+	sub := &Subscription{ch: make(chan Event, b.buffer()), bus: b, ownerPrefix: ownerPrefix}
 	sub.C = sub.ch
 	b.mu.Lock()
 	b.subs[sub] = struct{}{}
@@ -187,11 +194,12 @@ func (b *EventBus) Unsubscribe(sub *Subscription) {
 type Subscription struct {
 	C <-chan Event
 
-	ch     chan Event
-	bus    *EventBus
-	mu     sync.Mutex
-	err    error
-	closed bool
+	ch          chan Event
+	bus         *EventBus
+	ownerPrefix string // "" = every owner; otherwise literal owner prefix
+	mu          sync.Mutex
+	err         error
+	closed      bool
 }
 
 // Err reports why the subscription ended: nil for a normal close,
@@ -243,6 +251,18 @@ func ParseCursor(raw string) (int64, bool) {
 
 // EventsHandler serves WS /events: ticket auth, optional cursor replay, then
 // live frames. One resync frame (not a backlog) answers a stale cursor.
+// ownerFilter scopes the events stream to one principal: admins and internal
+// operations see everything; an agent sees only its own session's owner rows.
+func ownerFilter(p auth.Principal) string {
+	if p.Internal || p.Class != "agent" {
+		return ""
+	}
+	if p.SessionID == "" {
+		return "agent:" + p.CredentialID + ":no-session" // never matches: deny
+	}
+	return "agent:" + p.CredentialID + ":" + p.SessionID
+}
+
 type EventsHandler struct {
 	Bus     *EventBus
 	Tickets *TicketIssuer
@@ -257,8 +277,10 @@ func (h *EventsHandler) Serve(w http.ResponseWriter, r *http.Request) {
 	defer conn.CloseNow()
 	ctx := conn.Ctx
 
-	// Subscribe before replay so no event falls between the two.
-	sub := h.Bus.Subscribe()
+	// Subscribe before replay so no event falls between the two. The stream
+	// is owner-scoped: an agent sees only its own session's events.
+	prefix := ownerFilter(conn.Principal)
+	sub := h.Bus.Subscribe(prefix)
 	defer h.Bus.Unsubscribe(sub)
 
 	last := int64(0)
@@ -280,7 +302,7 @@ func (h *EventsHandler) Serve(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else {
-			events, resync, err := h.Bus.Replay(cursor)
+			events, resync, err := h.Bus.Replay(cursor, prefix)
 			if err != nil {
 				return
 			}

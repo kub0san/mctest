@@ -194,7 +194,7 @@ func TestEventsCursorReplayAndResync(t *testing.T) {
 func TestSlowConsumerDroppedNotBuffered(t *testing.T) {
 	d := newAPIDaemon(t)
 	d.Events.Buffer = 2
-	sub := d.Events.Subscribe()
+	sub := d.Events.Subscribe("")
 	defer d.Events.Unsubscribe(sub)
 
 	for i := 0; i < 50; i++ {
