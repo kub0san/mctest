@@ -229,6 +229,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		Sessions:    rec.Sessions(),
 		Lifecycle:   lc,
 		Provisioner: prov,
+		Java:        javaMgr,
 		Projects:    projects,
 		Provisioning: &api.ProvisioningAPI{
 			Plugins: &instance.PluginSource{Lifecycle: lc, DataRoot: dataRoot},

@@ -20,6 +20,36 @@ func (h *BaselinesAPI) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/baselines", h.list)
 	mux.HandleFunc("POST /api/v1/baselines", h.create)
 	mux.HandleFunc("GET /api/v1/baselines/{id}", h.get)
+	mux.HandleFunc("POST /api/v1/baselines/{id}/restore", h.restore)
+}
+
+func (h *BaselinesAPI) restore(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		InstanceID string `json:"instance_id"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.InstanceID == "" {
+		http.Error(w, "INVALID_REQUEST: instance_id required", http.StatusBadRequest)
+		return
+	}
+	// Get enforces the owner matrix before touching any file.
+	inst, err := h.Lifecycle.Get(r.Context(), req.InstanceID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	if inst.State != instance.STOPPED {
+		writeServiceError(w, auth.Coded("INVALID_STATE", "instance %s is %s; restore requires STOPPED", req.InstanceID, inst.State))
+		return
+	}
+	if err := h.Baselines.RestoreTo(r.Context(), id, req.InstanceID); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // baselineScope resolves the caller's visibility: owner "" means all rows.

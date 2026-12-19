@@ -34,6 +34,9 @@ func (s *Server) routes() http.Handler {
 		(&DiagnosticsAPI{S: s, D: s.Diagnostics}).RegisterRoutes(authed)
 	}
 	(&FilesAPI{S: s}).RegisterRoutes(authed)
+	if s.Java != nil {
+		(&JavaAPI{Java: s.Java}).RegisterRoutes(authed)
+	}
 	(&ActivityAPI{S: s}).RegisterRoutes(authed)
 	(&SettingsAPI{S: s}).RegisterRoutes(authed)
 	if s.Provisioning != nil {
