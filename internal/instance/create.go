@@ -388,6 +388,31 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 	return run, nil
 }
 
+// processOutput is the optional stdio surface of a launched process.
+type processOutput interface {
+	Stdout() io.ReadCloser
+	Stderr() io.ReadCloser
+}
+
+// drainProcess copies the process streams into the instance log so a server
+// cannot block on a full pipe while the daemon only reads the log file.
+func drainProcess(proc processOutput, logPath string) {
+	out, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer out.Close()
+	drain := func(rc io.ReadCloser) {
+		if rc == nil {
+			return
+		}
+		_, _ = io.Copy(out, rc)
+		_ = rc.Close()
+	}
+	go drain(proc.Stdout())
+	drain(proc.Stderr())
+}
+
 // pluginCategory maps a catalog set to its readiness severity: bridges and
 // deployed project jars are Required, utility plugins Optional. Optional is
 // also the set minecraft-mcp-paper was moved to (P6.3: unproven capabilities).
@@ -504,6 +529,9 @@ func (p *Provisioner) launch(ctx context.Context, inst Instance, op Operation, r
 	l.mu.Lock()
 	l.procs[inst.ID] = proc
 	l.mu.Unlock()
+	if out, ok := proc.(processOutput); ok {
+		drainProcess(out, logPathFor(inst))
+	}
 
 	cfg := p.cfg.Readiness
 	cfg.Plugins = run.plugins
@@ -534,6 +562,9 @@ func (p *Provisioner) launch(ctx context.Context, inst Instance, op Operation, r
 	if err := l.transitionLocked(ctx, inst.ID, STARTING, EvReadinessOK); err != nil {
 		return Operation{}, err
 	}
+	// Watch the READY process from here: an early exit before this point is
+	// already covered by readiness (Alive), and a late exit must not stay READY.
+	go l.watchProcess(inst.ID, proc)
 	if err := setOpState(ctx, l.db, op.ID, OpSucceeded, nil); err != nil {
 		return Operation{}, err
 	}

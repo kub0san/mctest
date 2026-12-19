@@ -1046,6 +1046,9 @@ func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Ope
 	if proc.WaitExit(0) != nil {
 		go l.watchProcess(inst.ID, proc)
 	}
+	if proc.WaitExit(0) != nil {
+		go l.watchProcess(inst.ID, proc)
+	}
 	l.recordStartupRun(ctx, inst.ID, startedAt, "ready")
 	if err := setOpState(ctx, l.db, op.ID, OpSucceeded, nil); err != nil {
 		return Operation{}, err

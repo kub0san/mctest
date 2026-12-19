@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -348,6 +349,42 @@ func TestCreateRequestAutostartDefaultsTrue(t *testing.T) {
 	if r.Autostart {
 		t.Errorf("explicit false = true, want false")
 	}
+}
+
+type drainProc struct {
+	out, err io.ReadCloser
+}
+
+func (p *drainProc) Stdout() io.ReadCloser { return p.out }
+func (p *drainProc) Stderr() io.ReadCloser { return p.err }
+
+func TestDrainProcessCapturesStreams(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "latest.log")
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		fmt.Fprintln(outW, "stdout line")
+		fmt.Fprintln(errW, "stderr line")
+		_ = outW.Close()
+		_ = errW.Close()
+	}()
+	drainProcess(&drainProc{out: outR, err: errR}, logPath)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		b, rerr := os.ReadFile(logPath)
+		if rerr == nil && strings.Contains(string(b), "stdout line") && strings.Contains(string(b), "stderr line") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	b, _ := os.ReadFile(logPath)
+	t.Fatalf("log = %q, want both streams", b)
 }
 
 func TestCreatePaperLayout(t *testing.T) {
