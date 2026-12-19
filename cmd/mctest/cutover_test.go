@@ -260,6 +260,21 @@ func (e *cutoverTestEnv) sagaState(t *testing.T) string {
 	return state
 }
 
+// setPersistedGates records a green (or not) §18 gate result for the instance,
+// replacing the removed --gates-ok self-attestation.
+func (e *cutoverTestEnv) setPersistedGates(t *testing.T, instanceID string, green bool) {
+	t.Helper()
+	ok := 0
+	if green {
+		ok = 1
+	}
+	if _, err := e.db.Exec(`INSERT INTO migration_gates(instance_id, gates_ok, ran_at, evidence) VALUES (?,?,?,?)
+		ON CONFLICT(instance_id) DO UPDATE SET gates_ok=excluded.gates_ok, ran_at=excluded.ran_at, evidence=excluded.evidence`,
+		instanceID, ok, "2026-01-01T00:00:00.000Z", `[]`); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestCutoverDryRunCLI drives the real cutover command wiring with the
 // process/world side faked and the dry old-server wrapper in the saga path: the
 // plan lists S0..S10, the saga reaches the S10 gate, deletion never runs, and
@@ -269,7 +284,8 @@ func TestCutoverDryRunCLI(t *testing.T) {
 	// A dry run never stops the legacy server, so it must already be stopped.
 	e.old.running = false
 	e.env.wiring.oldServer = &dryOldServer{inner: e.old, out: e.out}
-	if err := e.run(t, cutoverOptions{dryRun: true, instanceID: "i-new", gatesOK: true}); err != nil {
+	e.setPersistedGates(t, "i-new", true)
+	if err := e.run(t, cutoverOptions{dryRun: true, instanceID: "i-new"}); err != nil {
 		t.Fatalf("cutover dry run: %v\noutput:\n%s", err, e.out.String())
 	}
 	if e.old.starts != 0 || e.old.stops != 0 {
@@ -304,9 +320,28 @@ func TestCutoverDryRunCLI(t *testing.T) {
 func TestCutoverRefusesStoppedOldServer(t *testing.T) {
 	e := newCutoverTestEnv(t)
 	e.old.running = false
-	err := e.run(t, cutoverOptions{gatesOK: true})
+	err := e.run(t, cutoverOptions{})
 	if err == nil || !strings.Contains(err.Error(), "not running") {
 		t.Fatalf("error = %v, want a refusal for the stopped old server", err)
+	}
+}
+
+// TestCutoverRefusesWithoutPersistedGates: a new cutover requires a persisted
+// green gate result for the instance; --gates-ok no longer fabricates one.
+func TestCutoverRefusesWithoutPersistedGates(t *testing.T) {
+	e := newCutoverTestEnv(t)
+	// Old server is running by default, so preflight reaches the gates check.
+	// No persisted gates: cutover refuses before touching the old server.
+	err := e.run(t, cutoverOptions{instanceID: "i-new"})
+	if err == nil || !strings.Contains(err.Error(), "gates not green for instance i-new") {
+		t.Fatalf("error = %v, want a gates-not-green refusal", err)
+	}
+	// Persisted green gates, old server stopped (a dry run never stops it):
+	// cutover proceeds past preflight to the S10 gate and rolls back.
+	e.old.running = false
+	e.setPersistedGates(t, "i-new", true)
+	if err := e.run(t, cutoverOptions{dryRun: true, instanceID: "i-new"}); err != nil {
+		t.Fatalf("cutover with persisted green gates: %v", err)
 	}
 }
 
@@ -318,7 +353,8 @@ func TestDryRunAbortReleasesSlot(t *testing.T) {
 	e.old.running = false
 	e.env.oldDir = filepath.Join(t.TempDir(), "missing-old-server")
 	e.env.wiring.oldServer = &dryOldServer{inner: e.old, out: e.out}
-	if err := e.run(t, cutoverOptions{dryRun: true, instanceID: "i-new", gatesOK: true}); err == nil {
+	e.setPersistedGates(t, "i-new", true)
+	if err := e.run(t, cutoverOptions{dryRun: true, instanceID: "i-new"}); err == nil {
 		t.Fatal("want the S0 preflight failure")
 	}
 	if state := e.sagaState(t); state != "aborted" {
@@ -337,7 +373,7 @@ func TestDryRunAbortReleasesSlot(t *testing.T) {
 // server, so it refuses instead of pretending the capture is safe.
 func TestDryRunRefusesRunningOldServer(t *testing.T) {
 	e := newCutoverTestEnv(t)
-	err := e.run(t, cutoverOptions{dryRun: true, gatesOK: true})
+	err := e.run(t, cutoverOptions{dryRun: true})
 	if err == nil || !strings.Contains(err.Error(), "stop it first") {
 		t.Fatalf("error = %v, want a dry-run refusal while the old server runs", err)
 	}
@@ -348,7 +384,8 @@ func TestDryRunRefusesRunningOldServer(t *testing.T) {
 func TestDryRunWithConfirmNeverDeletes(t *testing.T) {
 	e := newCutoverTestEnv(t)
 	e.old.running = false
-	if err := e.run(t, cutoverOptions{dryRun: true, confirm: true, instanceID: "i-new", gatesOK: true}); err != nil {
+	e.setPersistedGates(t, "i-new", true)
+	if err := e.run(t, cutoverOptions{dryRun: true, confirm: true, instanceID: "i-new"}); err != nil {
 		t.Fatalf("dry run: %v", err)
 	}
 	if len(e.deleter.roots) != 0 {
@@ -383,7 +420,8 @@ func TestDryRunRefusesRealRollback(t *testing.T) {
 func TestResumeConfirmAfterS10GateDeletes(t *testing.T) {
 	ctx := context.Background()
 	e := newCutoverTestEnv(t)
-	err := e.run(t, cutoverOptions{instanceID: "i-new", gatesOK: true})
+	e.setPersistedGates(t, "i-new", true)
+	err := e.run(t, cutoverOptions{instanceID: "i-new"})
 	if !errors.Is(err, migration.ErrConfirmRequired) {
 		t.Fatalf("run error = %v, want ErrConfirmRequired", err)
 	}
@@ -472,7 +510,8 @@ func TestCutoverSagaCaptureProfile(t *testing.T) {
 	e := newCutoverTestEnv(t)
 	e.old.running = false
 	e.env.cfg.AllowedPlayerIdentities = []string{"qcart", "AgentView"}
-	if err := e.run(t, cutoverOptions{dryRun: true, instanceID: "i-new", gatesOK: true}); err != nil {
+	e.setPersistedGates(t, "i-new", true)
+	if err := e.run(t, cutoverOptions{dryRun: true, instanceID: "i-new"}); err != nil {
 		t.Fatalf("dry run: %v", err)
 	}
 	if len(e.baselines.profiles) == 0 {

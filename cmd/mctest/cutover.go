@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -57,7 +58,6 @@ type cutoverOptions struct {
 	rollback   bool
 	decide     string // "", "forward" or "rollback"
 	instanceID string
-	gatesOK    bool
 }
 
 // cutoverPlan is the printed dry-run plan: one line per durable step.
@@ -130,8 +130,17 @@ func runCutover(ctx context.Context, env cutoverEnv, opts cutoverOptions) error 
 			return fmt.Errorf("migrate cutover: the old server on %d is not running; start it first (or resume the existing saga with --resume)", legacyGlobalPort)
 		}
 	}
-	if !active && !opts.resume && opts.decide == "" && !opts.rollback && !opts.gatesOK {
-		return errors.New("migrate cutover: --gates-ok is required for a new cutover (run mctest migrate gates first)")
+	if !active && !opts.resume && opts.decide == "" && !opts.rollback {
+		if opts.instanceID == "" {
+			return errors.New("migrate cutover: --instance is required for a new cutover (run mctest migrate gates --instance <id> first)")
+		}
+		ok, err := persistedGatesGreen(ctx, env.st.DB(), opts.instanceID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("migrate cutover: §18 gates not green for instance %s; run mctest migrate gates --instance %s first", opts.instanceID, opts.instanceID)
+		}
 	}
 
 	switch {
@@ -189,10 +198,9 @@ func runCutover(ctx context.Context, env cutoverEnv, opts cutoverOptions) error 
 				return err
 			}
 		}
-		var gates []migration.GateResult
-		if opts.gatesOK {
-			gates = []migration.GateResult{{Name: "migration gates", Passed: true}}
-		}
+		// instanceID is required above and its gates were persisted green, so
+		// this gate is backed by a real run, not an operator claim.
+		gates := []migration.GateResult{{Name: "migration gates", Passed: true}}
 		// A dry run never deletes, whatever --confirm says.
 		err = s.Run(ctx, migration.RunOptions{
 			Gates:         gates,
@@ -213,6 +221,20 @@ func runCutover(ctx context.Context, env cutoverEnv, opts cutoverOptions) error 
 		reportCutoverFailure(ctx, s, env.stdout, err)
 	}
 	return err
+}
+
+// persistedGatesGreen reports whether the §18 gates were run and passed for the
+// instance, backed by the persisted migration_gates row (not an operator claim).
+func persistedGatesGreen(ctx context.Context, db *sql.DB, instanceID string) (bool, error) {
+	var gatesOK int
+	if err := db.QueryRowContext(ctx, `SELECT gates_ok FROM migration_gates WHERE instance_id = ?`,
+		instanceID).Scan(&gatesOK); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return gatesOK != 0, nil
 }
 
 // reportCutoverFailure prints the persisted options and the exact commands.
