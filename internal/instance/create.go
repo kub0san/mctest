@@ -396,6 +396,17 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 	inst.Dir = root
 	l.writeMirror(ctx, inst.ID)
 	run.instanceDir = root
+
+	// Write the generated Craftwire plugin config (instance name <slot>-<shortid>)
+	// so the hub handshake resolves the instance by name, not a folder fallback.
+	// Mirrors cmd/mctest/cutover.go's instanceBridgeConfigs.Apply.
+	if run.craftwire.Enabled {
+		cw := NewCraftwire(inst, p.cfg.DataRoot, p.cfg.CraftwireHubURL)
+		if err := cw.WriteConfig(inst, Toggles{}); err != nil {
+			return run, err
+		}
+	}
+
 	return run, nil
 }
 

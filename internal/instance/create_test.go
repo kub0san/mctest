@@ -613,6 +613,53 @@ func TestCreateLeafEndToEnd(t *testing.T) {
 	}
 }
 
+func TestCreateWritesCraftwirePluginConfig(t *testing.T) {
+	env := newProvisionEnv(t, []string{"[12:00:01] [Server thread/INFO]: [craftwire] Enabling craftwire v0.11.2.0"})
+	// The fake server's "Done" lands immediately, but the env's default
+	// 2s startup timeout is tight under load; widen it so this test
+	// exercises config writing, not readiness timing.
+	env.prov.cfg.Readiness.StartupTimeout = 10 * time.Second
+	ctx := internalCtx()
+
+	if err := env.prov.cfg.Catalog.PutEntry(ctx, provision.Entry{
+		Name: "craftwire", Version: "0.11.2",
+		SourceURL: "https://example.invalid/craftwire.jar",
+		SHA256: "deadbeef",
+		Compatibility: map[string]string{"1.21.11": provision.CompatVerified},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	op, err := env.prov.Create(ctx, CreateRequest{
+		Software: "leaf", Version: "1.21.11", HeapMB: 1024, Autostart: true, Category: Temporary,
+		ExplicitPlugins: []string{"craftwire"},
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if op.State != OpSucceeded {
+		t.Fatalf("operation state = %s, want succeeded", op.State)
+	}
+	inst := env.instance(t, op.InstanceID)
+	if inst.State != READY {
+		t.Fatalf("instance state = %s, want READY", inst.State)
+	}
+
+	path := filepath.Join(inst.WorkingDir(env.dataRoot), "plugins", "Craftwire", "config.yml")
+	cfg, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("craftwire config.yml not written on create: %v", err)
+	}
+	short := inst.ID
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	want := fmt.Sprintf("instance-name: %q\n", fmt.Sprintf("%d-%s", inst.Slot.Index, short))
+	if !strings.Contains(string(cfg), want) {
+		t.Fatalf("config.yml = %q, want instance-name %q", string(cfg), want)
+	}
+}
+
 func TestPlayerSourceListParsesConsole(t *testing.T) {
 	env := newProvisionEnv(t, nil)
 	ctx := internalCtx()
