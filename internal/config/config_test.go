@@ -100,3 +100,38 @@ func TestPatchIsAtomicUnderConcurrentWriters(t *testing.T) {
 		t.Fatalf("lost update: MaxConcurrentInstances = %d, want 5", c.MaxConcurrentInstances)
 	}
 }
+
+func TestValidateProjectRegistry(t *testing.T) {
+	valid := t.TempDir()
+	other := valid + "-2"
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ok := Default()
+	ok.ProjectRegistry = []string{valid, other}
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("valid registry rejected: %v", err)
+	}
+	withRegistry := func(reg ...string) Config {
+		c := Default()
+		c.ProjectRegistry = reg
+		return c
+	}
+	overrideCfg := Default()
+	overrideCfg.ProjectOverrides = map[string]ProjectOverride{"relative": ProjectOverride{}}
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{"relative", withRegistry("relative/path")},
+		{"empty", withRegistry("")},
+		{"duplicate", withRegistry(valid, valid)},
+		{"override relative", overrideCfg},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.Validate(); err == nil {
+				t.Fatalf("Validate accepted invalid registry %+v", tc.cfg.ProjectRegistry)
+			}
+		})
+	}
+}

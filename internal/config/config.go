@@ -180,6 +180,39 @@ func (c Config) Validate() error {
 	if c.StabilizationSeconds < 0 {
 		return fmt.Errorf("stabilization_seconds must be >= 0")
 	}
+	// Project registry: absolute, existing, unique directories. An empty or
+	// relative entry would build in the daemon cwd, outside any approved root.
+	seen := map[string]bool{}
+	check := func(dir, what string) error {
+		if dir == "" {
+			return fmt.Errorf("%s contains an empty directory", what)
+		}
+		if !filepath.IsAbs(dir) {
+			return fmt.Errorf("%s entry %q must be absolute", what, dir)
+		}
+		clean := filepath.Clean(dir)
+		if seen[clean] {
+			return fmt.Errorf("%s duplicates %q", what, clean)
+		}
+		seen[clean] = true
+		return nil
+	}
+	for _, dir := range c.ProjectRegistry {
+		if err := check(dir, "project_registry"); err != nil {
+			return err
+		}
+	}
+	overrideSeen := map[string]bool{}
+	for dir := range c.ProjectOverrides {
+		if dir == "" || !filepath.IsAbs(dir) {
+			return fmt.Errorf("project_overrides key %q must be a non-empty absolute path", dir)
+		}
+		clean := filepath.Clean(dir)
+		if overrideSeen[clean] {
+			return fmt.Errorf("project_overrides duplicates %q", clean)
+		}
+		overrideSeen[clean] = true
+	}
 	return nil
 }
 
