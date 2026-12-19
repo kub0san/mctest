@@ -1,6 +1,7 @@
 package instance
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"time"
 
@@ -185,6 +186,30 @@ type CreateRequest struct {
 	CredentialID    string
 	SessionID       string
 	Migration       bool
+}
+
+// UnmarshalJSON defaults Autostart to true when the field is omitted, per
+// design 10.7 "create autostarts by default". An explicit false is preserved.
+func (r *CreateRequest) UnmarshalJSON(data []byte) error {
+	type alias CreateRequest
+	var aux alias
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*r = CreateRequest(aux)
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	rawValue, ok := raw["autostart"]
+	if !ok {
+		rawValue, ok = raw["Autostart"]
+	}
+	if !ok {
+		r.Autostart = true // design 10.7: create autostarts by default
+		return nil
+	}
+	return json.Unmarshal(rawValue, &r.Autostart)
 }
 
 // WorldSource names where an instance's world comes from (empty = fresh).

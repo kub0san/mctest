@@ -334,6 +334,22 @@ func TestCreateUsesServerJavaMinimum(t *testing.T) {
 	}
 }
 
+func TestCreateRequestAutostartDefaultsTrue(t *testing.T) {
+	var r CreateRequest
+	if err := json.Unmarshal([]byte(`{"software":"paper","version":"26.4.1"}`), &r); err != nil {
+		t.Fatal(err)
+	}
+	if !r.Autostart {
+		t.Errorf("omitted autostart = false, want true (design 10.7)")
+	}
+	if err := json.Unmarshal([]byte(`{"software":"paper","autostart":false}`), &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Autostart {
+		t.Errorf("explicit false = true, want false")
+	}
+}
+
 func TestCreatePaperLayout(t *testing.T) {
 	env := newProvisionEnv(t, nil)
 	op, err := env.prov.Create(internalCtx(), CreateRequest{

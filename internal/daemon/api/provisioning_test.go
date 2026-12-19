@@ -159,3 +159,23 @@ func TestProvisioningRoutesRequireAuth(t *testing.T) {
 		t.Fatalf("unauthenticated request reached Fill (%d hits)", n)
 	}
 }
+
+func TestVersionGreater(t *testing.T) {
+	tests := []struct {
+		a, b string
+		want bool
+	}{
+		{"1.21.10", "1.21.9", true},
+		{"1.21.9", "1.21.10", false},
+		{"26.4.1", "26.4", true},
+		{"26.4", "26.4.1", false},
+		{"1.8.8", "1.21.11", false},
+		{"26.4", "26.4", false},
+		{"26.4-rc-2", "26.4-rc-10", false},
+	}
+	for _, tt := range tests {
+		if got := versionGreater(tt.a, tt.b); got != tt.want {
+			t.Errorf("versionGreater(%q, %q) = %v, want %v", tt.a, tt.b, got, tt.want)
+		}
+	}
+}
