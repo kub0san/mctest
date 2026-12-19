@@ -154,12 +154,13 @@ func TestCaptureContentsAndAtomicity(t *testing.T) {
 		"config" + string(filepath.Separator) + "mctest.yml",
 		"server.properties",
 		"ops.json",
+		filepath.Join("logs", "latest.log"),
 	} {
 		if _, err := os.Stat(filepath.Join(dir, rel)); err != nil {
 			t.Fatalf("%s not captured: %v", rel, err)
 		}
 	}
-	for _, rel := range []string{"server.jar", filepath.Join("plugins", "Foo.jar"), filepath.Join("logs", "latest.log")} {
+	for _, rel := range []string{"server.jar", filepath.Join("plugins", "Foo.jar")} {
 		if _, err := os.Stat(filepath.Join(dir, rel)); err == nil {
 			t.Fatalf("%s must not be copied", rel)
 		}
@@ -231,6 +232,54 @@ func TestCaptureContentsAndAtomicity(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(b.Root, ".staging", "dead")); !os.IsNotExist(err) {
 		t.Fatalf("stale staging survived: %v", err)
+	}
+}
+
+// TestCaptureCapturesPreviouslyIgnoredFiles: files outside the old capture
+// subset (eula.txt, whitelist.json, banned-players.json, logs) are now
+// captured so a restore cannot destroy them (#10).
+func TestCaptureCapturesPreviouslyIgnoredFiles(t *testing.T) {
+	b, db := newBaselineStore(t)
+	root := filepath.Join(t.TempDir(), "instances", "i1")
+	server := filepath.Join(root, "server")
+	av := testUUID("AgentView")
+	writeFixtureFile(t, filepath.Join(server, "world", "playerdata", av+".dat"), "player")
+	writeFixtureFile(t, filepath.Join(server, "plugins", "Essentials", "userdata", "x.yml"), "plugin data")
+	writeFixtureFile(t, filepath.Join(server, "server.jar"), "fake server jar")
+	writeFixtureFile(t, filepath.Join(server, "server.properties"), "level-name=world\n")
+	writeFixtureFile(t, filepath.Join(server, "eula.txt"), "eula=true\n")
+	writeFixtureFile(t, filepath.Join(server, "whitelist.json"), "[]")
+	writeFixtureFile(t, filepath.Join(server, "banned-players.json"), "[]")
+	writeFixtureFile(t, filepath.Join(server, "logs", "latest.log"), "startup log")
+	b.Profile = CaptureProfile{
+		Allowed:   []Identity{{Name: "AgentView"}},
+		Usercache: usercacheFor("AgentView"),
+	}
+	seedInstance(t, db, "i1", instance.STOPPED, "user", root)
+	inst, err := b.loadInstance(context.Background(), "i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bl, err := b.CaptureStopped(context.Background(), inst.ID, "snapshot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(b.Root, bl.ID)
+	for _, rel := range []string{
+		"eula.txt", "whitelist.json", "banned-players.json",
+		filepath.Join("logs", "latest.log"),
+	} {
+		if _, err := os.Stat(filepath.Join(dir, rel)); err != nil {
+			t.Fatalf("%s not captured: %v", rel, err)
+		}
+	}
+	// Jars remain content-addressed, not copied as regular files.
+	if _, err := os.Stat(filepath.Join(dir, "server.jar")); err == nil {
+		t.Fatal("server.jar must not be copied as a file")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "plugins", "Essentials", "userdata", "x.yml")); err != nil {
+		t.Fatalf("plugin data not captured: %v", err)
 	}
 }
 

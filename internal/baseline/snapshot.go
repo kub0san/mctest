@@ -225,17 +225,11 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 	pluginRels := relAll(serverRoot, plugins)
 
 	c := &captureWriter{serverRoot: serverRoot, staging: staging}
-	for _, rel := range append(append([]string{}, worldRels...), pluginRels...) {
-		if err := c.copyTree(rel); err != nil {
-			return Baseline{}, err
-		}
-	}
-	for _, name := range []string{"server.properties", "ops.json"} {
-		if err := c.copyFileIfExists(name); err != nil {
-			return Baseline{}, err
-		}
-	}
-	if err := c.copyTreeIfExists("config"); err != nil {
+	// Capture the FULL server root so a restore never silently destroys
+	// files capture used to skip (eula.txt, whitelist.json, banned-players.json,
+	// top-level plugin files, logs, ...). session.lock is skipped by copyTree;
+	// server.jar and plugin jars are content-addressed in Jars and skipped here.
+	if err := c.copyTree(""); err != nil {
 		return Baseline{}, err
 	}
 
@@ -466,6 +460,12 @@ func (c *captureWriter) copyOne(src string) error {
 	rel, err := c.rel(src)
 	if err != nil {
 		return err
+	}
+	// server.jar and plugin jars are content-addressed (recorded in Jars,
+	// restored from the cache): never copied as regular files.
+	relSlash := filepath.ToSlash(rel)
+	if relSlash == "server.jar" || (strings.HasPrefix(relSlash, "plugins/") && strings.HasSuffix(relSlash, ".jar")) {
+		return nil
 	}
 	dst := filepath.Join(c.staging, rel)
 	if copyFileHook != nil {
