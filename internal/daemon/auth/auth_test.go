@@ -145,3 +145,21 @@ func TestBootstrapAdminRestoresMirrorRebuild(t *testing.T) {
 		t.Fatalf("admin token no longer verifies after bootstrap: %v", err)
 	}
 }
+
+func TestRedeemRevokedCredentialFails(t *testing.T) {
+	a := newTestDaemon(t)
+	_, err := a.Auth.MintAgent("red", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := Principal{Class: "agent", CredentialID: "agent-red", SessionID: ""}
+	if err := a.Auth.CredentialStillExists(p); err != nil {
+		t.Fatalf("credential still exists: %v", err)
+	}
+	if err := a.Auth.Revoke("agent-red"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Auth.CredentialStillExists(p); err == nil {
+		t.Fatal("revoked credential passed revalidation")
+	}
+}
