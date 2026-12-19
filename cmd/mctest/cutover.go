@@ -92,14 +92,14 @@ func runCutover(ctx context.Context, env cutoverEnv, opts cutoverOptions) error 
 	}
 
 	if opts.dryRun {
-		fmt.Fprintln(env.stdout, "cutover plan (dry run; S1 is a no-op and S10 deletion is skipped):")
+		fmt.Fprintln(env.stdout, "cutover plan (rehearsal): S2-S9 run for real against the live server and bridge, then the whole rehearsal is rolled back; S1 is skipped and only S10 deletion is skipped:")
 		for _, p := range cutoverPlan {
 			note := ""
 			switch p.Step {
 			case "S1":
 				note = "  [skipped: the old server must already be stopped]"
 			case "S10":
-				note = "  [skipped]"
+				note = "  [skipped: deletion only after the final smoke]"
 			}
 			fmt.Fprintf(env.stdout, "  %-3s %s%s\n", p.Step, p.What, note)
 		}
@@ -202,7 +202,7 @@ func runCutover(ctx context.Context, env cutoverEnv, opts cutoverOptions) error 
 	}
 
 	if opts.dryRun && errors.Is(err, migration.ErrConfirmRequired) {
-		fmt.Fprintln(env.stdout, "dry run complete: reached the S10 gate; deletion skipped")
+		fmt.Fprintln(env.stdout, "rehearsal complete: reached the S10 gate; deletion skipped")
 		if rbErr := s.Rollback(ctx); rbErr != nil {
 			return fmt.Errorf("dry run rollback: %w (the rehearsal state is persisted; run mctest migrate cutover --rollback)", rbErr)
 		}
