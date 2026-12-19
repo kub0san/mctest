@@ -72,6 +72,10 @@ func daemonRun(args []string, stdout io.Writer) error {
 // It is the one place the process graph is wired, so tests drive the same
 // path as `mctest daemon run`.
 func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
+	// The serving context is cancellable so POST /api/v1/shutdown can stop
+	// accepting requests and let the deferred cleanup stop every instance.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	cfgPath := configPath(dataRoot)
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -291,6 +295,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		Port:        cfg.DaemonPort,
 		StartedAt:   time.Now(),
 		Eula:        eu,
+		Shutdown:    func() error { cancel(); return nil },
 	}
 	// Periodic verified backups along the same path the recovery test uses.
 	if cfg.DBBackupIntervalHours > 0 {
@@ -308,7 +313,28 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 	refs := &baseline.ArtifactRefs{DB: st.DB(), CacheDir: baselines.CacheDir}
 	go runMaintenance(ctx, sessions.NewSweeper(rec.Sessions(), rec.Cleanup()), retention, refs, stdout)
 	fmt.Fprintf(stdout, "mctest daemon listening on 127.0.0.1:%d\n", cfg.DaemonPort)
+	// Graceful exit on any path after this point: console-stop every server
+	// within the configured per-server timeout, then close the store. Never
+	// deletes files; the process exit reaps whatever the sweep could not stop.
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), daemonStopBudget(cfg))
+		defer stopCancel()
+		if err := lc.Shutdown(stopCtx); err != nil {
+			fmt.Fprintf(stdout, "daemon shutdown: %v\n", err)
+		}
+	}()
 	return srv.Serve(ctx, ln)
+}
+
+// daemonStopBudget bounds a whole graceful stop: every server gets the
+// configured per-server timeout, plus margin for the HTTP drain and process
+// exit. A missing or invalid config falls back to the default 120s per server.
+func daemonStopBudget(cfg config.Config) time.Duration {
+	per := cfg.ServerStopTimeoutSeconds
+	if per < 1 {
+		per = 120
+	}
+	return time.Duration(per)*time.Second + 60*time.Second
 }
 
 func addrInUse(err error) bool {
@@ -539,15 +565,15 @@ func readPIDFile(root string) (int, time.Time, error) {
 	return pid, time.Unix(0, started), nil
 }
 
-// daemonStop terminates the daemon recorded in the pid file. P1.7 stops the
-// process (its Job Objects take the servers with it); graceful console-stop
-// shutdown is the P1.8 daemon shutdown path, so --force is accepted but has
-// nothing extra to skip yet.
+// daemonStop asks the running daemon to shut down gracefully (console-stop
+// every server within the configured per-server timeout, then exit) and waits
+// for the process to go. --force terminates immediately instead, skipping the
+// graceful wait and the documented risk that world data is not flushed.
 func daemonStop(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("daemon stop", flag.ContinueOnError)
 	e := &cliEnv{}
 	addGlobalFlags(fs, e)
-	_ = fs.Bool("force", false, "skip the graceful shutdown wait (P1.8)")
+	force := fs.Bool("force", false, "terminate immediately instead of the graceful shutdown")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -563,23 +589,83 @@ func daemonStop(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if cur, ok := processStartTime(pid); ok && cur.Equal(started) {
-		proc, err := os.FindProcess(pid)
-		if err != nil {
-			return err
-		}
-		if err := proc.Kill(); err != nil {
-			return err
-		}
-		for i := 0; i < 100 && processAlive(pid); i++ {
-			time.Sleep(50 * time.Millisecond)
-		}
-		fmt.Fprintln(stdout, "daemon stopped")
-	} else {
+	cur, ok := processStartTime(pid)
+	if !ok || !cur.Equal(started) {
 		fmt.Fprintln(stdout, "daemon is not running (stale pid file)")
+		_ = os.Remove(pidFilePath(root))
+		return nil
 	}
-	if err := os.Remove(pidFilePath(root)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if *force {
+		if err := terminate(pid, 10*time.Second); err != nil {
+			return err
+		}
+		_ = os.Remove(pidFilePath(root))
+		fmt.Fprintln(stdout, "daemon stopped (forced)")
+		return nil
+	}
+	// Ask the daemon to drain: it stops accepting requests, console-stops every
+	// server and exits. The handler answers 202 immediately.
+	client := &apiClient{base: e.baseURL(root), token: e.resolveToken(root)}
+	if err := client.do(http.MethodPost, "/api/v1/shutdown", nil, nil); err != nil {
+		// An older daemon without the endpoint: fall back to a hard stop with a
+		// warning instead of leaving it running.
+		fmt.Fprintf(stdout, "daemon shutdown request failed (%v); terminating\n", err)
+		if err := terminate(pid, 10*time.Second); err != nil {
+			return err
+		}
+		_ = os.Remove(pidFilePath(root))
+		fmt.Fprintln(stdout, "daemon stopped (forced fallback)")
+		return nil
+	}
+	cfg, _ := config.Load(configPath(root)) // defaults when missing/invalid
+	budget := daemonStopBudget(cfg)
+	if err := waitExit(pid, budget); err != nil {
+		fmt.Fprintf(stdout, "daemon did not exit within %s; terminating\n", budget)
+		if err := terminate(pid, 10*time.Second); err != nil {
+			return err
+		}
+		_ = os.Remove(pidFilePath(root))
+		fmt.Fprintln(stdout, "daemon stopped (forced after timeout)")
+		return nil
+	}
+	_ = os.Remove(pidFilePath(root))
+	fmt.Fprintln(stdout, "daemon stopped")
+	return nil
+}
+
+// terminate kills the daemon and waits up to budget for it to disappear.
+func terminate(pid int, budget time.Duration) error {
+	proc, err := os.FindProcess(pid)
+	if err != nil {
 		return err
+	}
+	if err := proc.Kill(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(budget)
+	for time.Now().Before(deadline) {
+		if !processAlive(pid) {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if processAlive(pid) {
+		return fmt.Errorf("process %d still alive after terminate", pid)
+	}
+	return nil
+}
+
+// waitExit polls the pid until it disappears or the budget expires.
+func waitExit(pid int, budget time.Duration) error {
+	deadline := time.Now().Add(budget)
+	for time.Now().Before(deadline) {
+		if !processAlive(pid) {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if processAlive(pid) {
+		return fmt.Errorf("process %d still alive after %s", pid, budget)
 	}
 	return nil
 }

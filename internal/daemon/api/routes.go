@@ -54,7 +54,17 @@ func (s *Server) routes() http.Handler {
 	authed.HandleFunc("POST /api/v1/ws-ticket", (&ws.TicketHandler{Tickets: s.Tickets, Instances: s.Lifecycle}).Serve)
 
 	mux.Handle("/api/v1/", auth.Middleware(s.Auth, s.Port)(s.withSession(authed)))
-	return limitBody(auth.Protect(s.Port)(mux))
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A shutdown rejects new work immediately; health stays up so the
+		// supervisor can tell a draining daemon from a dead one. The shutdown
+		// route itself stays reachable so a second request can report 409.
+		if s.shuttingDown.Load() && r.URL.Path != "/api/v1/health" && r.URL.Path != "/api/v1/shutdown" {
+			http.Error(w, "SHUTTING_DOWN", http.StatusServiceUnavailable)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	return limitBody(auth.Protect(s.Port)(handler))
 }
 
 // withSession resolves X-Mctest-Session when a principal presents one: the

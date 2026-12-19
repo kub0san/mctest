@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -54,6 +55,13 @@ type Server struct {
 	StartedAt    time.Time
 	Version      string
 	Commit       string
+
+	// Shutdown, when set, is invoked by POST /api/v1/shutdown after the daemon
+	// is marked shutting down (new operations get 503). It must stop accepting
+	// requests and let the daemon's deferred cleanup stop every instance; nil
+	// disables the route. The daemon wires it to its serving-context cancel.
+	Shutdown     func() error
+	shuttingDown atomic.Bool
 }
 
 // Handler builds the full route table.

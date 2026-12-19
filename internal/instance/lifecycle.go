@@ -526,6 +526,49 @@ func (l *Lifecycle) Stop(ctx context.Context, instanceID string) (Operation, err
 	return l.loadOp(ctx, op.ID)
 }
 
+// Shutdown stops every running instance for daemon exit: each server gets the
+// same graceful console stop as a manual stop (and the same per-server
+// timeout). It never deletes files. The sweep is bounded by ctx: when it
+// expires the remaining instances are left for the process exit to reap. It
+// returns the first error but still attempts every instance that fits the
+// budget.
+func (l *Lifecycle) Shutdown(ctx context.Context) error {
+	rows, err := l.db.QueryContext(ctx, `SELECT id FROM instances WHERE state IN ('READY','STARTING')`)
+	if err != nil {
+		return err
+	}
+	ids := make([]string, 0, 8)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	var first error
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		if _, err := l.Stop(ctx, id); err != nil {
+			if auth.CodeOf(err) == "INVALID_STATE" {
+				continue // moved on (stopped or crashed) while sweeping
+			}
+			if first == nil {
+				first = err
+			}
+		}
+	}
+	return first
+}
+
 // Restart stops and starts within ONE operation. It never runs cleanup, so a
 // temporary instance's world files survive a restart.
 func (l *Lifecycle) Restart(ctx context.Context, instanceID string) (Operation, error) {

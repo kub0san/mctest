@@ -23,6 +23,7 @@ type SystemInfo struct {
 // RegisterRoutes mounts the system endpoints.
 func (h *SystemAPI) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/system/info", h.info)
+	mux.HandleFunc("POST /api/v1/shutdown", h.shutdown)
 }
 
 func (h *SystemAPI) info(w http.ResponseWriter, r *http.Request) {
@@ -39,4 +40,25 @@ func (h *SystemAPI) info(w http.ResponseWriter, r *http.Request) {
 		StartedAt:     start.UTC().Format(time.RFC3339),
 		DaemonPort:    h.S.Port,
 	})
+}
+
+// shutdown drains the daemon: it marks every new operation as rejected (503)
+// and runs the wired Shutdown callback, which cancels the serving context so
+// the daemon can finish its graceful stop and exit. The handler returns 202
+// immediately; the CLI waits for the process to exit. Admin-only: shutting a
+// daemon down is a control-plane action.
+func (h *SystemAPI) shutdown(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireAdmin(w, r); !ok {
+		return
+	}
+	if h.S.Shutdown == nil {
+		http.Error(w, "SHUTDOWN_UNAVAILABLE", http.StatusNotImplemented)
+		return
+	}
+	if !h.S.shuttingDown.CompareAndSwap(false, true) {
+		http.Error(w, "SHUTDOWN_IN_PROGRESS", http.StatusConflict)
+		return
+	}
+	go func() { _ = h.S.Shutdown() }()
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "shutting_down"})
 }
