@@ -6,6 +6,7 @@ import (
 
 	"mctest/internal/daemon/auth"
 	"mctest/internal/daemon/ws"
+	"mctest/internal/instance"
 )
 
 // ConsoleAPI serves command execution on one instance.
@@ -56,7 +57,7 @@ func (h *ConsoleAPI) exec(w http.ResponseWriter, r *http.Request) {
 	if h.S.Events != nil {
 		p, _ := auth.PrincipalFrom(r.Context())
 		_, _ = h.S.Events.Publish(ws.Event{
-			Type: "activity", InstanceID: inst.ID, Owner: inst.Owner, SessionID: p.SessionID,
+			Type: "activity", InstanceID: inst.ID, Owner: instance.OwnerOf(p), SessionID: p.SessionID,
 			Action: "console.exec", Result: "ok", Detail: req.Command,
 		})
 	}
