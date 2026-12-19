@@ -31,25 +31,34 @@ func (s *Supervisor) Start(ctx context.Context, inst SuperviseRequest) (*winproc
 
 // StopGraceful sends the console `stop`, waits for a clean exit up to timeout,
 // then terminates the whole job and verifies it is empty. It returns nil when
-// the job is verified empty, even if escalation was needed.
+// the job is verified empty, even if escalation was needed. ctx cancellation
+// aborts the post-termination poll so a client timeout does not leave the
+// stop blocked past the daemon's stop budget.
 func (s *Supervisor) StopGraceful(ctx context.Context, p *winproc.Proc, timeout time.Duration) error {
 	_ = p.ConsoleWrite("stop") // server may already be gone; escalation follows regardless
-	_ = p.WaitExit(timeout)
-	if err := p.KillJob(); err != nil {
-		return fmt.Errorf("terminate job: %w", err)
+	if err := p.WaitExit(timeout); err != nil {
+		// Graceful exit did not happen in time: terminate the whole job.
+		if err := p.KillJob(); err != nil {
+			return fmt.Errorf("terminate job: %w", err)
+		}
+		// Verify the job empties, bounded by context cancellation and deadline.
+		deadline := time.Now().Add(timeout)
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			pids, err := p.JobPIDs()
+			if err != nil {
+				return err
+			}
+			if len(pids) == 0 {
+				return nil
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("job still holds processes after terminate: %v", pids)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 	}
-	deadline := time.Now().Add(timeout)
-	for {
-		pids, err := p.JobPIDs()
-		if err != nil {
-			return err
-		}
-		if len(pids) == 0 {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("job still holds processes after terminate: %v", pids)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	return nil
 }

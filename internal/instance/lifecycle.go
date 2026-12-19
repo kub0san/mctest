@@ -495,34 +495,47 @@ func (l *Lifecycle) Start(ctx context.Context, instanceID string) (Operation, er
 }
 
 // Stop gracefully stops a running instance. It never deletes anything.
+// The lifecycle lock is released for the blocking process stop so other
+// operations (including stop retries on other instances) are not stalled
+// behind StopGraceful (#2).
 func (l *Lifecycle) Stop(ctx context.Context, instanceID string) (Operation, error) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	inst, _, err := l.authorizeInstance(ctx, instanceID)
 	if err != nil {
+		l.mu.Unlock()
 		return Operation{}, err
 	}
 	switch inst.State {
 	case READY, STARTING:
 	default:
+		l.mu.Unlock()
 		return Operation{}, auth.Coded("INVALID_STATE", "cannot stop instance in state %s", inst.State)
 	}
 	op, err := l.beginOperation(ctx, inst.ID, "stop", "none")
 	if err != nil {
+		l.mu.Unlock()
 		return Operation{}, err
 	}
 	to, err := Next(inst.State, EvStopReq)
 	if err != nil {
+		l.mu.Unlock()
 		return Operation{}, err
 	}
 	if err := setStateFrom(ctx, l.db, inst.ID, inst.State, to); err != nil {
+		l.mu.Unlock()
 		return Operation{}, err
 	}
+	l.mu.Unlock()
+
 	if err := l.stopProcessLocked(ctx, inst, op); err != nil {
+		l.mu.Lock()
 		l.writeMirror(ctx, instanceID)
+		l.mu.Unlock()
 		return l.loadOp(ctx, op.ID)
 	}
+	l.mu.Lock()
 	l.writeMirror(ctx, instanceID)
+	l.mu.Unlock()
 	return l.loadOp(ctx, op.ID)
 }
 
@@ -594,15 +607,22 @@ func (l *Lifecycle) Restart(ctx context.Context, instanceID string) (Operation, 
 	if inst.State == READY || inst.State == STARTING {
 		to, err := Next(inst.State, EvStopReq)
 		if err != nil {
+			l.mu.Unlock()
 			return Operation{}, err
 		}
 		if err := setState(ctx, l.db, inst.ID, to); err != nil {
+			l.mu.Unlock()
 			return Operation{}, err
 		}
+		l.mu.Unlock()
 		if err := l.stopProcessLocked(ctx, inst, op); err != nil {
+			l.mu.Lock()
 			return l.loadOp(ctx, op.ID)
 		}
+		// stopProcessLocked transitioned STOPPING->STOPPED in the DB; mirror it
+		// on the local inst so startForOperation accepts it.
 		inst.State = STOPPED
+		l.mu.Lock()
 	}
 
 	started, err := l.startForOperation(ctx, inst, op)
@@ -891,25 +911,71 @@ func (l *Lifecycle) failStop(ctx context.Context, instanceID string, op Operatio
 }
 
 // stopProcessLocked handles a plain stop operation (no cleanup unless a
-// persisted destroy intent says otherwise).
+// persisted destroy intent says otherwise). It manages l.mu itself: the lock
+// is released for the blocking process stop so other operations are not
+// stalled behind StopGraceful (#2). Callers must NOT hold l.mu.
 func (l *Lifecycle) stopProcessLocked(ctx context.Context, inst Instance, op Operation) error {
-	if err := l.stopTrackedProcess(ctx, inst.ID); err != nil {
-		return l.failStop(ctx, inst.ID, op, err)
+	// Snapshot the tracked process under the lock, then release it for the
+	// blocking stop. l.procs is only touched under the lock.
+	l.mu.Lock()
+	p, ok := l.procs[inst.ID]
+	l.mu.Unlock()
+
+	if !ok {
+		// No tracked process: nothing to stop, treat as already stopped.
+		l.mu.Lock()
+		to, err := Next(STOPPING, EvExited)
+		if err != nil {
+			l.mu.Unlock()
+			return err
+		}
+		if err := setState(ctx, l.db, inst.ID, to); err != nil {
+			l.mu.Unlock()
+			return err
+		}
+		if inst.TerminalIntent == "destroy" {
+			if err := l.transitionLocked(ctx, inst.ID, STOPPED, EvDestroyIntent); err != nil {
+				l.mu.Unlock()
+				return err
+			}
+			_, err := l.cleanupLocked(ctx, inst.ID, op)
+			l.mu.Unlock()
+			return err
+		}
+		l.mu.Unlock()
+		return setOpState(ctx, l.db, op.ID, OpSucceeded, nil)
 	}
+
+	// Blocking stop without holding l.mu.
+	if err := l.cfg.StopProcess(ctx, p, l.cfg.StopTimeout); err != nil {
+		l.mu.Lock()
+		err2 := l.failStop(ctx, inst.ID, op, err)
+		l.mu.Unlock()
+		return err2
+	}
+
+	l.mu.Lock()
+	p.Close()
+	delete(l.procs, inst.ID)
 	to, err := Next(STOPPING, EvExited)
 	if err != nil {
+		l.mu.Unlock()
 		return err
 	}
 	if err := setState(ctx, l.db, inst.ID, to); err != nil {
+		l.mu.Unlock()
 		return err
 	}
 	if inst.TerminalIntent == "destroy" {
 		if err := l.transitionLocked(ctx, inst.ID, STOPPED, EvDestroyIntent); err != nil {
+			l.mu.Unlock()
 			return err
 		}
 		_, err := l.cleanupLocked(ctx, inst.ID, op)
+		l.mu.Unlock()
 		return err
 	}
+	l.mu.Unlock()
 	return setOpState(ctx, l.db, op.ID, OpSucceeded, nil)
 }
 
