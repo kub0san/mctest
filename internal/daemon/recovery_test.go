@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -31,11 +32,40 @@ type fakeProc struct {
 	pids []uint32
 }
 
-func (p *fakeProc) PID() uint32                  { return 4242 }
-func (p *fakeProc) WaitExit(time.Duration) error { return nil }
-func (p *fakeProc) KillJob() error               { return nil }
-func (p *fakeProc) Close()                       {}
-func (p *fakeProc) JobPIDs() ([]uint32, error)   { p.mu.Lock(); defer p.mu.Unlock(); return p.pids, nil }
+func (p *fakeProc) PID() uint32 { return 4242 }
+
+// WaitExit models the job: it reports the process as running while the job has
+// pids (zero timeout = alive, negative = block) and exited once the job is
+// empty. The recovery liveness check uses JobPIDs, so the watcher and recovery
+// must agree on what "live" means.
+func (p *fakeProc) WaitExit(timeout time.Duration) error {
+	p.mu.Lock()
+	live := len(p.pids) > 0
+	p.mu.Unlock()
+	if !live {
+		return nil
+	}
+	if timeout == 0 {
+		return errors.New("running")
+	}
+	infinite := timeout < 0
+	deadline := time.Now().Add(timeout)
+	for {
+		p.mu.Lock()
+		live = len(p.pids) > 0
+		p.mu.Unlock()
+		if !live {
+			return nil
+		}
+		if !infinite && time.Now().After(deadline) {
+			return errors.New("timeout")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+func (p *fakeProc) KillJob() error             { return nil }
+func (p *fakeProc) Close()                     {}
+func (p *fakeProc) JobPIDs() ([]uint32, error) { p.mu.Lock(); defer p.mu.Unlock(); return p.pids, nil }
 
 type harness struct {
 	t   *testing.T
@@ -59,6 +89,12 @@ func newHarness(t *testing.T) *harness {
 		heldPorts: map[int]bool{}, players: map[string]int{}}
 	h.proc = &fakeProc{pids: []uint32{4242}}
 	h.restart()
+	// Wake any crash watcher blocked on the live job when the subtest ends.
+	t.Cleanup(func() {
+		h.proc.mu.Lock()
+		h.proc.pids = nil
+		h.proc.mu.Unlock()
+	})
 	t.Cleanup(h.crash)
 	return h
 }
@@ -541,15 +577,30 @@ func TestDeadReadyBecomesFailed(t *testing.T) {
 	t.Run("tracked process with an empty job", func(t *testing.T) {
 		h := newHarness(t)
 		id := h.create(instance.CreateRequest{Category: instance.Temporary})
-		h.proc.pids = nil
 		if _, err := h.lc.Start(h.ctx, id); err != nil {
 			t.Fatalf("start: %v", err)
 		}
+		h.proc.pids = nil
+		// Reconcile may run before the start watcher records the death; either
+		// way the instance must be FAILED and must not come back. The watcher
+		// records it with an empty reason (the process exited in-session); the
+		// recovery path records daemon_restarted (covered by the restart tests).
 		if _, err := h.rec.Reconcile(h.ctx); err != nil {
 			t.Fatal(err)
 		}
-		if state, reason := h.instanceState(id); state != string(instance.FAILED) || reason != "daemon_restarted" {
-			t.Fatalf("empty job = %s/%s, want FAILED/daemon_restarted", state, reason)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			state, reason := h.instanceState(id)
+			if state == string(instance.FAILED) {
+				if reason != "" && reason != "daemon_restarted" {
+					t.Fatalf("empty job = %s/%s, want FAILED", state, reason)
+				}
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("empty job = %s/%s, want FAILED", state, reason)
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	})
 
