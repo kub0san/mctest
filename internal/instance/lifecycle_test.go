@@ -358,6 +358,132 @@ func TestStopFailureSurfacesError(t *testing.T) {
 	}
 }
 
+// TestStopTransitionsToStopped: a READY instance whose process stops cleanly
+// transitions to STOPPED and releases the tracked process handle (#2).
+func TestStopTransitionsToStopped(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "inst-1", STOPPED, Temporary, "user", Immediate, dir)
+
+	released := make(chan struct{})
+	cfg := LifecycleConfig{}
+	exitOnStopHooks(&cfg, t)
+	origStop := cfg.StopProcess
+	cfg.StopProcess = func(ctx context.Context, p Process, timeout time.Duration) error {
+		if err := origStop(ctx, p, timeout); err != nil {
+			return err
+		}
+		close(released)
+		return nil
+	}
+	l := testLifecycle(t, db, cfg)
+	ctx := internalCtx()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ports.AllocateTx(ctx, tx, "inst-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Start(ctx, "inst-1"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if got := instanceState(t, db, "inst-1"); got != READY {
+		t.Fatalf("state = %s, want READY", got)
+	}
+
+	op, err := l.Stop(ctx, "inst-1")
+	if err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if op.State != OpSucceeded {
+		t.Fatalf("op = %s, want succeeded", op.State)
+	}
+	if got := instanceState(t, db, "inst-1"); got != STOPPED {
+		t.Fatalf("state = %s, want STOPPED", got)
+	}
+	if len(l.procs) != 0 {
+		t.Fatalf("procs = %d, want 0 (process released after stop)", len(l.procs))
+	}
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("process was not released after stop")
+	}
+}
+
+// TestStopDoesNotHoldLockDuringStop: the lifecycle lock is not held during the
+// blocking process stop, so a stop on one instance does not block stops on
+// other instances (#2).
+func TestStopDoesNotHoldLockDuringStop(t *testing.T) {
+	db, root := newTestDB(t)
+	ids := []string{"inst-1", "inst-2"}
+	for _, id := range ids {
+		dir := filepath.Join(root, "instances", id)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		seedInstance(t, db, id, STOPPED, Temporary, "user", Immediate, dir)
+	}
+
+	// StopProcess blocks until released, so we can observe lock contention.
+	stopGate := make(chan struct{})
+	var started sync.WaitGroup
+	cfg := LifecycleConfig{}
+	exitOnStopHooks(&cfg, t)
+	origStop := cfg.StopProcess
+	cfg.StopProcess = func(ctx context.Context, p Process, timeout time.Duration) error {
+		started.Done() // StopProcess has been entered
+		<-stopGate     // block until released
+		return origStop(ctx, p, timeout)
+	}
+	l := testLifecycle(t, db, cfg)
+	ctx := internalCtx()
+	for _, id := range ids {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.ports.AllocateTx(ctx, tx, id); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.Start(ctx, id); err != nil {
+			t.Fatalf("start %s: %v", id, err)
+		}
+	}
+
+	started.Add(2)
+	go func() { _, _ = l.Stop(ctx, "inst-1") }()
+	go func() { _, _ = l.Stop(ctx, "inst-2") }()
+	started.Wait() // both StopProcess calls entered: neither blocked on l.mu
+
+	// Both instances must be STOPPING (stop in progress). If l.mu were held
+	// during StopProcess, the second Stop would block here and started.Wait
+	// would never return.
+	for _, id := range ids {
+		if got := instanceState(t, db, id); got != STOPPING {
+			t.Fatalf("%s state = %s, want STOPPING (stop not blocked on lock)", id, got)
+		}
+	}
+
+	close(stopGate) // release both stops
+	time.Sleep(2 * time.Second)
+	for _, id := range ids {
+		if got := instanceState(t, db, id); got != STOPPED {
+			t.Fatalf("%s state = %s, want STOPPED after stop released", id, got)
+		}
+	}
+}
+
 func TestOneMutatingOperationPerInstance(t *testing.T) {
 	db, _ := newTestDB(t)
 	seedInstance(t, db, "inst-1", STOPPED, Temporary, "user", Immediate, "")

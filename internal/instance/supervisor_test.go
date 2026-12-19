@@ -160,6 +160,29 @@ func TestConsoleRoundTrip(t *testing.T) {
 	p.WaitExit(5 * time.Second)
 }
 
+// TestStopGracefulRespectsContext: a cancelled context aborts the post-termination
+// poll so a client timeout does not leave StopGraceful blocked (#2).
+func TestStopGracefulRespectsContext(t *testing.T) {
+	exe := helperExe(t)
+	sup := NewSupervisor()
+	p, err := sup.Start(context.Background(), SuperviseRequest{Exe: exe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // cancel immediately: StopGraceful must not wait out the full timeout
+
+	err = sup.StopGraceful(ctx, p, 100*time.Millisecond)
+	if err == nil {
+		t.Fatal("StopGraceful with cancelled context should return an error")
+	}
+	if err != context.Canceled {
+		t.Fatalf("StopGraceful error = %v, want context.Canceled", err)
+	}
+}
+
 func TestBreakawayCannotEscape(t *testing.T) {
 	exe := helperExe(t)
 	sup := NewSupervisor()
