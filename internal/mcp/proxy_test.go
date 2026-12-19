@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,13 +31,42 @@ import (
 // Real test daemon (H14): real store, auth, sessions, lifecycle and the v1
 // server behind an httptest listener. The proxy talks to it over real HTTP.
 
-type fakeProc struct{}
+type fakeProc struct {
+	mu    sync.Mutex
+	lines []string
+	done  chan struct{}
+	once  sync.Once
+}
 
-func (p *fakeProc) PID() uint32                  { return 4242 }
-func (p *fakeProc) WaitExit(time.Duration) error { return nil }
-func (p *fakeProc) KillJob() error               { return nil }
-func (p *fakeProc) Close()                       {}
-func (p *fakeProc) ConsoleWrite(string) error    { return nil }
+func newFakeProc() *fakeProc { return &fakeProc{done: make(chan struct{})} }
+
+// exit ends the process exactly once, so stop seams and cleanup can both end it.
+func (p *fakeProc) exit() { p.once.Do(func() { close(p.done) }) }
+
+func (p *fakeProc) PID() uint32 { return 4242 }
+
+// WaitExit reports the process running for a zero timeout (the readiness alive
+// check) and otherwise waits for the exit or the timeout.
+func (p *fakeProc) WaitExit(timeout time.Duration) error {
+	if timeout == 0 {
+		return errors.New("running")
+	}
+	select {
+	case <-p.done:
+		return nil
+	case <-time.After(timeout):
+		return errors.New("timeout")
+	}
+}
+
+func (p *fakeProc) KillJob() error { p.exit(); return nil }
+func (p *fakeProc) Close()         {}
+func (p *fakeProc) ConsoleWrite(line string) error {
+	p.mu.Lock()
+	p.lines = append(p.lines, line)
+	p.mu.Unlock()
+	return nil
+}
 
 type testDaemon struct {
 	t         *testing.T
@@ -73,7 +103,15 @@ func newTestDaemon(t *testing.T) *testDaemon {
 		DiskBudgetBytes:        1 << 40,
 		DataRoot:               dir,
 		StartProcess: func(context.Context, instance.Instance) (instance.Process, error) {
-			return &fakeProc{}, nil
+			// A live server per start: the crash watcher must see it running,
+			// and a console stop must really end it.
+			return newFakeProc(), nil
+		},
+		StopProcess: func(_ context.Context, p instance.Process, timeout time.Duration) error {
+			if fp, ok := p.(*fakeProc); ok {
+				fp.exit()
+			}
+			return nil
 		},
 	})
 	ev := ws.NewEventBus(st.DB())

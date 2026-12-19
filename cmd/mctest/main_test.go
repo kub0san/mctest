@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -29,12 +30,33 @@ import (
 type cliFakeProc struct {
 	mu    sync.Mutex
 	lines []string
+	done  chan struct{}
+	once  sync.Once
 }
 
-func (p *cliFakeProc) PID() uint32                  { return 4321 }
-func (p *cliFakeProc) WaitExit(time.Duration) error { return nil }
-func (p *cliFakeProc) KillJob() error               { return nil }
-func (p *cliFakeProc) Close()                       {}
+func newCLIFakeProc() *cliFakeProc { return &cliFakeProc{done: make(chan struct{})} }
+
+// exit ends the process exactly once, so stop seams and cleanup can both end it.
+func (p *cliFakeProc) exit() { p.once.Do(func() { close(p.done) }) }
+
+func (p *cliFakeProc) PID() uint32 { return 4321 }
+
+// WaitExit reports the process running for a zero timeout (the readiness alive
+// check) and otherwise waits for the exit or the timeout.
+func (p *cliFakeProc) WaitExit(timeout time.Duration) error {
+	if timeout == 0 {
+		return errors.New("running")
+	}
+	select {
+	case <-p.done:
+		return nil
+	case <-time.After(timeout):
+		return errors.New("timeout")
+	}
+}
+
+func (p *cliFakeProc) KillJob() error { p.exit(); return nil }
+func (p *cliFakeProc) Close()         {}
 func (p *cliFakeProc) ConsoleWrite(line string) error {
 	p.mu.Lock()
 	p.lines = append(p.lines, line)
@@ -47,7 +69,6 @@ type cliDaemon struct {
 	URL   string
 	Token string
 	Auth  *auth.Authenticator
-	Proc  *cliFakeProc
 }
 
 func newCLIDaemon(t *testing.T) *cliDaemon {
@@ -66,13 +87,20 @@ func newCLIDaemon(t *testing.T) *cliDaemon {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proc := &cliFakeProc{}
 	lc := instance.NewLifecycle(st.DB(), ports, instance.LifecycleConfig{
 		MaxConcurrentInstances: 10,
 		RAMBudgetMB:            64 * 1024,
 		DiskBudgetBytes:        1 << 40,
 		StartProcess: func(context.Context, instance.Instance) (instance.Process, error) {
-			return proc, nil
+			// A live server per start: the crash watcher must see it running,
+			// and a console stop must really end it.
+			return newCLIFakeProc(), nil
+		},
+		StopProcess: func(_ context.Context, p instance.Process, timeout time.Duration) error {
+			if fp, ok := p.(*cliFakeProc); ok {
+				fp.exit()
+			}
+			return nil
 		},
 	})
 	srv := &api.Server{
@@ -92,7 +120,7 @@ func newCLIDaemon(t *testing.T) *cliDaemon {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &cliDaemon{URL: hs.URL, Token: strings.TrimSpace(string(tok)), Auth: a, Proc: proc}
+	return &cliDaemon{URL: hs.URL, Token: strings.TrimSpace(string(tok)), Auth: a}
 }
 
 func (d *cliDaemon) run(t *testing.T, args ...string) string {
