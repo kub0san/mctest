@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -105,14 +106,41 @@ func operationState(t *testing.T, db *sql.DB, id string) string {
 
 type fakeProcess struct{}
 
-func (fakeProcess) PID() uint32            { return 4242 }
+func (fakeProcess) PID() uint32                  { return 4242 }
 func (fakeProcess) WaitExit(time.Duration) error { return nil }
-func (fakeProcess) KillJob() error         { return nil }
-func (fakeProcess) Close()                {}
+func (fakeProcess) KillJob() error               { return nil }
+func (fakeProcess) Close()                       {}
 
 func fakeHooks(cfg *LifecycleConfig) {
 	cfg.StartProcess = func(context.Context, Instance) (Process, error) { return &fakeProcess{}, nil }
 	cfg.StopProcess = func(context.Context, Process, time.Duration) error { return nil }
+}
+
+// liveHooks makes cfg start a process that stays alive until its done channel
+// is closed, so tests can exercise a running server without a JVM. Each start
+// gets a fresh process; the test cleanup closes them so watchers exit.
+func liveHooks(cfg *LifecycleConfig, t *testing.T) {
+	t.Helper()
+	cfg.StartProcess = func(context.Context, Instance) (Process, error) {
+		p := &gatedProcess{done: make(chan struct{})}
+		t.Cleanup(p.exit)
+		return p, nil
+	}
+}
+
+// exitOnStopHooks combines liveHooks with a console-stop seam that really
+// exits the process, so stop/destroy paths complete in tests.
+func exitOnStopHooks(cfg *LifecycleConfig, t *testing.T) {
+	t.Helper()
+	liveHooks(cfg, t)
+	cfg.StopProcess = func(_ context.Context, p Process, timeout time.Duration) error {
+		gp, ok := p.(*gatedProcess)
+		if !ok {
+			return errors.New("unexpected process type")
+		}
+		gp.exit()
+		return nil
+	}
 }
 
 func TestDestroyStopFailureDoesNotDelete(t *testing.T) {
@@ -128,7 +156,10 @@ func TestDestroyStopFailureDoesNotDelete(t *testing.T) {
 	seedInstance(t, db, "inst-1", STOPPED, Temporary, "user", Immediate, dir)
 
 	cfg := LifecycleConfig{}
-	fakeHooks(&cfg)
+	liveHooks(&cfg, t)
+	cfg.StopProcess = func(context.Context, Process, time.Duration) error {
+		return errors.New("stop failed")
+	}
 	l := testLifecycle(t, db, cfg)
 	ctx := internalCtx()
 	tx, err := db.BeginTx(ctx, nil)
@@ -145,9 +176,6 @@ func TestDestroyStopFailureDoesNotDelete(t *testing.T) {
 		t.Fatalf("start: %v", err)
 	}
 
-	l.cfg.StopProcess = func(context.Context, Process, time.Duration) error {
-		return errors.New("stop failed")
-	}
 	op, err := l.Destroy(ctx, "inst-1")
 	if err != nil {
 		t.Fatalf("Destroy must report the failure on the operation, not as a transport error: %v", err)
@@ -436,7 +464,7 @@ func TestRestartNeverRunsSessionCleanup(t *testing.T) {
 	seedInstance(t, db, "inst-1", READY, Temporary, "user", Immediate, dir)
 
 	cfg := LifecycleConfig{}
-	fakeHooks(&cfg)
+	liveHooks(&cfg, t)
 	l := testLifecycle(t, db, cfg)
 	ctx := internalCtx()
 
@@ -560,7 +588,14 @@ func TestCreateHonoursStartGate(t *testing.T) {
 
 // gatedProcess is a live process until done is closed; WaitExit(0) reports it
 // running, WaitExit(-1) blocks for the real exit.
-type gatedProcess struct{ done chan struct{} }
+type gatedProcess struct {
+	done chan struct{}
+	once sync.Once
+}
+
+// exit closes the process exactly once, so seams and test cleanup can both end
+// it without a close-of-closed panic.
+func (p *gatedProcess) exit() { p.once.Do(func() { close(p.done) }) }
 
 func (*gatedProcess) PID() uint32 { return 99 }
 func (p *gatedProcess) WaitExit(timeout time.Duration) error {
@@ -571,7 +606,7 @@ func (p *gatedProcess) WaitExit(timeout time.Duration) error {
 	return nil
 }
 func (*gatedProcess) KillJob() error { return nil }
-func (*gatedProcess) Close()        {}
+func (*gatedProcess) Close()         {}
 
 // TestReadyProcessExitMarksFailed: a READY server that crashes must not stay
 // READY; the wait goroutine is the production driver of EvCrash.
@@ -604,7 +639,7 @@ func TestReadyProcessExitMarksFailed(t *testing.T) {
 	if got := instanceState(t, db, "inst-1"); got != READY {
 		t.Fatalf("state = %s, want READY", got)
 	}
-	close(proc.done)
+	proc.exit()
 	deadline := time.Now().Add(5 * time.Second)
 	for instanceState(t, db, "inst-1") != FAILED {
 		if time.Now().After(deadline) {
@@ -658,5 +693,31 @@ func TestDestroyFailedWithLiveProcessDoesNotDelete(t *testing.T) {
 	}
 	if _, ok := l.procs["inst-1"]; !ok {
 		t.Fatal("the process handle was dropped even though stopping failed")
+	}
+}
+
+// TestWatchProcessStartFailsBeforeReady: a process that exits before the READY
+// transition must fail the operation and the instance instead of leaving
+// STARTING (and a running operation) stale.
+func TestWatchProcessStartFailsBeforeReady(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "inst-1", STARTING, Temporary, "user", Immediate, dir)
+	seedOperation(t, db, "op-1", "start", "inst-1", OpRunning, "none")
+	proc := &gatedProcess{done: make(chan struct{})}
+	proc.exit()
+	l := testLifecycle(t, db, LifecycleConfig{})
+	l.procs["inst-1"] = proc
+
+	l.watchProcessStart("inst-1", proc, Operation{ID: "op-1"})
+
+	if got := instanceState(t, db, "inst-1"); got != FAILED {
+		t.Fatalf("state = %s, want FAILED", got)
+	}
+	if got := operationState(t, db, "op-1"); got != OpFailed {
+		t.Fatalf("operation = %s, want failed", got)
 	}
 }

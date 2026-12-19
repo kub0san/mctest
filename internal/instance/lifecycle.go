@@ -1060,20 +1060,44 @@ func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Ope
 	if err := l.transitionLocked(ctx, inst.ID, STARTING, EvReadinessOK); err != nil {
 		return Operation{}, err
 	}
-	// A READY server that later exits must not stay READY: this goroutine is
-	// the only production driver of EvCrash. Only a process that is really
-	// running is watched (WaitExit(0) reports a live process as an error).
-	if proc.WaitExit(0) != nil {
-		go l.watchProcess(inst.ID, proc)
-	}
-	if proc.WaitExit(0) != nil {
-		go l.watchProcess(inst.ID, proc)
-	}
+	// Watch the process from the moment it is tracked. An exit before the READY
+	// transition must fail the operation and the instance instead of leaving
+	// STARTING stale; a later exit is the normal READY->CRASHED path.
+	go l.watchProcessStart(inst.ID, proc, op)
 	l.recordStartupRun(ctx, inst.ID, startedAt, "ready")
 	if err := setOpState(ctx, l.db, op.ID, OpSucceeded, nil); err != nil {
 		return Operation{}, err
 	}
 	return l.loadOp(ctx, op.ID)
+}
+
+// watchProcessStart waits for a process launched by startForOperation. A death
+// before the READY transition fails the operation and the instance (the
+// operation would otherwise poll as running against a dead server); a death
+// after READY is the normal crash path.
+func (l *Lifecycle) watchProcessStart(instanceID string, proc Process, op Operation) {
+	if err := proc.WaitExit(-1); err != nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if cur, ok := l.procs[instanceID]; !ok || cur != proc {
+		return
+	}
+	ctx := context.Background()
+	inst, err := loadInstance(ctx, l.db, instanceID)
+	if err != nil {
+		return
+	}
+	delete(l.procs, instanceID)
+	proc.Close()
+	switch inst.State {
+	case STARTING:
+		_ = setOpState(ctx, l.db, op.ID, OpFailed, opError("START_FAILED", errors.New("process exited before startup completed")))
+		_ = l.transitionLocked(ctx, instanceID, STARTING, EvExit)
+	case READY:
+		_ = l.transitionLocked(ctx, instanceID, READY, EvCrash)
+	}
 }
 
 func (l *Lifecycle) failStarting(ctx context.Context, instanceID string, op Operation, cause error, startedAt time.Time) (Operation, error) {
