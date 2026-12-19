@@ -333,7 +333,19 @@ func registerTools(s *sdk.Server, c DaemonClient) {
 		if in.ProjectID == "" {
 			return nil, fmt.Errorf("INVALID_REQUEST: project_id required")
 		}
-		raw, err := c.Call(ctx, http.MethodPost, "/api/v1/instances/"+id+"/deploy", map[string]string{"project_id": in.ProjectID})
+		// Build first, then deploy the artifact this daemon produced: the
+		// deploy API takes jar_path, not a project id.
+		buildRaw, err := c.Call(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(in.ProjectID)+"/build", nil)
+		if err != nil {
+			return nil, err
+		}
+		var art struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal(buildRaw, &art); err != nil || art.Path == "" {
+			return nil, fmt.Errorf("BUILD_FAILED: build returned no artifact path")
+		}
+		raw, err := c.Call(ctx, http.MethodPost, "/api/v1/instances/"+id+"/deploy", map[string]string{"jar_path": art.Path})
 		if err != nil {
 			return nil, err
 		}

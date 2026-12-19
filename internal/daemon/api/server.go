@@ -22,6 +22,7 @@ import (
 	"mctest/internal/daemon/ws"
 	"mctest/internal/instance"
 	"mctest/internal/project"
+	"mctest/internal/provision"
 )
 
 const (
@@ -34,6 +35,7 @@ const (
 // Server is the v1 daemon API composition root: one struct wires the services,
 // the WS transport and the settings file together.
 type Server struct {
+	Java         *provision.JavaMgr
 	Auth         *auth.Authenticator
 	Sessions     *sessions.SessionManager
 	Lifecycle    *instance.Lifecycle

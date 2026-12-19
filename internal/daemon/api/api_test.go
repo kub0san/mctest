@@ -20,6 +20,7 @@ import (
 	"mctest/internal/daemon/sessions"
 	"mctest/internal/daemon/ws"
 	"mctest/internal/instance"
+	"mctest/internal/provision"
 	"mctest/internal/store"
 )
 
@@ -228,6 +229,7 @@ func newAPIDaemon(t *testing.T) *testDaemon {
 		Tickets:    d.Tickets,
 		Events:     d.Events,
 		Baselines:  &baseline.Baselines{DB: st.DB(), Root: filepath.Join(dir, "baselines"), DataRoot: dir},
+		Java:       provision.NewJavaMgr([]string{t.TempDir()}, ""),
 		ConfigPath: filepath.Join(dir, "config.toml"),
 		DataRoot:   dir,
 		Port:       24817,
@@ -586,5 +588,21 @@ func TestActivityOwnerFilterIsLiteral(t *testing.T) {
 				t.Fatalf("agent %q activity = %+v, want only its own row", tc.mine, page.Items)
 			}
 		})
+	}
+}
+
+func TestJavaRouteMounted(t *testing.T) {
+	d := newAPIDaemon(t)
+	rr := d.request(t, http.MethodGet, "/api/v1/java", d.Admin, "", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /java: %d %s, want 200 (route mounted with Java manager)", rr.Code, rr.Body)
+	}
+}
+
+func TestRestoreRouteRequiresInstance(t *testing.T) {
+	d := newAPIDaemon(t)
+	rr := d.request(t, http.MethodPost, "/api/v1/baselines/bl-1/restore", d.Admin, "", map[string]any{"instance_id": "no-such-instance"})
+	if rr.Code != http.StatusNotFound || !strings.Contains(rr.Body.String(), "NOT_FOUND") {
+		t.Fatalf("restore unknown instance: %d %s, want 404 NOT_FOUND (route mounted)", rr.Code, rr.Body)
 	}
 }
