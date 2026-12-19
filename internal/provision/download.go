@@ -163,7 +163,7 @@ func downloadAttempt(ctx context.Context, client *http.Client, o DownloadOpts, f
 		return "", false, fmt.Errorf("HTTP_%d: %s", resp.StatusCode, o.URL)
 	}
 
-	part := final + ".part"
+	part := final + ".part." + fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
 	f, err := os.Create(part)
 	if err != nil {
 		return "", false, err

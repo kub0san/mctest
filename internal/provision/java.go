@@ -214,7 +214,9 @@ func (m *JavaMgr) InstallAdoptium(ctx context.Context, major int) (JavaRuntime, 
 		return JavaRuntime{}, fmt.Errorf("unexpected JDK archive layout in %s", extractDir)
 	}
 	final := filepath.Join(m.cacheDir, entries[0].Name())
-	os.RemoveAll(final)
+	if err := os.RemoveAll(final); err != nil {
+		return JavaRuntime{}, fmt.Errorf("remove old JDK %s: %w", final, err)
+	}
 	if err := os.Rename(filepath.Join(extractDir, entries[0].Name()), final); err != nil {
 		return JavaRuntime{}, err
 	}
