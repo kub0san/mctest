@@ -120,6 +120,26 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 			PlayerRecheck:  time.Duration(cfg.CleanupPlayerRecheckSeconds) * time.Second,
 			IdlePlayerPoll: time.Duration(cfg.IdlePlayerPollSeconds) * time.Second,
 		},
+		// Production player presence: console `list` for READY/STARTING,
+		// zero for non-running states, unknown (error) otherwise so cleanup
+		// defers instead of assuming zero. Built once the lifecycle exists.
+		CleanupPlayers: func(lc *instance.Lifecycle) func(instanceID string) (int, error) {
+			return func(instanceID string) (int, error) {
+				inst, err := lc.Get(context.Background(), instanceID)
+				if err != nil {
+					return 0, err
+				}
+				switch inst.State {
+				case instance.STOPPED, instance.FAILED, instance.CLEANUP, instance.CLEANUP_FAILED, instance.DELETED:
+					return 0, nil
+				}
+				ps, err := (&instance.PlayerSource{Lifecycle: lc, DataRoot: dataRoot}).List(context.Background(), instanceID)
+				if err != nil {
+					return 0, err
+				}
+				return len(ps), nil
+			}
+		},
 		SessionLeaseMinutes: cfg.SessionLeaseMinutes,
 	})
 	if err != nil {
