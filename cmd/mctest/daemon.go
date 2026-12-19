@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -81,6 +82,17 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 			return err
 		}
 	}
+	// Bind the singleton BEFORE any recovery: a second daemon must fail here,
+	// before Reconcile can mark a live daemon's operations failed or destroy
+	// its instances, never after.
+	ln, lerr := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.DaemonPort))
+	if lerr != nil {
+		if addrInUse(lerr) {
+			return fmt.Errorf("mctest daemon already running on 127.0.0.1:%d: check GET http://127.0.0.1:%d/api/v1/health", cfg.DaemonPort, cfg.DaemonPort)
+		}
+		return lerr
+	}
+	defer ln.Close()
 	eu := eula.New(filepath.Join(dataRoot, "eula-acceptance.json"), eula.Text)
 
 	// Provisioning services: one Fill deployment per software, one Java
@@ -296,7 +308,16 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 	refs := &baseline.ArtifactRefs{DB: st.DB(), CacheDir: baselines.CacheDir}
 	go runMaintenance(ctx, sessions.NewSweeper(rec.Sessions(), rec.Cleanup()), retention, refs, stdout)
 	fmt.Fprintf(stdout, "mctest daemon listening on 127.0.0.1:%d\n", cfg.DaemonPort)
-	return srv.ListenAndServe(ctx)
+	return srv.Serve(ctx, ln)
+}
+
+func addrInUse(err error) bool {
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "only one usage of each socket address") ||
+		strings.Contains(msg, "address already in use")
 }
 
 func pidFilePath(root string) string { return filepath.Join(root, "daemon.pid") }
