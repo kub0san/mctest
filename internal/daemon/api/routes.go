@@ -59,7 +59,7 @@ func (s *Server) routes() http.Handler {
 		// supervisor can tell a draining daemon from a dead one. The shutdown
 		// route itself stays reachable so a second request can report 409.
 		if s.shuttingDown.Load() && r.URL.Path != "/api/v1/health" && r.URL.Path != "/api/v1/shutdown" {
-			http.Error(w, "SHUTTING_DOWN", http.StatusServiceUnavailable)
+			fail(w, "SHUTTING_DOWN")
 			return
 		}
 		mux.ServeHTTP(w, r)
@@ -75,13 +75,13 @@ func (s *Server) withSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, ok := auth.PrincipalFrom(r.Context())
 		if !ok {
-			http.Error(w, "UNAUTHORIZED", http.StatusUnauthorized)
+			fail(w, "UNAUTHORIZED")
 			return
 		}
 		if sid := r.Header.Get("X-Mctest-Session"); sid != "" {
 			sess, err := s.Sessions.Validate(sid)
 			if err != nil || sess.CredentialID != p.CredentialID {
-				http.Error(w, "UNAUTHORIZED: invalid session", http.StatusUnauthorized)
+				fail(w, "UNAUTHORIZED: invalid session")
 				return
 			}
 			p.SessionID = sid
@@ -96,11 +96,11 @@ func (s *Server) withSession(next http.Handler) http.Handler {
 func requireAdmin(w http.ResponseWriter, r *http.Request) (auth.Principal, bool) {
 	p, ok := auth.PrincipalFrom(r.Context())
 	if !ok {
-		http.Error(w, "UNAUTHORIZED", http.StatusUnauthorized)
+		fail(w, "UNAUTHORIZED")
 		return p, false
 	}
 	if err := auth.AuthorizeAdmin(p); err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+		fail(w, err.Error())
 		return p, false
 	}
 	return p, true

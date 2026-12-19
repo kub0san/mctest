@@ -13,12 +13,12 @@ func Protect(port int) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !allowedHost(r.Host) {
-				http.Error(w, "FORBIDDEN_HOST", http.StatusForbidden)
+				WriteError(w, Coded("FORBIDDEN", "host not allowed"))
 				return
 			}
 			origin := r.Header.Get("Origin")
 			if !AllowedOrigin(origin, port) {
-				http.Error(w, "FORBIDDEN_ORIGIN", http.StatusForbidden)
+				WriteError(w, Coded("FORBIDDEN", "origin not allowed"))
 				return
 			}
 			if origin != "" {
@@ -46,13 +46,13 @@ func Middleware(a *Authenticator, port int) func(http.Handler) http.Handler {
 		return Protect(port)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 			if !ok || token == "" {
-				http.Error(w, "UNAUTHORIZED: bearer token required", http.StatusUnauthorized)
+				WriteError(w, Coded("UNAUTHORIZED", "bearer token required"))
 				return
 			}
 			cred, err := a.Verify(token)
 			if err != nil {
 				w.Header().Set("WWW-Authenticate", "Bearer")
-				http.Error(w, err.Error(), http.StatusUnauthorized)
+				WriteError(w, err)
 				return
 			}
 			p := Principal{CredentialID: cred.ID, Class: cred.Class, AllowBuild: cred.AllowBuild}

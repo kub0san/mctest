@@ -39,6 +39,11 @@ type DaemonError struct {
 	Status  int
 	Code    string
 	Message string
+	// Retryable reports whether retrying the same call might succeed
+	// (timeouts, port contention, an unreachable daemon).
+	Retryable bool
+	// Diagnostics is optional server-supplied context.
+	Diagnostics string
 }
 
 func (e *DaemonError) Error() string {
@@ -149,13 +154,28 @@ func (c *HTTPClient) call(ctx context.Context, method, path string, body any) ([
 		return nil, err
 	}
 	if resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(data))
-		if msg == "" {
-			msg = resp.Status
+		// The daemon answers with the §6.2 JSON envelope; fall back to parsing
+		// plain "CODE: message" text from older responses.
+		de := &DaemonError{Status: resp.StatusCode}
+		var env struct {
+			Code        string `json:"code"`
+			Message     string `json:"message"`
+			Retryable   bool   `json:"retryable"`
+			Diagnostics string `json:"diagnostics"`
 		}
-		de := &DaemonError{Status: resp.StatusCode, Message: msg}
-		if code, rest, ok := strings.Cut(msg, ": "); ok && isErrorCode(code) {
-			de.Code, de.Message = code, rest
+		if err := json.Unmarshal(data, &env); err == nil && env.Code != "" {
+			de.Code, de.Message = env.Code, env.Message
+			de.Retryable, de.Diagnostics = env.Retryable, env.Diagnostics
+		} else {
+			msg := strings.TrimSpace(string(data))
+			if msg == "" {
+				msg = resp.Status
+			}
+			if code, rest, ok := strings.Cut(msg, ": "); ok && isErrorCode(code) {
+				de.Code, de.Message = code, rest
+			} else {
+				de.Message = msg
+			}
 		}
 		return nil, de
 	}

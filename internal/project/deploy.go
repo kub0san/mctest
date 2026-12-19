@@ -74,11 +74,11 @@ func (p *Projects) Deploy(ctx context.Context, instanceID, jarPath string) error
 		hadPrev = true
 		if err := os.Remove(bak); err != nil && !errors.Is(err, os.ErrNotExist) {
 			os.Remove(tmp)
-			return auth.Coded("DEPLOY_FAILED", "remove old backup %s: %v", bak, err)
+			return auth.Coded("DEPLOY_FAILED", "remove old backup failed")
 		}
 		if err := p.rename(target, bak); err != nil {
 			os.Remove(tmp)
-			return auth.Coded("DEPLOY_FAILED", "move previous jar %s to %s: %v", target, bak, err)
+			return auth.Coded("DEPLOY_FAILED", "move previous jar %s to %s failed", filepath.Base(target), filepath.Base(bak))
 		}
 		if bakSum, err := fileSHA256(bak); err == nil {
 			if err := p.recordRef(bakSum, "plugin_bak", instanceID+"/"+filepath.Base(target)); err != nil {
@@ -93,7 +93,7 @@ func (p *Projects) Deploy(ctx context.Context, instanceID, jarPath string) error
 		if hadPrev {
 			_ = p.rename(bak, target)
 		}
-		return auth.Coded("DEPLOY_FAILED", "install %s: %v", target, err)
+		return auth.Coded("DEPLOY_FAILED", "install %s failed", filepath.Base(target))
 	}
 
 	if err := p.restartAndVerify(ctx, inst, pluginName); err != nil {

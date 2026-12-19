@@ -56,7 +56,7 @@ func (h *OperationsAPI) wait(w http.ResponseWriter, r *http.Request) {
 		}
 		select {
 		case <-ctx.Done():
-			http.Error(w, "TIMEOUT: operation did not finish in time", http.StatusGatewayTimeout)
+			fail(w, "TIMEOUT: operation did not finish in time")
 			return
 		case <-time.After(200 * time.Millisecond):
 		}

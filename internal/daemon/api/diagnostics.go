@@ -43,12 +43,12 @@ func (h *DiagnosticsAPI) searchLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query().Get("q")
 	if q == "" {
-		http.Error(w, "INVALID_REQUEST: q is required", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: q is required")
 		return
 	}
 	cursor, err := queryInt64(r, "cursor", 0)
 	if err != nil {
-		http.Error(w, "INVALID_REQUEST: cursor must be a non-negative integer", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: cursor must be a non-negative integer")
 		return
 	}
 	chunk, err := h.D.SearchLogs(r.Context(), inst.ID, q, cursor)

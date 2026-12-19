@@ -26,11 +26,11 @@ func (h *AuthAPI) admin(next func(http.ResponseWriter, *http.Request, auth.Princ
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := auth.PrincipalFrom(r.Context())
 		if !ok {
-			http.Error(w, "UNAUTHORIZED", http.StatusUnauthorized)
+			fail(w, "UNAUTHORIZED")
 			return
 		}
 		if err := auth.AuthorizeAdmin(p); err != nil {
-			http.Error(w, err.Error(), http.StatusForbidden)
+			fail(w, err.Error())
 			return
 		}
 		next(w, r, p)
@@ -58,12 +58,12 @@ func (h *AuthAPI) createAgent(w http.ResponseWriter, r *http.Request, _ auth.Pri
 		AllowBuild bool   `json:"allow_build"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
-		http.Error(w, "INVALID_REQUEST: name required", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: name required")
 		return
 	}
 	token, err := h.Auth.MintAgent(req.Name, req.AllowBuild)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
+		fail(w, err.Error())
 		return
 	}
 	// The token is returned exactly once; a copy also lands in the agent's file.
@@ -72,7 +72,7 @@ func (h *AuthAPI) createAgent(w http.ResponseWriter, r *http.Request, _ auth.Pri
 
 func (h *AuthAPI) revoke(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	if err := h.Auth.Revoke(r.PathValue("id")); err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		fail(w, err.Error())
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -81,7 +81,7 @@ func (h *AuthAPI) revoke(w http.ResponseWriter, r *http.Request, _ auth.Principa
 func (h *AuthAPI) rotate(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	token, err := h.Auth.Rotate(r.PathValue("id"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		fail(w, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"Token": token})

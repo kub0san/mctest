@@ -30,7 +30,7 @@ func (h *ActivityAPI) RegisterRoutes(mux *http.ServeMux) {
 func (h *ActivityAPI) list(w http.ResponseWriter, r *http.Request) {
 	p, ok := auth.PrincipalFrom(r.Context())
 	if !ok {
-		http.Error(w, "UNAUTHORIZED", http.StatusUnauthorized)
+		fail(w, "UNAUTHORIZED")
 		return
 	}
 	prefix := ""
@@ -42,17 +42,17 @@ func (h *ActivityAPI) list(w http.ResponseWriter, r *http.Request) {
 			prefix += p.SessionID
 		}
 	default:
-		http.Error(w, "FORBIDDEN_SCOPE: agent credential required", http.StatusForbidden)
+		fail(w, "FORBIDDEN_SCOPE: agent credential required")
 		return
 	}
 	cursor, err := queryInt64(r, "cursor", 0)
 	if err != nil {
-		http.Error(w, "INVALID_REQUEST: cursor must be a non-negative integer", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: cursor must be a non-negative integer")
 		return
 	}
 	limit, err := queryInt(r, "limit", activityLimitDefault, activityLimitMax)
 	if err != nil {
-		http.Error(w, "INVALID_REQUEST: limit must be a positive integer", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: limit must be a positive integer")
 		return
 	}
 	items, err := h.S.Events.Page(cursor, limit, prefix)

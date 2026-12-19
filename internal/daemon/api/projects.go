@@ -42,7 +42,7 @@ func (h *ProjectsAPI) deploy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.JarPath == "" {
-		http.Error(w, "INVALID_REQUEST: jar_path required", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: jar_path required")
 		return
 	}
 	if err := h.Projects.Deploy(r.Context(), r.PathValue("id"), req.JarPath); err != nil {
