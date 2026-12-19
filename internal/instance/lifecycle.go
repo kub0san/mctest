@@ -255,10 +255,30 @@ func isUniqueViolation(err error) bool {
 		strings.Contains(err.Error(), "constraint failed: UNIQUE"))
 }
 
+// setState writes the state only when the row is in the expected state. A
+// stale writer (a provisioning goroutine racing destroy) must never resurrect
+// a DELETED row or overwrite another transition.
 func setState(ctx context.Context, q queryer, id string, st State) error {
 	_, err := q.ExecContext(ctx, `UPDATE instances SET state = ?, updated_at = ? WHERE id = ?`, string(st), nowTS(), id)
 	return err
 }
+
+func setStateFrom(ctx context.Context, q queryer, id string, from, st State) error {
+	res, err := q.ExecContext(ctx,
+		`UPDATE instances SET state = ?, updated_at = ? WHERE id = ? AND state = ?`,
+		string(st), nowTS(), id, string(from))
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrStateChanged
+	}
+	return nil
+}
+
+// ErrStateChanged reports a state write that lost a race: the row moved on.
+var ErrStateChanged = errors.New("state changed under the writer")
 
 // setLastActivity is the ONLY writer of the idle clock: console execution and
 // player presence. Log reads and session leases never call it.
@@ -437,14 +457,14 @@ func (l *Lifecycle) Create(ctx context.Context, req CreateRequest) (Operation, e
 	if err != nil {
 		return Operation{}, err
 	}
-	if err := setState(ctx, tx, res.InstanceID, PROVISIONING); err != nil {
+	if err := setStateFrom(ctx, tx, res.InstanceID, CREATED, PROVISIONING); err != nil {
 		return Operation{}, err
 	}
 	if err := setOpState(ctx, tx, res.OperationID, OpRunning, nil); err != nil {
 		return Operation{}, err
 	}
 	if !req.Autostart {
-		if err := setState(ctx, tx, res.InstanceID, STOPPED); err != nil {
+		if err := setStateFrom(ctx, tx, res.InstanceID, PROVISIONING, STOPPED); err != nil {
 			return Operation{}, err
 		}
 		if err := setOpState(ctx, tx, res.OperationID, OpSucceeded, nil); err != nil {
@@ -495,7 +515,7 @@ func (l *Lifecycle) Stop(ctx context.Context, instanceID string) (Operation, err
 	if err != nil {
 		return Operation{}, err
 	}
-	if err := setState(ctx, l.db, inst.ID, to); err != nil {
+	if err := setStateFrom(ctx, l.db, inst.ID, inst.State, to); err != nil {
 		return Operation{}, err
 	}
 	if err := l.stopProcessLocked(ctx, inst, op); err != nil {
@@ -802,7 +822,7 @@ func (l *Lifecycle) stopForDestroyLocked(ctx context.Context, inst Instance, op 
 		if err != nil {
 			return err
 		}
-		if err := setState(ctx, l.db, inst.ID, to); err != nil {
+		if err := setStateFrom(ctx, l.db, inst.ID, inst.State, to); err != nil {
 			return err
 		}
 	}
