@@ -51,7 +51,6 @@ func runMigrate(args []string, stdout io.Writer) error {
 	resume := fs.Bool("resume", false, "cutover: continue the persisted saga")
 	rollback := fs.Bool("rollback", false, "cutover: reverse a cutover that has not deleted the old folder")
 	decide := fs.String("decide", "", "cutover: resolve the pending step (forward|rollback)")
-	gatesOK := fs.Bool("gates-ok", false, "cutover: the §18 gates passed (run mctest migrate gates first)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -172,7 +171,6 @@ func runMigrate(args []string, stdout io.Writer) error {
 			rollback:   *rollback,
 			decide:     *decide,
 			instanceID: *instanceID,
-			gatesOK:    *gatesOK,
 		})
 	case "delete-old":
 		m := migration.New(migration.Config{DB: st.DB(), OldServerDir: *oldDir})
@@ -284,10 +282,29 @@ func runMigrationGates(ctx context.Context, stdout io.Writer, instanceID string,
 			fmt.Fprintf(stdout, "      %s\n", ev)
 		}
 	}
+	// Persist the gate outcome keyed to the instance so the cutover can require
+	// a real, green result instead of an unverified operator claim. A failed
+	// run records gates_ok=0 so a later cutover is blocked until gates pass.
+	evidence, _ := json.Marshal(results)
+	_, serr := st.DB().ExecContext(ctx, `INSERT INTO migration_gates(instance_id, gates_ok, ran_at, evidence)
+		VALUES (?,?,?,?)
+		ON CONFLICT(instance_id) DO UPDATE SET gates_ok=excluded.gates_ok, ran_at=excluded.ran_at, evidence=excluded.evidence`,
+		instanceID, boolToInt(failed == 0), time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), evidence)
+	if serr != nil {
+		return serr
+	}
 	if failed > 0 {
 		return fmt.Errorf("migration gates: %d gate(s) failed", failed)
 	}
 	return nil
+}
+
+// boolToInt maps a bool to the 1/0 SQLite stores for boolean flags.
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // instanceRestarter is the lifecycle restart the gates CLI needs.
