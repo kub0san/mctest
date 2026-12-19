@@ -72,6 +72,9 @@ type RecoveryConfig struct {
 
 	LifecycleConfig instance.LifecycleConfig
 	CleanupConfig   instance.CleanupConfig
+	// CleanupPlayers builds the production player-presence seam once the
+	// lifecycle exists (it is created during reconcile).
+	CleanupPlayers func(lc *instance.Lifecycle) func(instanceID string) (int, error)
 
 	SessionLeaseMinutes int
 	Clock               func() time.Time
@@ -220,6 +223,9 @@ func (r *Recovery) ensureServices() error {
 	cleanupCfg := r.cfg.CleanupConfig
 	if cleanupCfg.Clock == nil {
 		cleanupCfg.Clock = r.cfg.Clock
+	}
+	if r.cfg.CleanupPlayers != nil {
+		cleanupCfg.Players = r.cfg.CleanupPlayers(r.lc)
 	}
 	r.cleanup = instance.NewCleanup(db, r.lc, cleanupCfg)
 	r.sm = sessions.NewSessionManager(db, r.cfg.SessionLeaseMinutes)
