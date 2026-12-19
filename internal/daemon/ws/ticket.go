@@ -206,14 +206,14 @@ type TicketHandler struct {
 func (h *TicketHandler) Serve(w http.ResponseWriter, r *http.Request) {
 	p, ok := auth.PrincipalFrom(r.Context())
 	if !ok {
-		http.Error(w, "UNAUTHORIZED", http.StatusUnauthorized)
+		auth.WriteError(w, auth.Coded("UNAUTHORIZED", "principal missing"))
 		return
 	}
 	var req struct {
 		Scope string `json:"scope"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
-		http.Error(w, "INVALID_REQUEST: scope required", http.StatusBadRequest)
+		auth.WriteError(w, auth.Coded("INVALID_REQUEST", "scope required"))
 		return
 	}
 	scope := req.Scope
@@ -222,39 +222,22 @@ func (h *TicketHandler) Serve(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(scope, "console:"):
 		id := strings.TrimPrefix(scope, "console:")
 		if id == "" {
-			http.Error(w, "INVALID_REQUEST: console scope needs an instance id", http.StatusBadRequest)
+			auth.WriteError(w, auth.Coded("INVALID_REQUEST", "console scope needs an instance id"))
 			return
 		}
 		if _, err := h.Instances.Get(auth.WithPrincipal(r.Context(), p), id); err != nil {
-			writeAuthError(w, err)
+			auth.WriteError(w, err)
 			return
 		}
 	default:
-		http.Error(w, "FORBIDDEN_SCOPE: unknown scope", http.StatusForbidden)
+		auth.WriteError(w, auth.Coded("FORBIDDEN_SCOPE", "unknown scope"))
 		return
 	}
 	tk, err := h.Tickets.Issue(p, scope)
 	if err != nil {
-		writeAuthError(w, err)
+		auth.WriteError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(tk)
-}
-
-func writeAuthError(w http.ResponseWriter, err error) {
-	status := http.StatusInternalServerError
-	switch auth.CodeOf(err) {
-	case "UNAUTHORIZED":
-		status = http.StatusUnauthorized
-	case "FORBIDDEN", "FORBIDDEN_SCOPE":
-		status = http.StatusForbidden
-	case "FORBIDDEN_OWNER", "NOT_FOUND":
-		status = http.StatusNotFound
-	case "INVALID_STATE":
-		status = http.StatusConflict
-	case "INVALID_REQUEST", "VALIDATION", "PATH_ESCAPE":
-		status = http.StatusBadRequest
-	}
-	http.Error(w, err.Error(), status)
 }

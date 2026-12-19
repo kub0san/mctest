@@ -42,12 +42,12 @@ func (h *LogsAPI) read(w http.ResponseWriter, r *http.Request) {
 	}
 	cursor, err := queryInt64(r, "cursor", 0)
 	if err != nil {
-		http.Error(w, "INVALID_REQUEST: cursor must be a non-negative integer", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: cursor must be a non-negative integer")
 		return
 	}
 	limit, err := queryInt(r, "limit", logLimitDefault, logLimitMax)
 	if err != nil {
-		http.Error(w, "INVALID_REQUEST: limit must be a positive integer", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: limit must be a positive integer")
 		return
 	}
 

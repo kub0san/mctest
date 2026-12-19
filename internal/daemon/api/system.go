@@ -52,11 +52,11 @@ func (h *SystemAPI) shutdown(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.S.Shutdown == nil {
-		http.Error(w, "SHUTDOWN_UNAVAILABLE", http.StatusNotImplemented)
+		fail(w, "SHUTDOWN_UNAVAILABLE")
 		return
 	}
 	if !h.S.shuttingDown.CompareAndSwap(false, true) {
-		http.Error(w, "SHUTDOWN_IN_PROGRESS", http.StatusConflict)
+		fail(w, "SHUTDOWN_IN_PROGRESS")
 		return
 	}
 	go func() { _ = h.S.Shutdown() }()

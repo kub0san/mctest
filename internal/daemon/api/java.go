@@ -22,7 +22,7 @@ func (h *JavaAPI) RegisterRoutes(mux *http.ServeMux) {
 func (h *JavaAPI) list(w http.ResponseWriter, r *http.Request) {
 	runtimes, err := h.Java.Detect()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		fail(w, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"runtimes": runtimes})
@@ -31,23 +31,23 @@ func (h *JavaAPI) list(w http.ResponseWriter, r *http.Request) {
 func (h *JavaAPI) install(w http.ResponseWriter, r *http.Request) {
 	p, ok := auth.PrincipalFrom(r.Context())
 	if !ok {
-		http.Error(w, "UNAUTHORIZED", http.StatusUnauthorized)
+		fail(w, "UNAUTHORIZED")
 		return
 	}
 	if err := auth.AuthorizeAdmin(p); err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+		fail(w, err.Error())
 		return
 	}
 	var req struct {
 		Major int `json:"major"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Major < 8 {
-		http.Error(w, "INVALID_REQUEST: major required", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: major required")
 		return
 	}
 	rt, err := h.Java.InstallAdoptium(r.Context(), req.Major)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		fail(w, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, rt)

@@ -23,7 +23,7 @@ func (h *SessionsAPI) RegisterRoutes(mux *http.ServeMux) {
 func (h *SessionsAPI) register(w http.ResponseWriter, r *http.Request) {
 	p, ok := auth.PrincipalFrom(r.Context())
 	if !ok {
-		http.Error(w, "UNAUTHORIZED", http.StatusUnauthorized)
+		fail(w, "UNAUTHORIZED")
 		return
 	}
 	var req struct {
@@ -33,7 +33,7 @@ func (h *SessionsAPI) register(w http.ResponseWriter, r *http.Request) {
 	cred := auth.Credential{ID: p.CredentialID, Class: p.Class, AllowBuild: p.AllowBuild}
 	sess, err := h.Sessions.Register(cred, req.ExternalID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		fail(w, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusCreated, sess)
@@ -45,7 +45,7 @@ func (h *SessionsAPI) touch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.Sessions.Touch(id); err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		fail(w, err.Error())
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -57,7 +57,7 @@ func (h *SessionsAPI) close(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.Sessions.Close(id); err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		fail(w, err.Error())
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -68,7 +68,7 @@ func (h *SessionsAPI) close(w http.ResponseWriter, r *http.Request) {
 func (h *SessionsAPI) authorize(w http.ResponseWriter, r *http.Request, id string) bool {
 	p, ok := auth.PrincipalFrom(r.Context())
 	if !ok {
-		http.Error(w, "UNAUTHORIZED", http.StatusUnauthorized)
+		fail(w, "UNAUTHORIZED")
 		return false
 	}
 	if p.Internal || p.Class == "admin" {
@@ -76,13 +76,13 @@ func (h *SessionsAPI) authorize(w http.ResponseWriter, r *http.Request, id strin
 	}
 	sess, err := h.Sessions.Get(id)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		fail(w, err.Error())
 		return false
 	}
 	if sess.CredentialID != p.CredentialID {
 		// Same shape as NOT_FOUND: never leak whether another agent's session
 		// exists.
-		http.Error(w, "NOT_FOUND", http.StatusNotFound)
+		fail(w, "NOT_FOUND")
 		return false
 	}
 	return true

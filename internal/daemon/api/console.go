@@ -31,11 +31,11 @@ func (h *ConsoleAPI) exec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(req.Command) > MaxConsoleCommandBytes {
-		http.Error(w, "INVALID_REQUEST: command exceeds 4096 bytes", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: command exceeds 4096 bytes")
 		return
 	}
 	if strings.TrimSpace(req.Command) == "" {
-		http.Error(w, "INVALID_REQUEST: command required", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: command required")
 		return
 	}
 	proc, ok := h.S.Lifecycle.Process(inst.ID)

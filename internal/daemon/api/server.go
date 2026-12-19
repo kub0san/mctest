@@ -169,9 +169,9 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	if err := dec.Decode(v); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			http.Error(w, "REQUEST_TOO_LARGE: body exceeds 1 MiB", http.StatusRequestEntityTooLarge)
+			fail(w, "REQUEST_TOO_LARGE: body exceeds 1 MiB")
 		} else {
-			http.Error(w, "INVALID_REQUEST: "+err.Error(), http.StatusBadRequest)
+			fail(w, "INVALID_REQUEST: "+err.Error())
 		}
 		return false
 	}

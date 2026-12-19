@@ -59,7 +59,7 @@ func (h *SettingsAPI) patch(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		http.Error(w, "VALIDATION: "+err.Error(), http.StatusBadRequest)
+		fail(w, "VALIDATION: "+err.Error())
 		return
 	}
 	if h.S.Events != nil {

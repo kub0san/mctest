@@ -32,7 +32,7 @@ func (h *BaselinesAPI) restore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.InstanceID == "" {
-		http.Error(w, "INVALID_REQUEST: instance_id required", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: instance_id required")
 		return
 	}
 	// Get enforces the owner matrix before touching any file.
@@ -92,7 +92,7 @@ func (h *BaselinesAPI) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.InstanceID == "" {
-		http.Error(w, "INVALID_REQUEST: instance_id is required", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: instance_id is required")
 		return
 	}
 	kind := req.Kind
@@ -100,7 +100,7 @@ func (h *BaselinesAPI) create(w http.ResponseWriter, r *http.Request) {
 		kind = baseline.KindBaseline
 	}
 	if kind != baseline.KindBaseline && kind != baseline.KindSnapshot {
-		http.Error(w, "INVALID_REQUEST: kind must be snapshot or baseline", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: kind must be snapshot or baseline")
 		return
 	}
 	if _, err := h.Lifecycle.Get(r.Context(), req.InstanceID); err != nil {

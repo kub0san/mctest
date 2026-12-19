@@ -100,7 +100,7 @@ func (h *FilesAPI) list(w http.ResponseWriter, r *http.Request) {
 	}
 	limit, err := queryInt(r, "limit", filesLimitDefault, filesLimitMax)
 	if err != nil {
-		http.Error(w, "INVALID_REQUEST: limit must be a positive integer", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: limit must be a positive integer")
 		return
 	}
 	entries, err := os.ReadDir(target)
@@ -135,7 +135,7 @@ func (h *FilesAPI) content(w http.ResponseWriter, r *http.Request) {
 	}
 	maxBytes, err := queryInt(r, "max_bytes", fileMaxBytesDefault, fileMaxBytesCap)
 	if err != nil {
-		http.Error(w, "INVALID_REQUEST: max_bytes must be a positive integer", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: max_bytes must be a positive integer")
 		return
 	}
 	info, err := os.Stat(target)
@@ -144,7 +144,7 @@ func (h *FilesAPI) content(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if info.IsDir() {
-		http.Error(w, "INVALID_REQUEST: path is a directory", http.StatusBadRequest)
+		fail(w, "INVALID_REQUEST: path is a directory")
 		return
 	}
 	if info.Size() > int64(maxBytes) {
