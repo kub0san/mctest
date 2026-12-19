@@ -13,6 +13,9 @@ type InstancesAPI struct {
 	// Provisioner drives create to READY. Nil keeps the reservation-only
 	// behaviour of earlier phases.
 	Provisioner *instance.Provisioner
+	// Reset performs destructive instance resets behind a preflight and a
+	// mandatory pre-reset safety snapshot. Nil disables the reset route.
+	Reset *instance.Reset
 }
 
 // RegisterRoutes mounts the instance endpoints on mux.
@@ -21,6 +24,9 @@ func (h *InstancesAPI) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/instances", h.create)
 	mux.HandleFunc("GET /api/v1/instances/{id}", h.get)
 	mux.HandleFunc("DELETE /api/v1/instances/{id}", h.destroy)
+	if h.Reset != nil {
+		mux.HandleFunc("POST /api/v1/instances/{id}/reset", h.reset)
+	}
 }
 
 func (h *InstancesAPI) list(w http.ResponseWriter, r *http.Request) {
@@ -70,6 +76,42 @@ func (h *InstancesAPI) destroy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, op)
+}
+
+type resetRequest struct {
+	Mode            string   `json:"mode"`
+	ClearPluginData bool     `json:"clear_plugin_data"`
+	ConfirmPaths    []string `json:"confirm_paths"`
+}
+
+// reset performs a destructive world reset of a stopped instance. The "world"
+// mode runs WorldReset; any other mode is refused before anything is deleted.
+// clear_plugin_data requires confirm_paths to name exactly the plugin data
+// dirs that will be deleted.
+func (h *InstancesAPI) reset(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req resetRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	mode := req.Mode
+	if mode == "" {
+		mode = "world"
+	}
+	if mode != "world" {
+		fail(w, "INVALID_REQUEST: unsupported reset mode "+req.Mode)
+		return
+	}
+	if err := h.Reset.WorldReset(r.Context(), id, req.ClearPluginData, req.ConfirmPaths); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"instance_id":            id,
+		"mode":                   mode,
+		"cleared_plugin_data":    req.ClearPluginData,
+		"confirmed_paths":        req.ConfirmPaths,
+	})
 }
 
 // writeServiceError writes err as the §6.2 envelope with the status mapped

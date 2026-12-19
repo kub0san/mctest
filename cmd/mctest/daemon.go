@@ -270,10 +270,21 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		CacheDir:            filepath.Join(jarCacheDir, "custom"),
 	})
 
+	reset := instance.NewReset(lc, instance.ResetConfig{
+		// CaptureStopped captures and verifies a snapshot of the stopped
+		// instance before anything is deleted; a failed capture aborts the
+		// reset with nothing deleted.
+		SafetySnapshot: func(ctx context.Context, instanceID, kind string) error {
+			_, err := baselines.CaptureStopped(ctx, instanceID, kind)
+			return err
+		},
+	})
+
 	srv := &api.Server{
 		Auth:        a,
 		Sessions:    rec.Sessions(),
 		Lifecycle:   lc,
+		Reset:       reset,
 		Provisioner: prov,
 		Java:        javaMgr,
 		Projects:    projects,
@@ -295,6 +306,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		Port:        cfg.DaemonPort,
 		StartedAt:   time.Now(),
 		Eula:        eu,
+		Hub:         diagnostics.Hub,
 		Shutdown:    func() error { cancel(); return nil },
 	}
 	// Periodic verified backups along the same path the recovery test uses.

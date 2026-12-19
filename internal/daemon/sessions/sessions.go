@@ -161,3 +161,30 @@ func (m *SessionManager) ExpireSweep() ([]Session, error) {
 	}
 	return out, nil
 }
+
+// List returns every session row, open and closed, ordered by id.
+func (m *SessionManager) List() ([]Session, error) {
+	rows, err := m.db.Query(`SELECT id, credential_id, COALESCE(external_id,''), owner, lease_expires_at, closed_at
+		FROM sessions ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Session
+	for rows.Next() {
+		var s Session
+		var lease string
+		var closed sql.NullString
+		if err := rows.Scan(&s.ID, &s.CredentialID, &s.ExternalID, &s.Owner, &lease, &closed); err != nil {
+			return nil, err
+		}
+		s.LeaseExpiresAt, _ = time.Parse(tsFormat, lease)
+		if closed.Valid {
+			if ts, err := time.Parse(tsFormat, closed.String); err == nil {
+				s.ClosedAt = &ts
+			}
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}

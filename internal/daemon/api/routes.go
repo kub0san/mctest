@@ -21,7 +21,7 @@ func (s *Server) routes() http.Handler {
 	(&SystemAPI{S: s}).RegisterRoutes(authed)
 	(&AuthAPI{Auth: s.Auth}).RegisterRoutes(authed)
 	(&SessionsAPI{Sessions: s.Sessions}).RegisterRoutes(authed)
-	(&InstancesAPI{Lifecycle: s.Lifecycle, Provisioner: s.Provisioner}).RegisterRoutes(authed)
+	(&InstancesAPI{Lifecycle: s.Lifecycle, Provisioner: s.Provisioner, Reset: s.Reset}).RegisterRoutes(authed)
 	(&LifecycleAPI{Lifecycle: s.Lifecycle}).RegisterRoutes(authed)
 	(&OperationsAPI{Lifecycle: s.Lifecycle}).RegisterRoutes(authed)
 	(&ConsoleAPI{S: s}).RegisterRoutes(authed)
@@ -36,6 +36,9 @@ func (s *Server) routes() http.Handler {
 	(&FilesAPI{S: s}).RegisterRoutes(authed)
 	if s.Java != nil {
 		(&JavaAPI{Java: s.Java}).RegisterRoutes(authed)
+	}
+	if s.Hub != nil {
+		(&HubAPI{Hub: s.Hub}).RegisterRoutes(authed)
 	}
 	(&ActivityAPI{S: s}).RegisterRoutes(authed)
 	(&SettingsAPI{S: s}).RegisterRoutes(authed)
