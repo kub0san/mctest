@@ -108,6 +108,35 @@ func TestAgentCredentialAndSessionFlow(t *testing.T) {
 	}
 }
 
+// TestMCPRejectsAdminCredential: the MCP proxy path (POST /api/v1/sessions)
+// refuses an admin-class credential; only agent credentials may register a
+// session (#18).
+func TestMCPRejectsAdminCredential(t *testing.T) {
+	h, _, _, admin := newTestAPI(t)
+
+	// Admin credential is rejected outright.
+	rr := do(t, h, http.MethodPost, "/api/v1/sessions", admin, map[string]any{"external_id": "ext-admin"})
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("admin session: %d %s, want 403", rr.Code, rr.Body)
+	}
+	if !strings.Contains(rr.Body.String(), "FORBIDDEN_SCOPE") {
+		t.Fatalf("admin session body = %q, want FORBIDDEN_SCOPE", rr.Body.String())
+	}
+
+	// Agent credential still registers a session.
+	rr = do(t, h, http.MethodPost, "/api/v1/auth/agents", admin, map[string]any{"name": "opencode", "allow_build": false})
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create agent: %d %s", rr.Code, rr.Body)
+	}
+	var created struct{ ID, Token string }
+	if err := json.Unmarshal(rr.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if rr := do(t, h, http.MethodPost, "/api/v1/sessions", created.Token, map[string]any{"external_id": "ext-agent"}); rr.Code != http.StatusCreated {
+		t.Fatalf("agent session: %d %s, want 201", rr.Code, rr.Body)
+	}
+}
+
 // TestSessionHeaderOwnership: X-Mctest-Session is authoritative only when it
 // names an open session of the authenticated credential; anything else is 401.
 func TestSessionHeaderOwnership(t *testing.T) {
