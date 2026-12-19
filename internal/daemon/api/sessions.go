@@ -15,9 +15,19 @@ type SessionsAPI struct {
 
 // RegisterRoutes mounts the session endpoints on mux.
 func (h *SessionsAPI) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/sessions", h.list)
 	mux.HandleFunc("POST /api/v1/sessions", h.register)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/touch", h.touch)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/close", h.close)
+}
+
+func (h *SessionsAPI) list(w http.ResponseWriter, r *http.Request) {
+	out, err := h.Sessions.List()
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (h *SessionsAPI) register(w http.ResponseWriter, r *http.Request) {

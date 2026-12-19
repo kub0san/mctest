@@ -19,6 +19,7 @@ import (
 	"mctest/internal/daemon"
 	"mctest/internal/daemon/auth"
 	"mctest/internal/daemon/eula"
+	"mctest/internal/daemon/hub"
 	"mctest/internal/daemon/sessions"
 	"mctest/internal/daemon/ws"
 	"mctest/internal/instance"
@@ -41,6 +42,7 @@ type Server struct {
 	Sessions     *sessions.SessionManager
 	Lifecycle    *instance.Lifecycle
 	Provisioner  *instance.Provisioner
+	Reset        *instance.Reset
 	Provisioning *ProvisioningAPI
 	Baselines    *baseline.Baselines
 	Projects     *project.Projects
@@ -49,6 +51,7 @@ type Server struct {
 	Eula         *eula.Eula
 	Tickets      *ws.TicketIssuer
 	Events       *ws.EventBus
+	Hub          *hub.Hub
 	ConfigPath   string
 	DataRoot     string
 	Port         int
