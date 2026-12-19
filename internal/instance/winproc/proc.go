@@ -25,6 +25,9 @@ type Proc struct {
 	process   windows.Handle
 	job       windows.Handle
 	pid       uint32
+	exe       string // executable path, recorded at spawn for orphan checks
+	cmdline   string // full command line, recorded at spawn for orphan checks
+	created   time.Time
 	stdin     io.WriteCloser
 	stdout    io.ReadCloser
 	stderr    io.ReadCloser
@@ -34,6 +37,15 @@ type Proc struct {
 
 // PID is the launched process id (diagnostics and ownership records).
 func (p *Proc) PID() uint32 { return p.pid }
+
+// Exe is the executable path recorded at spawn.
+func (p *Proc) Exe() string { return p.exe }
+
+// Cmdline is the full command line recorded at spawn.
+func (p *Proc) Cmdline() string { return p.cmdline }
+
+// Created is the process creation time recorded at spawn.
+func (p *Proc) Created() time.Time { return p.created }
 
 // Stdout/Stderr expose the captured streams.
 func (p *Proc) Stdout() io.ReadCloser { return p.stdout }
@@ -98,4 +110,19 @@ func (p *Proc) Close() {
 		p.stdout.Close()
 		p.stderr.Close()
 	})
+}
+
+// filetimeToTime converts a Windows FILETIME (100-ns intervals since 1601)
+// to a time.Time. The epoch subtraction happens in seconds before scaling to
+// nanoseconds, so present dates do not overflow int64. It lives here (not in
+// the instance package) to avoid an import cycle: instance imports winproc.
+const winprocFiletimeEpochSeconds = 11644473600 // seconds from 1601 to 1970
+const winprocHundredsNanosPerSecond = 10000000  // 100-ns intervals in one second
+
+func winprocFiletimeToTime(ft windows.Filetime) time.Time {
+	intervals := int64(ft.HighDateTime)<<32 | int64(ft.LowDateTime)
+	sec := intervals / winprocHundredsNanosPerSecond
+	nsec := (intervals % winprocHundredsNanosPerSecond) * 100
+	sec -= winprocFiletimeEpochSeconds
+	return time.Unix(sec, nsec).UTC()
 }

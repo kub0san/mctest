@@ -188,6 +188,14 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 	events := ws.NewEventBus(st.DB())
 	events.Retention = cfg.EventRetention
 	lc := rec.Lifecycle()
+	// Startup orphan check: audit every tracked READY/STARTING process with
+	// CheckOrphan (PID-reuse-safe: pid + exe + creation time + command line).
+	// OrphanYes is expected (this daemon supervises it). OrphanNo means the
+	// tracked pid was reused by a different process; OrphanUnknown means the
+	// evidence could not be read (e.g. access denied). Both are reported for
+	// an admin decision: CheckOrphan never auto-kills or auto-adopts.
+	reportStartupOrphans(ctx, lc, stdout)
+
 	diagnostics := &daemon.Diagnostics{
 		Store:        st,
 		Hub:          hub.New(hub.DefaultPort),
@@ -550,7 +558,7 @@ func processStartTime(pid int) (time.Time, bool) {
 	if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
 		return time.Time{}, false
 	}
-	return time.Unix(0, creation.Nanoseconds()), true
+	return instance.FiletimeToTime(creation), true
 }
 
 // writePIDFile records pid + creation time so a later stop cannot kill an
@@ -680,6 +688,61 @@ func waitExit(pid int, budget time.Duration) error {
 		return fmt.Errorf("process %d still alive after %s", pid, budget)
 	}
 	return nil
+}
+
+// reportStartupOrphans audits every tracked READY/STARTING process with
+// CheckOrphan. OrphanYes is expected (this daemon supervises it). OrphanNo
+// means the tracked pid was reused by a different process; OrphanUnknown means
+// the evidence could not be read (e.g. access denied). Both are reported for
+// an admin decision: CheckOrphan never auto-kills or auto-adopts. After a
+// daemon restart the in-memory proc table is empty, so there is nothing to
+// audit until processes are (re)launched; cross-restart detection requires the
+// creation time to be persisted (follow-up).
+func reportStartupOrphans(ctx context.Context, lc *instance.Lifecycle, stdout io.Writer) {
+	insts, err := lc.List(ctx)
+	if err != nil {
+		fmt.Fprintf(stdout, "startup orphan check: list instances: %v\n", err)
+		return
+	}
+	var reports []string
+	for _, inst := range insts {
+		if inst.State != instance.READY && inst.State != instance.STARTING {
+			continue
+		}
+		proc, ok := lc.Process(inst.ID)
+		if !ok {
+			continue
+		}
+		src, ok := proc.(interface {
+			PID() uint32
+			Exe() string
+			Created() time.Time
+			Cmdline() string
+		})
+		if !ok {
+			continue
+		}
+		verdict, err := instance.CheckOrphan(instance.OrphanRecord{
+			PID:     src.PID(),
+			Exe:     src.Exe(),
+			Created: src.Created(),
+			Cmdline: "server.jar",
+		})
+		switch {
+		case err != nil:
+			reports = append(reports, fmt.Sprintf("%s (pid %d): check failed: %v", inst.ID, src.PID(), err))
+		case verdict == instance.OrphanYes:
+			// This daemon supervises the process: expected, not an orphan.
+			continue
+		case verdict == instance.OrphanNo:
+			reports = append(reports, fmt.Sprintf("%s (pid %d, exe %s): tracked pid reused by a different process", inst.ID, src.PID(), src.Exe()))
+		default: // OrphanUnknown
+			reports = append(reports, fmt.Sprintf("%s (pid %d, exe %s): could not verify process evidence", inst.ID, src.PID(), src.Exe()))
+		}
+	}
+	if len(reports) > 0 {
+		fmt.Fprintf(stdout, "startup orphan check: admin decision required: %s\n", strings.Join(reports, "; "))
+	}
 }
 
 func daemonStatus(args []string, stdout io.Writer) error {

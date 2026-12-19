@@ -4,6 +4,7 @@ package winproc
 
 import (
 	"os"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -106,10 +107,21 @@ func Launch(o LaunchOpts) (*Proc, error) {
 	stdoutW.Close()
 	stderrW.Close()
 
+	// Record the spawn evidence so a later orphan check can decide
+	// PID-reuse-safely whether a running process is still "our" server.
+	var creation, exit, kernel, user windows.Filetime
+	created := time.Time{}
+	if err := windows.GetProcessTimes(pi.Process, &creation, &exit, &kernel, &user); err == nil {
+		created = winprocFiletimeToTime(creation)
+	}
+
 	return &Proc{
 		process: pi.Process,
 		job:     job,
 		pid:     pi.ProcessId,
+		exe:     o.Exe,
+		cmdline: cmdline,
+		created: created,
 		stdin:   stdinW,
 		stdout:  stdoutR,
 		stderr:  stderrR,
