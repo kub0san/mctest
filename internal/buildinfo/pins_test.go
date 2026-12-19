@@ -23,7 +23,7 @@ func TestGoModPins(t *testing.T) {
 			t.Errorf("go.mod missing pin %q", want)
 		}
 	}
-	exact := `(?m)^toolchain ` + regexp.QuoteMeta(buildinfo.PinnedToolchain) + `$`
+	exact := `(?m)^toolchain ` + regexp.QuoteMeta(buildinfo.PinnedToolchain) + `\r?$`
 	if !regexp.MustCompile(exact).MatchString(mod) {
 		t.Errorf("go.mod must pin exactly %q", "toolchain "+buildinfo.PinnedToolchain)
 	}
