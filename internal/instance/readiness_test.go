@@ -361,3 +361,20 @@ func TestAmbiguityIsConservative(t *testing.T) {
 		t.Fatalf("ambiguous boot evidence must not be READY: ready=%v err=%v", Ready(out), err)
 	}
 }
+
+func TestEnableEvidenceExactAndCountLine(t *testing.T) {
+	r := &Readiness{cfg: ReadinessConfig{Plugins: []PluginSpec{{Name: "pvp-core", Category: Optional}}}}
+	run := &readinessState{enabled: map[string]time.Time{}, failed: map[string]string{}}
+	r.ingest(run, "[pvp-core] Loaded 5 recipes")
+	if _, ok := run.enabled["pvp-core"]; ok {
+		t.Fatal("count line 'Loaded 5 recipes' enabled the plugin")
+	}
+	r.ingest(run, "[pvp-core] Enabling pvp-core")
+	if _, ok := run.enabled["pvp-core"]; !ok {
+		t.Fatal("real enable line did not enable the plugin")
+	}
+	r2 := &Readiness{cfg: ReadinessConfig{Plugins: []PluginSpec{{Name: "pvp-core"}}}}
+	if _, ok := r2.specFor("pvp-core-api"); ok {
+		t.Fatal("prefix matching credited the sibling pvp-core-api for pvp-core")
+	}
+}

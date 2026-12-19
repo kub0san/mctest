@@ -243,8 +243,10 @@ func (t *logTail) poll() ([]string, error) {
 // Evidence patterns. Plugin names may appear bracketed, bare, or as a jar
 // filename with its version; NormalizePluginName folds all three.
 var (
-	bracketRe       = regexp.MustCompile(`\[([^\]]+)\]`)
-	enableRe        = regexp.MustCompile(`(?:Enabling|Loading|Enabled|Loaded)\s+(?:server plugin\s+)?([A-Za-z0-9_.\-]+)`)
+	bracketRe = regexp.MustCompile(`\[([^\]]+)\]`)
+	enableRe  = regexp.MustCompile(`(?:Enabling|Loading|Enabled|Loaded)\s+(?:server plugin\s+)?([A-Za-z0-9_.\-]+)`)
+	// "Loaded 5 recipes/characters" is a count, not a plugin enable line.
+	loadedCountRe   = regexp.MustCompile(`Loaded \d+`)
 	disableRe       = regexp.MustCompile(`(?:Disabling|Unloading)\s+(?:plugin\s+)?([A-Za-z0-9_.\-]+)`)
 	couldNotLoadRe  = regexp.MustCompile(`Could not load plugin ['"]([^'"]+)['"]`)
 	errorEnablingRe = regexp.MustCompile(`(?:Error occurred while enabling|Failed to enable)\s+([A-Za-z0-9_.\-]+)`)
@@ -272,12 +274,6 @@ func (r *Readiness) specFor(raw string) (PluginSpec, bool) {
 	}
 	for _, sp := range r.cfg.Plugins {
 		if NormalizePluginName(sp.Name) == n {
-			return sp, true
-		}
-	}
-	for _, sp := range r.cfg.Plugins {
-		sn := NormalizePluginName(sp.Name)
-		if strings.HasPrefix(n, sn+"-") || strings.HasPrefix(sn, n+"-") {
 			return sp, true
 		}
 	}
@@ -398,7 +394,7 @@ func (r *Readiness) ingest(run *readinessState, line string) {
 		}
 	}
 
-	if m := enableRe.FindStringSubmatch(line); m != nil {
+	if m := enableRe.FindStringSubmatch(line); m != nil && !loadedCountRe.MatchString(line) {
 		r.enable(run, m[1])
 		for _, b := range bracketNames {
 			r.enable(run, b)

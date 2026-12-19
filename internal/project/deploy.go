@@ -1,6 +1,7 @@
 package project
 
 import (
+	"archive/zip"
 	"context"
 	"errors"
 	"fmt"
@@ -51,7 +52,15 @@ func (p *Projects) Deploy(ctx context.Context, instanceID, jarPath string) error
 	if err := os.MkdirAll(pluginsDir, 0o755); err != nil {
 		return err
 	}
-	target := pluginTarget(pluginsDir, filepath.Base(jar))
+	// The plugin name comes from the jar's plugin.yml/paper-plugin.yml, never
+	// the file name (custom jars are cached as <sha256>.jar). The target is
+	// <plugin>.jar so deploys replace the existing plugin instead of adding a
+	// content-addressed copy.
+	pluginName := jarPluginName(jar)
+	if pluginName == "" {
+		pluginName = strings.TrimSuffix(filepath.Base(jar), filepath.Ext(jar))
+	}
+	target := pluginTarget(pluginsDir, pluginName+".jar")
 	bak := target + ".bak"
 	tmp := target + ".tmp-" + newID()
 
@@ -87,7 +96,6 @@ func (p *Projects) Deploy(ctx context.Context, instanceID, jarPath string) error
 		return auth.Coded("DEPLOY_FAILED", "install %s: %v", target, err)
 	}
 
-	pluginName := instance.NormalizePluginName(strings.TrimSuffix(filepath.Base(target), filepath.Ext(target)))
 	if err := p.restartAndVerify(ctx, inst, pluginName); err != nil {
 		return p.rollback(ctx, inst, target, bak, hadPrev, err)
 	}
@@ -124,6 +132,51 @@ func (p *Projects) resolveDeployJar(ctx context.Context, jarPath string) (string
 		return resolved, nil
 	}
 	return "", auth.Coded("FORBIDDEN_PATH", "jar %s (sha256 %s) was not produced by a registered build", canon, sum)
+}
+
+// jarPluginName reads the plugin's declared name from plugin.yml or
+// paper-plugin.yml, so a jar cached as <sha256>.jar still deploys to
+// <plugin>.jar and verifies against the right plugin.
+func jarPluginName(jar string) string {
+	z, err := zip.OpenReader(jar)
+	if err != nil {
+		return ""
+	}
+	defer z.Close()
+	for _, f := range z.File {
+		if f.Name != "plugin.yml" && f.Name != "paper-plugin.yml" {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		data, rerr := io.ReadAll(io.LimitReader(rc, 64<<10))
+		_ = rc.Close()
+		if rerr != nil {
+			continue
+		}
+		if name, ok := yamlNameField(data); ok {
+			return name
+		}
+	}
+	return ""
+}
+
+// yamlNameField extracts the first top-level `name:` value (quotes stripped).
+func yamlNameField(data []byte) (string, bool) {
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "name:") {
+			continue
+		}
+		value := strings.TrimSpace(strings.TrimPrefix(trimmed, "name:"))
+		value = strings.Trim(value, "\"'")
+		if value != "" {
+			return value, true
+		}
+	}
+	return "", false
 }
 
 // pluginTarget returns the existing jar for the same plugin name (so a rename

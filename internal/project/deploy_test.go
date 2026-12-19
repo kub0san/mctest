@@ -163,19 +163,68 @@ func TestDeployCustomJarRoute(t *testing.T) {
 	}
 }
 
+// writePluginJar writes a plugin jar with a declared plugin.yml name and a
+// class file; the file name deliberately does not have to match the plugin.
+func writePluginJar(t *testing.T, path, pluginName, extra string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	p, err := zw.Create("plugin.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = p.Write([]byte("name: " + pluginName + "\nversion: 1.0\nmain: com.example.Main\n"))
+	c, err := zw.Create("com/example/Main.class")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.Write([]byte{0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 0x41})
+	if extra != "" {
+		e, err := zw.Create("extra.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = e.Write([]byte(extra))
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+}
+
+func TestJarPluginNameReadsPluginYml(t *testing.T) {
+	dir := t.TempDir()
+	jar := filepath.Join(dir, "bin", "0123456789abcdef0123456789abcdef.jar")
+	writePluginJar(t, jar, "MyPlugin", "")
+	if got := jarPluginName(jar); got != "MyPlugin" {
+		t.Fatalf("jarPluginName = %q, want MyPlugin (jar filename is a sha256)", got)
+	}
+	plain := filepath.Join(dir, "plain.jar")
+	writeClassJar(t, plain, 65, "")
+	if got := jarPluginName(plain); got != "" {
+		t.Fatalf("jarPluginName(no plugin.yml) = %q, want empty", got)
+	}
+}
+
 func TestDeployReplacesSamePluginAtomically(t *testing.T) {
 	p, db, inst, instDir := newDeployEnv(t)
 	plugins := filepath.Join(instDir, "server", "plugins")
 
 	jar1 := filepath.Join(t.TempDir(), "myplugin-1.0.jar")
-	writeClassJar(t, jar1, 61, "v1")
+	writePluginJar(t, jar1, "MyPlugin", "v1")
 	sha1 := recordJar(t, p, jar1)
 	if err := p.Deploy(adminCtx(), inst.ID, jar1); err != nil {
 		t.Fatal(err)
 	}
 
 	jar2 := filepath.Join(t.TempDir(), "myplugin-1.1.jar")
-	writeClassJar(t, jar2, 61, "v2")
+	writePluginJar(t, jar2, "MyPlugin", "v2")
 	recordJar(t, p, jar2)
 	if err := p.Deploy(adminCtx(), inst.ID, jar2); err != nil {
 		t.Fatal(err)
@@ -239,14 +288,14 @@ func TestRollbackFailureIsReported(t *testing.T) {
 	plugins := filepath.Join(instDir, "server", "plugins")
 
 	jar1 := filepath.Join(t.TempDir(), "myplugin-1.0.jar")
-	writeClassJar(t, jar1, 61, "v1")
+	writePluginJar(t, jar1, "MyPlugin", "v1")
 	recordJar(t, p, jar1)
 	if err := p.Deploy(adminCtx(), inst.ID, jar1); err != nil {
 		t.Fatal(err)
 	}
 
 	jar2 := filepath.Join(t.TempDir(), "myplugin-1.1.jar")
-	writeClassJar(t, jar2, 61, "v2")
+	writePluginJar(t, jar2, "MyPlugin", "v2")
 	recordJar(t, p, jar2)
 	p.VerifyEnabled = func(context.Context, instance.Instance, string) error {
 		return auth.Coded("PLUGIN_NOT_ENABLED", "plugin did not enable")
