@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"mctest/internal/fsutil"
 )
@@ -61,7 +62,7 @@ func ResolveCustomJar(path string, approvedRoots []string, cacheDir string) (str
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return "", err
 	}
-	tmp := dest + ".tmp"
+	tmp := dest + ".tmp." + fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
 	if err := copyFile(canon, tmp); err != nil {
 		os.Remove(tmp)
 		return "", err
