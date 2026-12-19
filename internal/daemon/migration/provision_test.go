@@ -67,6 +67,13 @@ func (f *fakeFillHost) handle(w http.ResponseWriter, r *http.Request) {
 			"project":  map[string]any{"id": f.project},
 			"versions": map[string][]string{f.version: {f.version}},
 		})
+	case "/projects/" + f.project + "/versions/" + f.version:
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"version": map[string]any{
+				"id":   f.version,
+				"java": map[string]any{"version": map[string]any{"minimum": 25}},
+			},
+		})
 	case "/projects/" + f.project + "/versions/" + f.version + "/builds":
 		_ = json.NewEncoder(w).Encode([]map[string]any{{
 			"id": 1, "channel": "STABLE",

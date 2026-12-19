@@ -46,6 +46,8 @@ type fakeFillHost struct {
 	project  string
 	version  string
 	jar      []byte
+	minima   map[string]int
+	versions []string
 	server   *httptest.Server
 	mu       sync.Mutex
 	requests []string
@@ -53,10 +55,24 @@ type fakeFillHost struct {
 
 func newFakeFillHost(t *testing.T, project, version string, jar []byte) *fakeFillHost {
 	t.Helper()
-	f := &fakeFillHost{project: project, version: version, jar: jar}
+	f := &fakeFillHost{
+		project:  project,
+		version:  version,
+		jar:      jar,
+		minima:   map[string]int{version: 21},
+		versions: []string{version},
+	}
 	f.server = httptest.NewTLSServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.server.Close)
 	return f
+}
+
+// addVersion makes the fake host know about another version with a Java floor.
+func (f *fakeFillHost) addVersion(version string, javaMajor int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.minima[version] = javaMajor
+	f.versions = append(f.versions, version)
 }
 
 func (f *fakeFillHost) url() string { return f.server.URL }
@@ -66,24 +82,52 @@ func (f *fakeFillHost) client() *http.Client { return f.server.Client() }
 func (f *fakeFillHost) handle(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.requests = append(f.requests, r.URL.Path)
+	minima := make(map[string]int, len(f.minima))
+	for k, v := range f.minima {
+		minima[k] = v
+	}
+	versions := append([]string(nil), f.versions...)
 	f.mu.Unlock()
 	sum := sha256.Sum256(f.jar)
-	switch r.URL.Path {
-	case "/projects/" + f.project:
+	switch {
+	case r.URL.Path == "/projects/"+f.project:
+		vm := make(map[string][]string, len(versions))
+		for _, v := range versions {
+			vm[v] = []string{v}
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"project":  map[string]any{"id": f.project},
-			"versions": map[string][]string{f.version: {f.version}},
+			"versions": vm,
 		})
-	case "/projects/" + f.project + "/versions/" + f.version + "/builds":
-		_ = json.NewEncoder(w).Encode([]map[string]any{{
-			"id": 1, "channel": "STABLE",
-			"downloads": map[string]any{"server:default": map[string]any{
-				"name": f.project + "-" + f.version + "-1.jar",
-				"url":  f.server.URL + "/jar/1", "size": len(f.jar),
-				"checksums": map[string]string{"sha256": hex.EncodeToString(sum[:])},
-			}},
-		}})
-	case "/jar/1":
+	case strings.HasPrefix(r.URL.Path, "/projects/"+f.project+"/versions/"):
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/projects/"+f.project+"/versions/"), "/")
+		version := parts[0]
+		min := 21
+		if m, ok := minima[version]; ok {
+			min = m
+		}
+		switch {
+		case len(parts) == 1:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version": map[string]any{
+					"id":     version,
+					"java":   map[string]any{"version": map[string]any{"minimum": min}},
+					"builds": []int{1},
+				},
+			})
+		case len(parts) == 2 && parts[1] == "builds":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"id": 1, "channel": "STABLE",
+				"downloads": map[string]any{"server:default": map[string]any{
+					"name": f.project + "-" + version + "-1.jar",
+					"url":  f.server.URL + "/jar/1", "size": len(f.jar),
+					"checksums": map[string]string{"sha256": hex.EncodeToString(sum[:])},
+				}},
+			}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	case r.URL.Path == "/jar/1":
 		_, _ = w.Write(f.jar)
 	default:
 		w.WriteHeader(http.StatusNotFound)
@@ -254,6 +298,40 @@ func (env *testProvEnv) instance(t *testing.T, id string) Instance {
 		t.Fatal(err)
 	}
 	return inst
+}
+
+type recordingJavaResolver struct {
+	minMajor int
+	runtime  provision.JavaRuntime
+}
+
+func (r *recordingJavaResolver) Resolve(minMajor int) (provision.JavaRuntime, error) {
+	r.minMajor = minMajor
+	r.runtime = provision.JavaRuntime{Major: minMajor}
+	return r.runtime, nil
+}
+
+func TestCreateUsesServerJavaMinimum(t *testing.T) {
+	env := newProvisionEnv(t, nil)
+	env.paper.addVersion("26.4.1", 25)
+	rec := &recordingJavaResolver{}
+	env.prov.cfg.Java = rec
+
+	op, err := env.prov.Create(internalCtx(), CreateRequest{
+		Software: "paper", Version: "26.4.1", HeapMB: 1024, Autostart: true, Category: Temporary,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if op.State != OpSucceeded {
+		t.Fatalf("operation state = %s, want succeeded (error %+v)", op.State, op.Error)
+	}
+	if rec.minMajor != 25 {
+		t.Fatalf("JavaResolve min major = %d, want 25 from Fill java.version.minimum", rec.minMajor)
+	}
+	if rec.runtime.Major != 25 {
+		t.Fatalf("runtime major = %d, want 25", rec.runtime.Major)
+	}
 }
 
 func TestCreatePaperLayout(t *testing.T) {

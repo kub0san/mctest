@@ -25,6 +25,8 @@ import (
 type SoftwareSource interface {
 	SelectBuild(ctx context.Context, version, want string) (provision.Build, string, error)
 	Download(ctx context.Context, b provision.Build) (string, error)
+	// VersionMinimum is the server's required Java major from provider metadata.
+	VersionMinimum(ctx context.Context, version string) (int, error)
 }
 
 // JavaResolver picks a runtime for the bytecode floor. *provision.JavaMgr
@@ -227,6 +229,7 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 
 	// The server jar: Fill for Paper/Leaf, an approved cached jar for Custom.
 	var serverJar string
+	serverMin := p.cfg.JavaMinMajor
 	custom := strings.EqualFold(req.Software, "custom")
 	if custom {
 		serverJar, err = p.approvedJar(req.CustomJarPath)
@@ -240,6 +243,10 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 		provider := p.cfg.Providers[strings.ToLower(req.Software)]
 		if provider == nil {
 			return run, auth.Coded("INVALID_REQUEST", "unknown software %q", req.Software)
+		}
+		serverMin, err = provider.VersionMinimum(ctx, req.Version)
+		if err != nil {
+			return run, err
 		}
 		build, warn, err := provider.SelectBuild(ctx, req.Version, req.Build)
 		if err != nil {
@@ -266,7 +273,7 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 		path  string
 	}
 	var jars []installed
-	requiredMajor := p.cfg.JavaMinMajor
+	requiredMajor := serverMin
 	if p.cfg.Catalog != nil {
 		for _, e := range rs.Included {
 			path, err := p.cfg.Catalog.Install(ctx, e.Name)
