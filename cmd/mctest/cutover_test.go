@@ -291,6 +291,9 @@ func TestCutoverDryRunCLI(t *testing.T) {
 	if !strings.Contains(e.out.String(), "deletion skipped") {
 		t.Fatalf("output does not report the skipped deletion:\n%s", e.out.String())
 	}
+	if !strings.Contains(e.out.String(), "rehearsal") {
+		t.Fatalf("output does not describe itself as a rehearsal:\n%s", e.out.String())
+	}
 	if state := e.sagaState(t); state != "rolled_back" {
 		t.Fatalf("saga state = %s, want rolled_back after the rehearsal", state)
 	}
