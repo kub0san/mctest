@@ -361,13 +361,11 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 		short = short[:8]
 	}
 	run.craftwire = CraftwireSpec{InstanceName: fmt.Sprintf("%d-%s", inst.Slot.Index, short)}
-	token, err := randomToken()
+	secrets, err := BridgeSecrets(inst.ID, inst.Slot)
 	if err != nil {
 		return run, err
 	}
-	secrets := fmt.Sprintf("instance: %s\ncraftwire_instance: %s\ndevmcp_port: %d\ndevmcp_token: %s\n",
-		inst.ID, run.craftwire.InstanceName, inst.Slot.DevMCP, token)
-	if err := os.WriteFile(filepath.Join(serverDir, "config", "mctest.yml"), []byte(secrets), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(serverDir, "config", "mctest.yml"), secrets, 0o600); err != nil {
 		return run, err
 	}
 
@@ -483,6 +481,24 @@ func randomToken() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+// BridgeSecrets returns the per-instance mctest.yml content: a freshly
+// generated devmcp token and a craftwire instance name derived from this
+// instance's slot, never copied from another instance. It is used both at
+// creation and after restore so a restored instance never reuses another
+// instance's bridge secrets.
+func BridgeSecrets(instanceID string, slot Slot) ([]byte, error) {
+	short := instanceID
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	token, err := randomToken()
+	if err != nil {
+		return nil, err
+	}
+	return []byte(fmt.Sprintf("instance: %s\ncraftwire_instance: %s\ndevmcp_port: %d\ndevmcp_token: %s\n",
+		instanceID, fmt.Sprintf("%d-%s", slot.Index, short), slot.DevMCP, token)), nil
 }
 
 func copyFile(src, dst string) error {
