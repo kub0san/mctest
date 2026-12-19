@@ -104,7 +104,15 @@ func (p *Provisioner) Start(ctx context.Context, req CreateRequest) (Operation, 
 		return p.provisionStopped(ctx, op, req)
 	}
 	bg := context.WithoutCancel(ctx)
-	go func() { _, _ = p.provision(bg, op, req) }()
+	go func() {
+		// The instance must stay PROVISIONING while this goroutine runs, or a
+		// concurrent destroy already deleted its files: re-check before any
+		// write and bail out silently if the row left PROVISIONING.
+		cur, err := loadInstance(context.Background(), p.Lifecycle.db, op.InstanceID)
+		if err == nil && cur.State == PROVISIONING {
+			_, _ = p.provision(bg, op, req)
+		}
+	}()
 	return op, nil
 }
 
@@ -188,7 +196,7 @@ func (p *Provisioner) failProvision(ctx context.Context, inst Instance, op Opera
 	case STOPPED:
 		// The reservation-only create had already completed its operation; a
 		// provisioning failure still leaves the instance FAILED for inspection.
-		_ = setState(ctx, l.db, inst.ID, FAILED)
+		_ = setStateFrom(ctx, l.db, inst.ID, PROVISIONING, FAILED)
 	}
 	oe := &OpError{Code: code, Message: cause.Error(), Diagnostics: cause.Error()}
 	_ = setOpState(ctx, l.db, op.ID, OpFailed, oe)
@@ -507,7 +515,7 @@ func (p *Provisioner) launch(ctx context.Context, inst Instance, op Operation, r
 	if err != nil {
 		return Operation{}, err
 	}
-	if err := setState(ctx, l.db, inst.ID, STARTING); err != nil {
+	if err := setStateFrom(ctx, l.db, inst.ID, PROVISIONING, STARTING); err != nil {
 		return Operation{}, err
 	}
 	inst.State = STARTING
