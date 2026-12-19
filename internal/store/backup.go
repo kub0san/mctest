@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"net/url"
 	"time"
 )
 
@@ -205,7 +207,16 @@ func (s *Store) pruneBackups(destDir string) error {
 }
 
 func verifySQLiteFile(path string) error {
-	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?mode=ro")
+	p := filepath.ToSlash(path)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p // file:/C:/... - without the slash SQLite reads "C:" as a URI authority
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Path:     p,
+		RawQuery: "mode=ro",
+	}
+	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return err
 	}
