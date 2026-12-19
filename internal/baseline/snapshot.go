@@ -158,6 +158,11 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 	if err != nil {
 		return Baseline{}, err
 	}
+	if b.CacheDir != "" {
+		if err := cacheArtifactJars(b.CacheDir, serverRoot, jars); err != nil {
+			return Baseline{}, err
+		}
+	}
 
 	id, err := newID()
 	if err != nil {
@@ -591,6 +596,59 @@ func recordJars(serverRoot string) ([]FileRecord, error) {
 }
 
 // ---------------------------------------------------------------------------
+// cacheArtifactJars copies the recorded jars into the content-addressed cache
+// as bare <sha256> entries (restore resolves them there); existing entries are
+// re-hashed before reuse so a corrupt cache cannot pass restore.
+func cacheArtifactJars(cacheDir, serverRoot string, jars []FileRecord) error {
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return err
+	}
+	for _, j := range jars {
+		src := filepath.Join(serverRoot, filepath.FromSlash(j.Path))
+		dst := filepath.Join(cacheDir, j.SHA256)
+		if sum, err := hashFile(dst); err == nil && sum == j.SHA256 {
+			continue
+		}
+		tmp := dst + ".tmp-" + fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+		in, err := os.Open(src)
+		if err != nil {
+			return err
+		}
+		out, err := os.Create(tmp)
+		if err != nil {
+			in.Close()
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			in.Close()
+			out.Close()
+			os.Remove(tmp)
+			return err
+		}
+		if err := in.Close(); err != nil {
+			out.Close()
+			os.Remove(tmp)
+			return err
+		}
+		if err := out.Close(); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		if sum, err := hashFile(tmp); err != nil || sum != j.SHA256 {
+			os.Remove(tmp)
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("copied jar %s hash mismatch", j.Path)
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+	}
+	return nil
+}
+
 // Server layout resolution
 
 // readProperties parses key=value lines; malformed lines are ignored.
