@@ -179,6 +179,45 @@ func TestAudit(t *testing.T) {
 	t.Fatalf("no console.exec audit event for instance %s in %+v", id, page.Items)
 }
 
+// TestAdminConsoleAttribution: an admin console.exec on another principal's
+// instance is attributed to the authenticated admin, not to the instance's
+// stored owner (design §143: audit identity comes from the authenticated
+// credential, never from a stored or self-claimed field).
+func TestAdminConsoleAttribution(t *testing.T) {
+	d := newTestDaemon(t)
+
+	// Agent A creates and starts a temporary instance.
+	pA := startProxy(t, d, d.mintAgent(t, "agent-a", false), nil)
+	idA, _ := createAs(t, pA)
+	callStruct(t, pA, "mctest_server_start", map[string]any{"instance_id": idA})
+
+	// Admin consoles into agent A's instance.
+	pAdmin := startProxy(t, d, d.Admin, nil)
+	callStruct(t, pAdmin, "mctest_console_exec", map[string]any{"instance_id": idA, "command": "say admin"})
+
+	rr := d.request(t, http.MethodGet, "/api/v1/activity?limit=1000", d.Admin, "", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("activity: %d %s", rr.Code, rr.Body)
+	}
+	var page api.ActivityPage
+	if err := json.Unmarshal(rr.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range page.Items {
+		if ev.Action != "console.exec" || ev.InstanceID != idA {
+			continue
+		}
+		if ev.Owner != "user" {
+			t.Fatalf("audit owner = %q, want %q (admin action attributed to admin, not instance owner)", ev.Owner, "user")
+		}
+		if ev.SessionID == "" {
+			t.Fatalf("audit session empty, want the admin's session")
+		}
+		return
+	}
+	t.Fatalf("no console.exec audit event for instance %s in %+v", idA, page.Items)
+}
+
 // TestNoOverride: tool input cannot carry owner, category, credential, session
 // or migration; the service only ever sees the authenticated identity.
 func TestNoOverride(t *testing.T) {
