@@ -26,6 +26,13 @@ func (h *SessionsAPI) register(w http.ResponseWriter, r *http.Request) {
 		fail(w, "UNAUTHORIZED")
 		return
 	}
+	// MCP runs with agent credentials only (design §16.3): an admin-class
+	// credential must never register an MCP session, since an admin principal
+	// bypasses instance ownership and could list/destroy every owner instance.
+	if p.Class == "admin" {
+		fail(w, "FORBIDDEN_SCOPE: MCP sessions require an agent credential")
+		return
+	}
 	var req struct {
 		ExternalID string `json:"external_id"`
 	}
