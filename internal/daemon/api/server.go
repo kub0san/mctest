@@ -81,18 +81,23 @@ func (s *Server) uptime() time.Duration {
 	return time.Since(start)
 }
 
-// ListenAndServe binds 127.0.0.1:<port> (the singleton mechanism) and serves
-// until ctx is canceled. A busy port means another daemon: the error says so
-// and points at the health check instead of pretending the port is free.
-func (s *Server) ListenAndServe(ctx context.Context) error {
+// Listen binds 127.0.0.1:<port> (the singleton mechanism) without serving.
+// A busy port means another daemon: bind this BEFORE any recovery so a second
+// daemon can never reconcile against a live one's database.
+func (s *Server) Listen(ctx context.Context) (net.Listener, error) {
 	addr := fmt.Sprintf("127.0.0.1:%d", s.Port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		if isAddrInUse(err) {
-			return fmt.Errorf("mctest daemon already running on %s: check GET http://%s/api/v1/health", addr, addr)
+			return nil, fmt.Errorf("mctest daemon already running on %s: check GET http://%s/api/v1/health", addr, addr)
 		}
-		return err
+		return nil, err
 	}
+	return ln, nil
+}
+
+// Serve serves an already-bound listener until ctx is canceled.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ln) }()
@@ -108,6 +113,17 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		}
 		return err
 	}
+}
+
+// ListenAndServe binds 127.0.0.1:<port> (the singleton mechanism) and serves
+// until ctx is canceled. A busy port means another daemon: the error says so
+// and points at the health check instead of pretending the port is free.
+func (s *Server) ListenAndServe(ctx context.Context) error {
+	ln, err := s.Listen(ctx)
+	if err != nil {
+		return err
+	}
+	return s.Serve(ctx, ln)
 }
 
 func isAddrInUse(err error) bool {
