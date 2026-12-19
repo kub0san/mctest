@@ -1023,7 +1023,7 @@ func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Ope
 	}
 
 	if err := l.ports.OccupyStart(ctx, inst.ID); err != nil {
-		return l.failStarting(ctx, inst.ID, op, err, startedAt)
+		return l.failStarting(ctx, inst.ID, op, auth.Coded("PORT_UNAVAILABLE", "%v", err), startedAt)
 	}
 	if l.cfg.StartProcess == nil {
 		// No launcher in this build: the operation stays running in STARTING
