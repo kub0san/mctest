@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"mctest/internal/store"
@@ -95,5 +96,35 @@ func TestAgentTokenHashedAtRest(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(d.dir, "credentials", "cli.token")); err != nil {
 		t.Fatalf("first run must create cli.token: %v", err)
+	}
+}
+
+func TestMintAgentRejectsUnsafeNames(t *testing.T) {
+	a := newTestDaemon(t).Auth
+	for _, bad := range []string{"", "../x", "a/b", "a:b", "a b", strings.Repeat("x", 65)} {
+		if _, err := a.MintAgent(bad, false); err == nil {
+			t.Fatalf("MintAgent(%q) accepted an unsafe name", bad)
+		}
+	}
+	if _, err := a.MintAgent("ok-name_1", false); err != nil {
+		t.Fatalf("MintAgent(ok-name_1): %v", err)
+	}
+}
+
+func TestRevokeRemovesAgentTokenFile(t *testing.T) {
+	a := newTestDaemon(t).Auth
+	_, err := a.MintAgent("gone", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(a.TokenDir(), "agents", "gone.token")
+	if _, err := os.Stat(file); err != nil {
+		t.Fatalf("token file missing: %v", err)
+	}
+	if err := a.Revoke("agent-gone"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatalf("revoke left the token file behind: %v", err)
 	}
 }

@@ -62,10 +62,15 @@ func DownloadFile(ctx context.Context, o DownloadOpts) (string, error) {
 	if !hostAllowed(u.Hostname()) {
 		return "", fmt.Errorf("HOST_NOT_ALLOWED: %q", u.Hostname())
 	}
+	if !isSHA256Hex(o.ExpectedSHA256) {
+		return "", fmt.Errorf("INVALID_REQUEST: expected sha256 %q is not 64 hex chars", o.ExpectedSHA256)
+	}
 
 	final := filepath.Join(o.DestDir, o.ExpectedSHA256+".jar")
-	if _, err := os.Stat(final); err == nil {
-		return final, nil // content-addressed cache hit
+	if fi, err := os.Stat(final); err == nil && fi.Mode().IsRegular() {
+		if sum, herr := fileSHA256Hex(final); herr == nil && sum == o.ExpectedSHA256 {
+			return final, nil // content-addressed cache hit, verified
+		}
 	}
 	if err := os.MkdirAll(o.DestDir, 0o755); err != nil {
 		return "", err
@@ -199,6 +204,35 @@ func downloadAttempt(ctx context.Context, client *http.Client, o DownloadOpts, f
 		return "", false, err
 	}
 	return final, false, nil
+}
+
+// isSHA256Hex rejects sha256 values that are not 64 lowercase hex chars: they
+// become file names and must never carry path separators or anything else.
+func isSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// fileSHA256Hex hashes one file.
+func fileSHA256Hex(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // defaultDiskFree reports free bytes on the volume holding dir.
