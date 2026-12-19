@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -53,5 +54,34 @@ func TestRAMBudgetSource(t *testing.T) {
 	}
 	if got := ramBudgetFrom(0, errors.New("no memory info")); got != DefaultRAMBudgetMB {
 		t.Fatalf("ramBudgetFrom(unknown) = %d, want the documented default %d", got, DefaultRAMBudgetMB)
+	}
+}
+
+func TestRemoveInstanceDirIsSafeDeleter(t *testing.T) {
+	outer := t.TempDir()
+	inside := filepath.Join(outer, "instances", "i-1", "server")
+	if err := os.MkdirAll(inside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inside, "world.dat"), []byte("w"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	remove := lifecycleConfig(outer, cfg).RemoveInstanceDir
+	if remove == nil {
+		t.Fatal("RemoveInstanceDir must be wired in production lifecycleConfig")
+	}
+	if err := remove(inside); err != nil {
+		t.Fatalf("safe delete inside instances root: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outer, "instances")); err != nil {
+		t.Fatalf("instance root itself deleted: %v", err)
+	}
+	outside := filepath.Join(t.TempDir(), "escape")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := remove(outside); err == nil {
+		t.Fatal("safe deleter accepted a path outside the instance root")
 	}
 }
