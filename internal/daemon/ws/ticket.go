@@ -60,6 +60,10 @@ type TicketIssuer struct {
 	Clock Clock
 	TTL   time.Duration
 
+	// Check revalidates the principal at redeem time: revoked credentials and
+	// closed sessions cannot redeem (nil = no check).
+	Check func(auth.Principal) error
+
 	mu      sync.Mutex
 	byValue map[string]ticketEntry
 }
@@ -67,6 +71,12 @@ type TicketIssuer struct {
 // NewTicketIssuer builds an issuer with the 60 s TTL and the real clock.
 func NewTicketIssuer() *TicketIssuer {
 	return &TicketIssuer{byValue: map[string]ticketEntry{}}
+}
+
+// WithCheck installs the redeem-time revalidation hook.
+func (t *TicketIssuer) WithCheck(check func(auth.Principal) error) *TicketIssuer {
+	t.Check = check
+	return t
 }
 
 func randomTicket() (string, error) {
@@ -101,7 +111,8 @@ func (t *TicketIssuer) Issue(p auth.Principal, scope string) (Ticket, error) {
 }
 
 // Redeem consumes a ticket: it is deleted whether or not it is valid, so a
-// rejected ticket can never be retried. Expiry and scope must match exactly.
+// rejected ticket can never be retried. Expiry and scope must match exactly,
+// and the credential must still exist (revoked credentials cannot redeem).
 func (t *TicketIssuer) Redeem(value, scope string) (auth.Principal, error) {
 	t.mu.Lock()
 	entry, ok := t.byValue[value]
@@ -115,6 +126,11 @@ func (t *TicketIssuer) Redeem(value, scope string) (auth.Principal, error) {
 	}
 	if entry.scope != scope {
 		return auth.Principal{}, auth.Coded("FORBIDDEN_SCOPE", "ticket scope %q does not match %q", entry.scope, scope)
+	}
+	if t.Check != nil {
+		if err := t.Check(entry.principal); err != nil {
+			return auth.Principal{}, err
+		}
 	}
 	return entry.principal, nil
 }

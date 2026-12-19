@@ -284,7 +284,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		Recovery:    rec,
 		Diagnostics: diagnostics,
 		Baselines:   baselines,
-		Tickets:     ws.NewTicketIssuer(),
+		Tickets:     ws.NewTicketIssuer().WithCheck(a.CredentialStillExists),
 		Events:      events,
 		ConfigPath:  cfgPath,
 		DataRoot:    dataRoot,

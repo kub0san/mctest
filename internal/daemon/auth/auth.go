@@ -222,6 +222,29 @@ func (a *Authenticator) Verify(token string) (Credential, error) {
 	return c, nil
 }
 
+// credentialStillExists is the redeem-time revalidation: a revoked credential
+// (row deleted) must not redeem tickets or hold live streams.
+func (a *Authenticator) CredentialStillExists(p Principal) error {
+	var n int
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM credentials WHERE id = ?`, p.CredentialID).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return Coded("UNAUTHORIZED", "credential revoked")
+	}
+	if p.Class == "agent" && p.SessionID != "" {
+		var open int
+		if err := a.db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE id = ? AND credential_id = ? AND closed_at IS NULL`,
+			p.SessionID, p.CredentialID).Scan(&open); err != nil {
+			return err
+		}
+		if open == 0 {
+			return Coded("UNAUTHORIZED", "session closed")
+		}
+	}
+	return nil
+}
+
 // Revoke deletes a credential, closes its live sessions and removes its token
 // file (admin tokens included - revoking ui/cli means editing files on disk).
 // The OnRevoke hook invalidates derived credentials (hub tokens) as well.
