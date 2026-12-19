@@ -226,8 +226,35 @@ func TestGCVersusRestoreSerialization(t *testing.T) {
 		if !artifactExists(e.cache, jarSha) {
 			t.Error("artifact deleted despite the restore ref")
 		}
-		if got, want := treeHash(t, e.target), baselineTreeHash(e.bl.Manifest); got != want {
-			t.Errorf("restored target mismatch:\ngot  %s\nwant %s", got, want)
+		// config/mctest.yml is regenerated with the target's own secrets on
+		// restore, so it intentionally diverges from the captured manifest.
+		exclude := map[string]bool{"config/mctest.yml": true}
+		got := treeHashMap(t, e.target)
+		want := map[string]string{}
+		for _, f := range append([]FileRecord{}, e.bl.Manifest.Files...) {
+			if exclude[f.Path] {
+				continue
+			}
+			want[f.Path] = f.SHA256
+		}
+		for _, j := range e.bl.Manifest.Jars {
+			want[j.Path] = j.SHA256
+		}
+		for path, sha := range want {
+			if got[path] != sha {
+				t.Errorf("restored target %s = %s, want %s", path, got[path], sha)
+			}
+		}
+		// The only file allowed to diverge from the manifest is the
+		// regenerated mctest.yml.
+		extras := []string{}
+		for path := range got {
+			if _, ok := want[path]; !ok && path != "config/mctest.yml" {
+				extras = append(extras, path)
+			}
+		}
+		if len(extras) > 0 {
+			t.Errorf("restored target has unexpected files: %v", extras)
 		}
 		if n := e.restoreRefs(t); n != 0 {
 			t.Errorf("successful restore left %d refs behind", n)
@@ -400,4 +427,84 @@ func TestStartupRestoreRecovery(t *testing.T) {
 			t.Error("stale staging not discarded")
 		}
 	})
+}
+
+// TestRestoreRegeneratesBridgeSecrets (IMPL-23): a restore must never hand the
+// restored instance another instance's devmcp token or craftwire name. After
+// the swap, config/mctest.yml is regenerated with the target instance's own
+// slot and a fresh token instead of being restored from the baseline.
+func TestRestoreRegeneratesBridgeSecrets(t *testing.T) {
+	b, db := newBaselineStore(t)
+
+	// Source instance i1 with its own bridge secrets.
+	srcRoot := filepath.Join(t.TempDir(), "instances", "i1")
+	srcServer := filepath.Join(srcRoot, "server")
+	writeFixtureFile(t, filepath.Join(srcServer, "config", "mctest.yml"),
+		"instance: i1\ncraftwire_instance: 0-i1\ndevmcp_port: 12345\ndevmcp_token: source-token\n")
+	writeFixtureFile(t, filepath.Join(srcServer, "server.jar"), "fake server jar")
+	seedInstance(t, db, "i1", instance.STOPPED, "user", srcRoot)
+	bl, err := b.CaptureStopped(context.Background(), "i1", KindSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Target instance i2 with different (stale) bridge secrets.
+	instRoot := filepath.Join(t.TempDir(), "instances", "i2")
+	target := filepath.Join(instRoot, "server")
+	if err := os.MkdirAll(filepath.Join(target, "config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, filepath.Join(target, "config", "mctest.yml"),
+		"instance: i2\ncraftwire_instance: 0-i2\ndevmcp_port: 12345\ndevmcp_token: target-token\n")
+	seedInstance(t, db, "i2", instance.STOPPED, "user", instRoot)
+
+	cache := filepath.Join(t.TempDir(), "cache")
+	b.CacheDir = cache
+	for _, j := range bl.Manifest.Jars {
+		data, err := os.ReadFile(filepath.Join(srcServer, filepath.FromSlash(j.Path)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFixtureFile(t, filepath.Join(cache, j.SHA256), string(data))
+	}
+
+	if err := b.RestoreTo(context.Background(), bl.ID, "i2"); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(target, "config", "mctest.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(got)
+	if strings.Contains(content, "devmcp_token: source-token") {
+		t.Fatal("restore reused the source instance's devmcp token")
+	}
+	if strings.Contains(content, "devmcp_token: target-token") {
+		t.Fatal("restore kept the target instance's old devmcp token")
+	}
+	if !strings.Contains(content, "instance: i2\n") {
+		t.Fatalf("restore did not re-key mctest.yml to the target: %q", content)
+	}
+	if !strings.Contains(content, "craftwire_instance: 0-i2") {
+		t.Fatalf("restore reused the source instance's craftwire name: %q", content)
+	}
+	if !strings.Contains(content, "devmcp_port: 0\n") {
+		t.Fatalf("restore did not set the target's devmcp port: %q", content)
+	}
+}
+
+// treeHashMap is treeHash as a path->sha map, useful for excluding files whose
+// content is intentionally regenerated on restore (config/mctest.yml).
+func treeHashMap(t *testing.T, root string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	files, err := hashTree(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		out[f.Path] = f.SHA256
+	}
+	return out
 }

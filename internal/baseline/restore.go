@@ -2,6 +2,7 @@ package baseline
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -222,7 +223,28 @@ func (b *Baselines) RestoreTo(ctx context.Context, baselineID, instanceID string
 			return err
 		}
 	}
+	// Regenerate the target's bridge secrets: a restore must never hand the
+	// restored instance another instance's devmcp token or craftwire name.
+	if err := b.regenerateBridgeSecrets(ctx, target, instanceID); err != nil {
+		return err
+	}
 	return nil
+}
+
+// regenerateBridgeSecrets rewrites config/mctest.yml with the target
+// instance's own slot and a fresh devmcp token, so a restored instance never
+// reuses another instance's bridge secrets.
+func (b *Baselines) regenerateBridgeSecrets(ctx context.Context, target, instanceID string) error {
+	slot := instance.Slot{}
+	if err := b.DB.QueryRowContext(ctx, `SELECT slot, devmcp FROM ports WHERE instance_id = ?`,
+		instanceID).Scan(&slot.Index, &slot.DevMCP); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	secrets, err := instance.BridgeSecrets(instanceID, slot)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(target, "config", "mctest.yml"), secrets, 0o600)
 }
 
 // stageFile copies src to dst, letting a test inject a staging failure.
