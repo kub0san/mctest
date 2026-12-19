@@ -26,7 +26,15 @@ func runMCP(args []string, stdout io.Writer) error {
 	}
 	client := mcp.NewHTTPClient(e.baseURL(root), nil)
 	cred := *credFile
-	if token := e.resolveToken(root); token != "" {
+	// MCP runs with agent credentials only: never fall back to the admin
+	// cli.token file the daemon created on first run.
+	token := ""
+	if v := os.Getenv("MCTEST_TOKEN"); v != "" {
+		token = v
+	} else if e.token != "" {
+		token = e.token
+	}
+	if token != "" && cred == "" {
 		client.Authenticate(token)
 		cred = ""
 	} else if cred == "" {

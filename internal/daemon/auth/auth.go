@@ -95,9 +95,34 @@ func (a *Authenticator) insertCredential(id, class, name string, allowBuild bool
 	return token, nil
 }
 
+// validAgentName keeps credential names out of the filesystem and out of
+// owner strings: no path separators, no colon (owner prefix ambiguity), no dots
+// alone.
+func validAgentName(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '_', c == '-':
+		case c == '.':
+			if name == "." || name == ".." {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // MintAgent creates an agent credential and writes its token file. The
 // caller (admin) decides the name and whether it may run project builds.
 func (a *Authenticator) MintAgent(name string, allowBuild bool) (string, error) {
+	if !validAgentName(name) {
+		return "", Coded("INVALID_REQUEST", "agent name %q must be 1-64 chars of [A-Za-z0-9._-] and never a path separator", name)
+	}
 	id := "agent-" + name
 	var expiresAt *time.Time
 	if a.AgentTTL > 0 {
@@ -166,13 +191,17 @@ func (a *Authenticator) Verify(token string) (Credential, error) {
 // file (admin tokens included - revoking ui/cli means editing files on disk).
 // The OnRevoke hook invalidates derived credentials (hub tokens) as well.
 func (a *Authenticator) Revoke(id string) error {
+	// Read class/name BEFORE the delete: the token file path needs them, and
+	// after the row is gone only the id-based fallback remains.
+	var class, name string
+	_ = a.db.QueryRow(`SELECT class, name FROM credentials WHERE id = ?`, id).Scan(&class, &name)
 	if err := a.closeSessions(id); err != nil {
 		return err
 	}
 	if _, err := a.db.Exec(`DELETE FROM credentials WHERE id = ?`, id); err != nil {
 		return err
 	}
-	if err := a.removeTokenFile(id); err != nil {
+	if err := a.removeTokenFile(id, class, name); err != nil {
 		return err
 	}
 	if a.OnRevoke != nil {
@@ -218,19 +247,17 @@ func (a *Authenticator) closeSessions(credentialID string) error {
 	return err
 }
 
-func (a *Authenticator) removeTokenFile(id string) error {
-	var class, name string
-	err := a.db.QueryRow(`SELECT class, name FROM credentials WHERE id = ?`, id).Scan(&class, &name)
-	if err != nil {
-		// Row already deleted: best-effort by id.
+func (a *Authenticator) removeTokenFile(id, class, name string) error {
+	if class == "agent" && name != "" {
+		os.Remove(filepath.Join(a.tokenDir, "agents", name+".token"))
+		return nil
+	}
+	if class != "" {
 		os.Remove(filepath.Join(a.tokenDir, id+".token"))
 		return nil
 	}
-	if class == "agent" {
-		os.Remove(filepath.Join(a.tokenDir, "agents", name+".token"))
-	} else {
-		os.Remove(filepath.Join(a.tokenDir, id+".token"))
-	}
+	// Row already deleted: best-effort by id.
+	os.Remove(filepath.Join(a.tokenDir, id+".token"))
 	return nil
 }
 
