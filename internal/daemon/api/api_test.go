@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -449,6 +450,40 @@ func TestHTTPPermissionMatrix(t *testing.T) {
 			t.Fatalf("revoked ticket: %d, want 401", rr.Code)
 		}
 	})
+}
+
+// TestShutdownEndpoint: POST /api/v1/shutdown marks the daemon shutting down
+// (new operations 503, health still up), runs the wired shutdown callback and
+// rejects a second shutdown with 409. Agents cannot shut the daemon down.
+func TestShutdownEndpoint(t *testing.T) {
+	d := newAPIDaemon(t)
+	var called atomic.Bool
+	d.S.Shutdown = func() error { called.Store(true); return nil }
+
+	if rr := d.request(t, http.MethodPost, "/api/v1/shutdown", d.Admin, "", nil); rr.Code != http.StatusAccepted {
+		t.Fatalf("shutdown = %d %s, want 202", rr.Code, rr.Body)
+	}
+	if !called.Load() {
+		t.Fatal("shutdown callback did not run")
+	}
+	if rr := d.request(t, http.MethodGet, "/api/v1/instances", d.Admin, "", nil); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("instance list during shutdown = %d, want 503", rr.Code)
+	}
+	if rr := d.request(t, http.MethodGet, "/api/v1/health", "", "", nil); rr.Code != http.StatusOK {
+		t.Fatalf("health during shutdown = %d, want 200", rr.Code)
+	}
+	if rr := d.request(t, http.MethodPost, "/api/v1/shutdown", d.Admin, "", nil); rr.Code != http.StatusConflict {
+		t.Fatalf("second shutdown = %d, want 409", rr.Code)
+	}
+
+	d2 := newAPIDaemon(t)
+	agent := d2.mintAgent(t, "ops", false)
+	if rr := d2.request(t, http.MethodPost, "/api/v1/shutdown", agent, "", nil); rr.Code != http.StatusForbidden {
+		t.Fatalf("agent shutdown = %d, want 403", rr.Code)
+	}
+	if rr := d2.request(t, http.MethodPost, "/api/v1/shutdown", "", "", nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous shutdown = %d, want 401", rr.Code)
+	}
 }
 
 // TestAdminOnlyRoutes: settings read/write are admin-only.

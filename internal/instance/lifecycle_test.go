@@ -696,6 +696,44 @@ func TestDestroyFailedWithLiveProcessDoesNotDelete(t *testing.T) {
 	}
 }
 
+// TestShutdownStopsEveryInstance: daemon exit stops every running server
+// gracefully and never deletes files; a second sweep is a no-op.
+func TestShutdownStopsEveryInstance(t *testing.T) {
+	db, root := newTestDB(t)
+	instancesDir := filepath.Join(root, "instances")
+	if err := os.MkdirAll(instancesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{"inst-1", "inst-2"}
+	for _, id := range ids {
+		instDir := filepath.Join(instancesDir, id)
+		writeTestFile(t, filepath.Join(instDir, "server", "world", "level.dat"), "world")
+		seedInstance(t, db, id, STOPPED, Temporary, "user", Immediate, instDir)
+	}
+	cfg := LifecycleConfig{}
+	exitOnStopHooks(&cfg, t)
+	l := testLifecycle(t, db, cfg)
+	ctx := internalCtx()
+	for _, id := range ids {
+		startInstance(t, l, db, id)
+	}
+	if err := l.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	for _, id := range ids {
+		if got := instanceState(t, db, id); got != STOPPED {
+			t.Fatalf("%s state = %s, want STOPPED", id, got)
+		}
+		if _, err := os.Stat(filepath.Join(instancesDir, id, "server", "world", "level.dat")); err != nil {
+			t.Fatalf("%s world files missing after shutdown: shutdown must not delete: %v", id, err)
+		}
+	}
+	// A second sweep finds nothing running and succeeds.
+	if err := l.Shutdown(ctx); err != nil {
+		t.Fatalf("second Shutdown: %v", err)
+	}
+}
+
 // TestWatchProcessStartFailsBeforeReady: a process that exits before the READY
 // transition must fail the operation and the instance instead of leaving
 // STARTING (and a running operation) stale.
