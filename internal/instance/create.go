@@ -406,14 +406,18 @@ type processOutput interface {
 }
 
 // drainProcess copies the process streams into the instance log so a server
-// cannot block on a full pipe while the daemon only reads the log file.
+// cannot block on a full pipe while the daemon only reads the log file. Both
+// streams are drained in the background so launch() is not blocked waiting for
+// the process to exit; the log file stays open until both drains finish.
 func drainProcess(proc processOutput, logPath string) {
 	out, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return
 	}
-	defer out.Close()
+	var wg sync.WaitGroup
+	wg.Add(2)
 	drain := func(rc io.ReadCloser) {
+		defer wg.Done()
 		if rc == nil {
 			return
 		}
@@ -421,7 +425,11 @@ func drainProcess(proc processOutput, logPath string) {
 		_ = rc.Close()
 	}
 	go drain(proc.Stdout())
-	drain(proc.Stderr())
+	go drain(proc.Stderr())
+	go func() {
+		wg.Wait()
+		out.Close()
+	}()
 }
 
 // pluginCategory maps a catalog set to its readiness severity: bridges and
