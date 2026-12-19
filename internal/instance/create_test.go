@@ -387,6 +387,36 @@ func TestDrainProcessCapturesStreams(t *testing.T) {
 	t.Fatalf("log = %q, want both streams", b)
 }
 
+// TestDrainProcessDoesNotBlock: drainProcess returns without waiting for the
+// process to exit (both streams are drained in the background). A still-running
+// process with open pipe write ends must not stall launch() (#1).
+func TestDrainProcessDoesNotBlock(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "latest.log")
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		outW.Close()
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		drainProcess(&drainProc{out: outR, err: errR}, logPath)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		outW.Close()
+		errW.Close()
+		t.Fatal("drainProcess blocked waiting for process exit")
+	}
+	outW.Close()
+	errW.Close()
+}
+
 func TestCreatePaperLayout(t *testing.T) {
 	env := newProvisionEnv(t, nil)
 	op, err := env.prov.Create(internalCtx(), CreateRequest{
