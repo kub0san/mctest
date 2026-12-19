@@ -620,6 +620,42 @@ func TestDeadReadyBecomesFailed(t *testing.T) {
 	})
 }
 
+// TestTemporaryInstancesSurviveRestart: a temporary instance left in the
+// stop-hang aftermath (STOPPING with an interrupted stop operation) must not be
+// deleted on daemon restart. Its directory and mirror survive; the instance is
+// marked FAILED for operator attention instead of being destroyed (#3).
+func TestTemporaryInstancesSurviveRestart(t *testing.T) {
+	h := newHarness(t)
+	id := h.create(instance.CreateRequest{Category: instance.Temporary})
+	if _, err := h.lc.Start(h.ctx, id); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if state, _ := h.instanceState(id); state != string(instance.READY) {
+		t.Fatalf("state = %s, want READY", state)
+	}
+	mirror := filepath.Join(h.dir, "instances", id, instance.MirrorName)
+
+	db := h.st.DB()
+	// Simulate the stop-hang aftermath: the stop never completed, the instance
+	// is STOPPING with a running stop operation and an orphaned process.
+	if _, err := db.Exec(`UPDATE instances SET state='STOPPING' WHERE id = ?`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO operations(id,kind,instance_id,state)
+		VALUES ('op-stop','stop',?,'running')`, id); err != nil {
+		t.Fatal(err)
+	}
+
+	h.restart()
+
+	if state, _ := h.instanceState(id); state == string(instance.DELETED) {
+		t.Fatalf("temporary instance was deleted on restart: state=%s", state)
+	}
+	if _, err := os.Stat(mirror); err != nil {
+		t.Fatalf("temporary instance directory/mirror deleted on restart: %v", err)
+	}
+}
+
 func TestInterruptedOperationsReconciled(t *testing.T) {
 	h := newHarness(t)
 	provisioning := h.create(instance.CreateRequest{Category: instance.Temporary})
