@@ -11,11 +11,14 @@ export interface InstancePorts {
 
 /** InstanceCardProps is the card contract produced by this component. */
 export interface InstanceCardProps {
+  id: string;
   state: string;
   owner: string;
   ports: InstancePorts;
   heapMB: number;
   uptime: string;
+  /** Optional: clicking the card navigates to the instance detail view. */
+  onSelect?: () => void;
 }
 
 export function portsOf(slot: Slot): InstancePorts {
@@ -33,16 +36,21 @@ export function formatUptime(lastActivity: string, now = Date.now()): string {
   return `${minutes}m`;
 }
 
-export function InstanceCard({ state, owner, ports, heapMB, uptime }: InstanceCardProps) {
+export function InstanceCard({ id, state, owner, ports, heapMB, uptime, onSelect }: InstanceCardProps) {
   return (
     <article
       data-testid="instance-card"
+      onClick={onSelect}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onSelect?.(); } }}
       style={{
         border: "1px solid #253052",
         borderRadius: 6,
         padding: "0.75rem 1rem",
         margin: "0.5rem 0",
         background: "#0b0f1d",
+        cursor: onSelect ? "pointer" : "default",
       }}
     >
       <strong data-testid="instance-state" style={{ color: "#8fd3ff" }}>

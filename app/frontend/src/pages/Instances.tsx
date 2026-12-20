@@ -15,9 +15,11 @@ export interface InstancesProps {
   stale?: string | null;
   /** Bumped on resync: refetch full state. */
   refreshKey?: number;
+  /** Called when a card is clicked; the shell uses it to open instance detail. */
+  onSelect?: (id: string) => void;
 }
 
-export function Instances({ client, stale, refreshKey = 0 }: InstancesProps) {
+export function Instances({ client, stale, refreshKey = 0, onSelect }: InstancesProps) {
   const [state, setState] = useState<ViewState<Instance[]>>(loading());
   const [filter, setFilter] = useState("all");
 
@@ -72,11 +74,13 @@ export function Instances({ client, stale, refreshKey = 0 }: InstancesProps) {
               {shown.map((i) => (
                 <InstanceCard
                   key={i.ID}
+                  id={i.ID}
                   state={i.State}
                   owner={i.Owner}
                   ports={portsOf(i.Slot)}
                   heapMB={i.HeapMB}
                   uptime={i.State === "READY" ? formatUptime(i.LastActivity) : "not running"}
+                  onSelect={() => onSelect?.(i.ID)}
                 />
               ))}
             </div>
