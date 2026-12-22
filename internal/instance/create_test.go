@@ -417,6 +417,36 @@ func TestDrainProcessDoesNotBlock(t *testing.T) {
 	errW.Close()
 }
 
+// TestDrainProcessCreatesLogDir: the mctest console log lives under logs\,
+// which may not exist yet on a restart of an old instance (#148).
+func TestDrainProcessCreatesLogDir(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "logs", "mctest-console.log")
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		outW.Close()
+		t.Fatal(err)
+	}
+	go func() {
+		fmt.Fprintln(outW, "nested line")
+		_ = outW.Close()
+		_ = errW.Close()
+	}()
+	drainProcess(&drainProc{out: outR, err: errR}, logPath)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, rerr := os.ReadFile(logPath); rerr == nil && strings.Contains(string(b), "nested line") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	b, _ := os.ReadFile(logPath)
+	t.Fatalf("log = %q, want the drained line in the created logs dir", b)
+}
+
 func TestCreatePaperLayout(t *testing.T) {
 	env := newProvisionEnv(t, nil)
 	op, err := env.prov.Create(internalCtx(), CreateRequest{
