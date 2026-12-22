@@ -1164,6 +1164,9 @@ func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Ope
 		return l.failStarting(ctx, inst.ID, op, err, startedAt)
 	}
 	l.procs[inst.ID] = proc
+	if out, ok := proc.(processOutput); ok {
+		drainProcess(out, consoleLogPathFor(inst))
+	}
 
 	// P1.5 has no readiness probe; a successful launch is treated as READY.
 	if err := l.transitionLocked(ctx, inst.ID, STARTING, EvReadinessOK); err != nil {
