@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -883,5 +884,214 @@ func TestWatchProcessStartFailsBeforeReady(t *testing.T) {
 	}
 	if got := operationState(t, db, "op-1"); got != OpFailed {
 		t.Fatalf("operation = %s, want failed", got)
+	}
+}
+
+// trackedProcess is a live process that records whether its handle was closed.
+type trackedProcess struct {
+	done   chan struct{}
+	once   sync.Once
+	mu     sync.Mutex
+	closed bool
+}
+
+func (p *trackedProcess) exit() { p.once.Do(func() { close(p.done) }) }
+func (*trackedProcess) PID() uint32 { return 7 }
+func (p *trackedProcess) WaitExit(timeout time.Duration) error {
+	if timeout == 0 {
+		select {
+		case <-p.done:
+			return nil
+		default:
+			return errors.New("running")
+		}
+	}
+	<-p.done
+	return nil
+}
+func (*trackedProcess) KillJob() error { return nil }
+func (p *trackedProcess) Close() {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+}
+func (p *trackedProcess) isClosed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
+}
+
+// TestConcurrentStopAndDestroyKeepOneProcessOwner pins the M1 interleaving: a
+// Stop blocked inside StopProcess releases l.mu, and a concurrent Destroy must
+// neither drive/close the same process handle a second time nor let the stale
+// stop resurrect the DELETED row and recreate the instance directory.
+func TestConcurrentStopAndDestroyKeepOneProcessOwner(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	writeTestFile(t, filepath.Join(dir, "server", "world", "level.dat"), "world")
+	seedInstance(t, db, "inst-1", STOPPED, Temporary, "user", Immediate, dir)
+
+	proc := &gatedProcess{done: make(chan struct{})}
+	t.Cleanup(proc.exit)
+	var calls int32
+	firstEntered := make(chan struct{})
+	gate := make(chan struct{})
+	cfg := LifecycleConfig{
+		DataRoot:     root,
+		StartProcess: func(context.Context, Instance) (Process, error) { return proc, nil },
+	}
+	cfg.StopProcess = func(_ context.Context, _ Process, _ time.Duration) error {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			close(firstEntered)
+			<-gate // hold the first stop so Destroy can interleave
+		}
+		proc.exit()
+		return nil
+	}
+	l := testLifecycle(t, db, cfg)
+	ctx := internalCtx()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ports.AllocateTx(ctx, tx, "inst-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Start(ctx, "inst-1"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	stopDone := make(chan struct{})
+	go func() { _, _ = l.Stop(ctx, "inst-1"); close(stopDone) }()
+	<-firstEntered
+
+	destroyDone := make(chan struct{})
+	go func() { _, _ = l.Destroy(ctx, "inst-1"); close(destroyDone) }()
+	select {
+	case <-destroyDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("destroy blocked behind the in-flight stop")
+	}
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Fatalf("StopProcess calls = %d, want 1: destroy drove a handle owned by the stop", n)
+	}
+	close(gate)
+	<-stopDone
+
+	if got := instanceState(t, db, "inst-1"); got != DELETED {
+		t.Fatalf("state = %s, want DELETED (a stale stop must not resurrect it)", got)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("instance directory recreated after destroy: stat err = %v", err)
+	}
+	if len(l.procs) != 0 {
+		t.Fatalf("tracked process handles = %d, want 0", len(l.procs))
+	}
+}
+
+// TestRestartStateWriteErrorKeepsLockUsable: a failed state write during
+// Restart must return an error, never unlock l.mu twice (which panics the whole
+// daemon with "unlock of unlocked mutex").
+func TestRestartStateWriteErrorKeepsLockUsable(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "inst-1", READY, Temporary, "user", Immediate, dir)
+	if _, err := db.Exec(`CREATE TRIGGER abort_ready_stop BEFORE UPDATE ON instances
+		WHEN OLD.state = 'READY' AND NEW.state = 'STOPPING'
+		BEGIN SELECT RAISE(ABORT, 'injected state write failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	l := testLifecycle(t, db, LifecycleConfig{})
+	if _, err := l.Restart(internalCtx(), "inst-1"); err == nil {
+		t.Fatal("restart must report the failed state write")
+	}
+	// Reaching this point at all proves the unlock is balanced; take the lock
+	// once more so an imbalance would still be caught here.
+	l.mu.Lock()
+	l.mu.Unlock()
+}
+
+// TestStartFromFailedStopsTrackedProcessFirst: FAILED with a tracked handle
+// means the old JVM may still run. Starting must retry its stop (and close it)
+// before launching a second process, never overwrite or leak the handle.
+func TestStartFromFailedStopsTrackedProcessFirst(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "inst-1", STOPPED, Temporary, "user", Immediate, dir)
+
+	starts := 0
+	var first *trackedProcess
+	cfg := LifecycleConfig{}
+	cfg.StartProcess = func(context.Context, Instance) (Process, error) {
+		starts++
+		p := &trackedProcess{done: make(chan struct{})}
+		t.Cleanup(p.exit)
+		if starts == 1 {
+			first = p
+		}
+		return p, nil
+	}
+	stopFails := true
+	stopCalls := 0
+	cfg.StopProcess = func(_ context.Context, p Process, _ time.Duration) error {
+		if stopFails {
+			return errors.New("stop failed")
+		}
+		if tp, ok := p.(*trackedProcess); ok {
+			stopCalls++
+			tp.exit()
+		}
+		return nil
+	}
+	l := testLifecycle(t, db, cfg)
+	ctx := internalCtx()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ports.AllocateTx(ctx, tx, "inst-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Start(ctx, "inst-1"); err != nil {
+		t.Fatalf("first start: %v", err)
+	}
+	if _, err := l.Stop(ctx, "inst-1"); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if got := instanceState(t, db, "inst-1"); got != FAILED {
+		t.Fatalf("state after failed stop = %s, want FAILED", got)
+	}
+	if _, ok := l.procs["inst-1"]; !ok {
+		t.Fatal("failed stop must keep the process handle for a retry")
+	}
+
+	stopFails = false
+	op, err := l.Start(ctx, "inst-1")
+	if err != nil {
+		t.Fatalf("start from FAILED: %v", err)
+	}
+	if op.State != OpSucceeded {
+		t.Fatalf("start operation = %+v, want succeeded", op)
+	}
+	if stopCalls != 1 {
+		t.Fatalf("old handle stopped %d times, want 1 (start must stop it first)", stopCalls)
+	}
+	if !first.isClosed() {
+		t.Fatal("old process handle was leaked instead of closed")
+	}
+	if l.procs["inst-1"] == Process(first) {
+		t.Fatal("process handle overwritten without stopping the old process")
 	}
 }
