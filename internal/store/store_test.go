@@ -66,6 +66,58 @@ func TestWALAndMigrations(t *testing.T) {
 	}
 }
 
+func TestAppliedMigrationChecksumsAreEnforced(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "db.sqlite")
+	s, err := Open(db)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	var missing int
+	if err := s.DB().QueryRow("SELECT COUNT(*) FROM schema_migrations WHERE checksum IS NULL OR checksum = ''").Scan(&missing); err != nil {
+		t.Fatal(err)
+	}
+	if missing != 0 {
+		t.Fatalf("%d applied migrations have no checksum", missing)
+	}
+	// A recorded checksum that no longer matches the file means the migration
+	// was edited after it ran: Open must refuse instead of ignoring it.
+	if _, err := s.DB().Exec("UPDATE schema_migrations SET checksum = 'edited' WHERE version = 1"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if _, err := Open(db); err == nil {
+		t.Fatal("Open accepted an applied migration whose content changed")
+	} else if !strings.Contains(err.Error(), "changed after") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestMigrationChecksumsUpgradeLegacySchema(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "db.sqlite")
+	s, err := Open(db)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	// A database from before checksums were recorded.
+	if _, err := s.DB().Exec("ALTER TABLE schema_migrations DROP COLUMN checksum"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	s2, err := Open(db)
+	if err != nil {
+		t.Fatalf("reopen legacy db: %v", err)
+	}
+	defer s2.Close()
+	var missing int
+	if err := s2.DB().QueryRow("SELECT COUNT(*) FROM schema_migrations WHERE checksum IS NULL OR checksum = ''").Scan(&missing); err != nil {
+		t.Fatal(err)
+	}
+	if missing != 0 {
+		t.Fatalf("%d applied migrations still have no checksum after upgrade", missing)
+	}
+}
+
 func TestIntegrityCheckAfterClose(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "db.sqlite"))
 	if err != nil {
