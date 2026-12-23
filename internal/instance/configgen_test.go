@@ -60,6 +60,39 @@ func TestOpsJSONTrimmed(t *testing.T) {
 	}
 }
 
+func TestOpsJSONGeneratedFromProfile(t *testing.T) {
+	type op struct {
+		UUID  string `json:"uuid"`
+		Name  string `json:"name"`
+		Level int    `json:"level"`
+	}
+	out, err := GenerateOpsJSON([]string{"qcart", "AgentView"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept []op
+	if err := json.Unmarshal(out, &kept); err != nil {
+		t.Fatal(err)
+	}
+	// Offline-mode UUIDs, as Java's UUID.nameUUIDFromBytes("OfflinePlayer:<name>")
+	// computes them (cross-checked with a JDK).
+	want := map[string]string{
+		"AgentView": "9f405998-7c7d-33c3-9633-da8ed65bc604",
+		"qcart":     "4138b063-029f-3475-9c51-3c26abb72403",
+	}
+	if len(kept) != len(want) {
+		t.Fatalf("kept %d entries, want %d: %s", len(kept), len(want), out)
+	}
+	for _, k := range kept {
+		if want[k.Name] != k.UUID {
+			t.Errorf("%s uuid = %q, want %q", k.Name, k.UUID, want[k.Name])
+		}
+		if k.Level != 4 {
+			t.Errorf("%s level = %d, want 4", k.Name, k.Level)
+		}
+	}
+}
+
 func TestConfigGenerationIsIdempotentAndSecretFree(t *testing.T) {
 	p := DefaultProfile()
 	a := GenerateServerProperties(p)

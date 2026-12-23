@@ -362,6 +362,51 @@ func TestAmbiguityIsConservative(t *testing.T) {
 	}
 }
 
+// A booted, alive server whose console never answers the list probe is still
+// usable: the missing reply is unproven console liveness, a warning, not a
+// FAILED instance (#5).
+func TestConsoleProbeWithoutReplyDoesNotFailBootedServer(t *testing.T) {
+	inst, logPath := readinessInstance(t)
+	mark := mustMark(t, logPath)
+	appendLog(t, logPath, testDoneLine+"\n")
+
+	var sent []string
+	r := newTestReadiness(ReadinessConfig{Stabilization: 0})
+	r.Console = func(cmd string) error { sent = append(sent, cmd); return nil }
+	out, err := r.Assess(context.Background(), inst, mark)
+	if err != nil || !Ready(out) {
+		t.Fatalf("a booted server with an unanswered console probe must stay READY: ready=%v err=%v outcomes=%+v", Ready(out), err, out)
+	}
+	if len(sent) == 0 || sent[0] != "list" {
+		t.Fatalf("console probe not sent: %v", sent)
+	}
+	o, ok := findOutcome(out, "responsive")
+	if !ok || o.Status != StatusWarn {
+		t.Fatalf("responsive outcome = %+v, want warn for the unproven console", o)
+	}
+}
+
+// The probe still credits a real list reply: the check is kept, only its
+// absence stops failing the instance.
+func TestConsoleProbeReplyCreditsResponsive(t *testing.T) {
+	inst, logPath := readinessInstance(t)
+	mark := mustMark(t, logPath)
+	appendLog(t, logPath, testDoneLine+"\n")
+
+	r := newTestReadiness(ReadinessConfig{Stabilization: 0})
+	r.Console = func(string) error {
+		appendLog(t, logPath, "[12:00:05] [Server thread/INFO]: There are 0 of a max of 20 players online:\n")
+		return nil
+	}
+	out, err := r.Assess(context.Background(), inst, mark)
+	if err != nil || !Ready(out) {
+		t.Fatalf("a console reply must keep the instance READY: ready=%v err=%v outcomes=%+v", Ready(out), err, out)
+	}
+	if o, ok := findOutcome(out, "responsive"); !ok || o.Status != StatusPass {
+		t.Fatalf("responsive outcome = %+v, want pass after the list reply", o)
+	}
+}
+
 func TestEnableEvidenceExactAndCountLine(t *testing.T) {
 	r := &Readiness{cfg: ReadinessConfig{Plugins: []PluginSpec{{Name: "pvp-core", Category: Optional}}}}
 	run := &readinessState{enabled: map[string]time.Time{}, failed: map[string]string{}}

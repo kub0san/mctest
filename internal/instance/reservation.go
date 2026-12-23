@@ -203,19 +203,24 @@ func (l *Lifecycle) RecheckStartTx(ctx context.Context, tx *sql.Tx, instanceID s
 	return err
 }
 
-// activeCountTx counts distinct instances that hold or will hold resources:
-// live instance rows, pending create operations and held reservations.
+// activeCountTx counts distinct instances that hold or will hold a running
+// server: STARTING/READY/STOPPING instances, pending create operations and
+// held reservations. STOPPED and FAILED instances have no process, so they do
+// not consume the concurrency cap (design 10.4/R14 counts running instances);
+// their ports and RAM estimates are tracked and released separately.
 func activeCountTx(ctx context.Context, tx *sql.Tx) (int, error) {
 	var n int
 	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (
-			SELECT id AS ref FROM instances WHERE state <> 'DELETED'
+			SELECT id AS ref FROM instances WHERE state IN ('STARTING','READY','STOPPING')
 			UNION
 			SELECT 'global' FROM ports p WHERE p.slot = 0
 				AND NOT EXISTS (SELECT 1 FROM instances i WHERE i.id = p.instance_id)
 			UNION
 			SELECT instance_id FROM operations WHERE kind = 'create' AND state IN ('queued','running')
 			UNION
-			SELECT instance_id FROM reservations WHERE released_at IS NULL)`).Scan(&n)
+			SELECT r.instance_id FROM reservations r WHERE r.released_at IS NULL
+				AND NOT EXISTS (SELECT 1 FROM instances i WHERE i.id = r.instance_id
+					AND i.state IN ('STOPPED','FAILED','CLEANUP_FAILED')))`).Scan(&n)
 	return n, err
 }
 

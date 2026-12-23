@@ -249,10 +249,13 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 			"paper": paperFill,
 			"leaf":  leafFill,
 		},
-		Java:            javaMgr,
-		JavaMinMajor:    21,
-		Catalog:         catalog,
-		Profile:         instance.DefaultProfile(),
+		Java:         javaMgr,
+		JavaMinMajor: 21,
+		Catalog:      catalog,
+		Profile:      instance.DefaultProfile(),
+		// ops.json is generated from the configured identities, never empty
+		// and never the wholesale legacy file (design 11).
+		Ops:             cfg.AllowedPlayerIdentities,
 		Eula:            eu.Status,
 		StartProcess:    startProcess,
 		JarCacheDir:     jarCacheDir,

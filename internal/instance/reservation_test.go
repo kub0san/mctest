@@ -204,6 +204,40 @@ func TestProductionCreateUsesImmediateTransaction(t *testing.T) {
 	}
 }
 
+// A stopped or failed instance holds no process, so it must not consume the
+// concurrency cap; a running one still does (#97).
+func TestCapCountsOnlyRunningInstances(t *testing.T) {
+	db, _ := newTestDB(t)
+	l := testLifecycle(t, db, LifecycleConfig{MaxConcurrentInstances: 1})
+	ctx := internalCtx()
+	req := CreateRequest{HeapMB: 1024, Autostart: false, Category: Temporary}
+
+	create := func() string {
+		t.Helper()
+		op, err := l.Create(ctx, req)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		return op.InstanceID
+	}
+	setState := func(id string, st State) {
+		t.Helper()
+		if _, err := db.Exec(`UPDATE instances SET state = ? WHERE id = ?`, string(st), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stopped := create()
+	setState(stopped, STOPPED)
+	failed := create() // a STOPPED instance must not block this
+	setState(failed, FAILED)
+	running := create() // nor a FAILED one (its reservation is still held)
+	setState(running, READY)
+	if _, err := l.Create(ctx, req); auth.CodeOf(err) != "QUOTA_EXCEEDED" {
+		t.Fatalf("create with a running instance = %v, want QUOTA_EXCEEDED", err)
+	}
+}
+
 func TestReleaseReservationIdempotent(t *testing.T) {
 	db, _ := newTestDB(t)
 	l := testLifecycle(t, db, LifecycleConfig{})
