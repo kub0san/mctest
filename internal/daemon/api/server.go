@@ -52,6 +52,7 @@ type Server struct {
 	Tickets      *ws.TicketIssuer
 	Events       *ws.EventBus
 	Hub          *hub.Hub
+	Streams      ws.StreamLimit
 	ConfigPath   string
 	DataRoot     string
 	Port         int

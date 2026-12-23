@@ -8,15 +8,28 @@ import (
 	"mctest/internal/daemon/ws"
 )
 
+// limitStream enforces the WS stream cap before the upgrade; a full cap is the
+// standard error envelope, never an unbounded accept. A nil cap is unbounded.
+func (s *Server) limitStream(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.Streams.Acquire() {
+			fail(w, "QUOTA_EXCEEDED: too many open streams")
+			return
+		}
+		defer s.Streams.Release()
+		next(w, r)
+	}
+}
+
 // routes builds the v1 table. Public patterns (health, ticket-authenticated WS)
 // are more specific than "/api/v1/" so they bypass the bearer middleware but
 // still pass the Host/Origin guard.
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.health)
-	mux.HandleFunc("GET /api/v1/events", (&ws.EventsHandler{Bus: s.Events, Tickets: s.Tickets}).Serve)
+	mux.HandleFunc("GET /api/v1/events", s.limitStream((&ws.EventsHandler{Bus: s.Events, Tickets: s.Tickets}).Serve))
 	mux.HandleFunc("GET /api/v1/instances/{id}/console/stream",
-		(&ws.ConsoleHandler{Tickets: s.Tickets, Instances: s.Lifecycle, DataRoot: s.DataRoot}).Serve)
+		s.limitStream((&ws.ConsoleHandler{Tickets: s.Tickets, Instances: s.Lifecycle, DataRoot: s.DataRoot}).Serve))
 
 	authed := http.NewServeMux()
 	(&SystemAPI{S: s}).RegisterRoutes(authed)

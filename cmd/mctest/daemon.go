@@ -324,6 +324,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		StartedAt:   time.Now(),
 		Eula:        eu,
 		Hub:         diagnostics.Hub,
+		Streams:     ws.NewStreamLimit(ws.DefaultStreamLimit),
 		Shutdown:    func() error { cancel(); return nil },
 	}
 	// Periodic verified backups along the same path the recovery test uses.

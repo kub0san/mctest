@@ -268,6 +268,39 @@ func TestSlowConsumerDroppedNotBuffered(t *testing.T) {
 	}
 }
 
+// TestWSStreamCap: the connection cap refuses a second stream before the
+// upgrade and releases the slot when the first one ends.
+func TestWSStreamCap(t *testing.T) {
+	d := newAPIDaemon(t)
+	d.S.Streams = ws.NewStreamLimit(1)
+
+	c := d.dialEvents(t, "")
+	if m := readFrame(t, c); m["type"] != "ready" {
+		t.Fatalf("first stream frame = %v, want ready", m)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, _, err := websocket.Dial(ctx, d.wsURLFor("events"), nil); err == nil {
+		t.Fatal("a second stream must be refused while the cap is reached")
+	}
+
+	c.CloseNow()
+	// The handler releases the slot after the stream ends: retry briefly.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c2, _, err := websocket.Dial(ctx, d.wsURLFor("events"), nil)
+		if err == nil {
+			c2.CloseNow()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the stream slot was never released: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestRequestLimits(t *testing.T) {
 	d := newAPIDaemon(t)
 	id := d.createInstance(t, d.Admin, "")
