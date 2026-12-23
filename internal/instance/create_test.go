@@ -591,6 +591,37 @@ func TestCreateFailureKillsProcessAndReleasesSlot(t *testing.T) {
 	}
 }
 
+// create.go used to call GenerateOpsJSON(p.cfg.Ops, nil), which ignored the
+// profile and always wrote []; a create must write the configured identities (#96).
+func TestCreateGeneratesOpsFromProfile(t *testing.T) {
+	env := newProvisionEnv(t, nil)
+	env.prov.cfg.Ops = []string{"qcart"}
+	ctx := internalCtx()
+
+	op, err := env.prov.Create(ctx, CreateRequest{
+		Software: "paper", Version: "26.3", HeapMB: 1024, Autostart: false, Category: Temporary,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	inst := env.instance(t, op.InstanceID)
+	raw, err := os.ReadFile(filepath.Join(inst.WorkingDir(env.dataRoot), "ops.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []struct {
+		UUID  string `json:"uuid"`
+		Name  string `json:"name"`
+		Level int    `json:"level"`
+	}
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		t.Fatalf("ops.json = %q: %v", raw, err)
+	}
+	if len(entries) != 1 || entries[0].Name != "qcart" || entries[0].UUID == "" || entries[0].Level != 4 {
+		t.Fatalf("ops.json = %s, want one qcart entry with a UUID and level 4", raw)
+	}
+}
+
 func TestCreateLeafEndToEnd(t *testing.T) {
 	env := newProvisionEnv(t, []string{"[12:00:02] [Server thread/INFO]: [Essentials] Enabling Essentials v2.19.0"})
 	ctx := internalCtx()

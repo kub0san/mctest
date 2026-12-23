@@ -1,6 +1,7 @@
 package instance
 
 import (
+	"crypto/md5"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -68,25 +69,35 @@ type opsEntry struct {
 	BypassesPlayerLimit bool   `json:"bypassesPlayerLimit"`
 }
 
-// GenerateOpsJSON keeps only the configured identities from an existing
-// ops.json (never the wholesale legacy file with its stale bot entries).
+// GenerateOpsJSON builds ops.json from the configured identities. It never
+// copies a legacy file wholesale: entries in src are kept only when their name
+// is configured. A configured identity that src does not resolve is generated
+// as an offline-mode entry - mctest servers run online-mode=false, so the
+// server derives the same UUID from the name.
 func GenerateOpsJSON(profile []string, src []byte) ([]byte, error) {
-	if len(src) == 0 {
-		return []byte("[]\n"), nil
-	}
 	var entries []opsEntry
-	if err := json.Unmarshal(src, &entries); err != nil {
-		return nil, fmt.Errorf("ops.json: %w", err)
-	}
-	allowed := map[string]bool{}
-	for _, n := range profile {
-		allowed[n] = true
-	}
-	kept := make([]opsEntry, 0, len(profile))
-	for _, e := range entries {
-		if allowed[e.Name] {
-			kept = append(kept, e)
+	if len(src) > 0 {
+		if err := json.Unmarshal(src, &entries); err != nil {
+			return nil, fmt.Errorf("ops.json: %w", err)
 		}
+	}
+	byName := make(map[string]opsEntry, len(entries))
+	for _, e := range entries {
+		byName[strings.ToLower(e.Name)] = e
+	}
+	seen := make(map[string]bool, len(profile))
+	kept := make([]opsEntry, 0, len(profile))
+	for _, name := range profile {
+		key := strings.ToLower(name)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		if e, ok := byName[key]; ok {
+			kept = append(kept, e)
+			continue
+		}
+		kept = append(kept, opsEntry{UUID: offlineUUID(name), Name: name, Level: 4})
 	}
 	sort.Slice(kept, func(i, j int) bool { return kept[i].Name < kept[j].Name })
 	out, err := json.MarshalIndent(kept, "", "  ")
@@ -94,4 +105,14 @@ func GenerateOpsJSON(profile []string, src []byte) ([]byte, error) {
 		return nil, err
 	}
 	return append(out, '\n'), nil
+}
+
+// offlineUUID is the UUID a server in online-mode=false assigns to a name:
+// Java's UUID.nameUUIDFromBytes("OfflinePlayer:<name>") (MD5, version 3,
+// RFC 4122 variant).
+func offlineUUID(name string) string {
+	h := md5.Sum([]byte("OfflinePlayer:" + name))
+	h[6] = (h[6] & 0x0f) | 0x30
+	h[8] = (h[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", h[0:4], h[4:6], h[6:8], h[8:10], h[10:16])
 }
