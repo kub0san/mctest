@@ -47,8 +47,9 @@ type CaptureProfile struct {
 
 // Test hooks: production never sets them.
 var (
-	copyFileHook  func(src, dst string) error
-	afterCopyHook func(staging string)
+	copyFileHook   func(src, dst string) error
+	afterCopyHook  func(staging string)
+	afterCacheHook func()
 )
 
 func newID() (string, error) {
@@ -166,11 +167,6 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 	if err != nil {
 		return Baseline{}, err
 	}
-	if b.CacheDir != "" {
-		if err := cacheArtifactJars(b.CacheDir, serverRoot, jars); err != nil {
-			return Baseline{}, err
-		}
-	}
 
 	id, err := newID()
 	if err != nil {
@@ -197,8 +193,9 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 		_, _ = b.DB.Exec(`DELETE FROM artifact_refs WHERE ref_type = 'staging' AND ref_id = ?`, id)
 	}()
 
-	// Refs exist before the copy starts: a GC running during a long capture
-	// must not delete an artifact the capture is already using.
+	// Refs exist before the jars are cached or the tree is copied: a GC
+	// running during a long capture must not delete an artifact the capture
+	// is already using or about to depend on.
 	refs := &ArtifactRefs{DB: b.DB}
 	stagingTx, err := b.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -212,6 +209,15 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 	}
 	if err := stagingTx.Commit(); err != nil {
 		return Baseline{}, err
+	}
+
+	if b.CacheDir != "" {
+		if err := cacheArtifactJars(b.CacheDir, serverRoot, jars); err != nil {
+			return Baseline{}, err
+		}
+		if afterCacheHook != nil {
+			afterCacheHook()
+		}
 	}
 
 	worlds, err := resolveWorldDirs(serverRoot)
