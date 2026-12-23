@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { Layers } from "lucide-react";
 import { DaemonService } from "../bindings/mctest/app";
 import { createClient, type Client } from "./api/client";
 import { Dashboard } from "./pages/Dashboard";
@@ -14,9 +15,16 @@ import { Logs } from "./pages/instance/Logs";
 import { Players } from "./pages/instance/Players";
 import { Plugins } from "./pages/instance/Plugins";
 import { useEventStream } from "./ui/events";
+import { NAV_ITEMS, type NavId } from "./app/navigation";
+import { AppShell } from "./components/layout/AppShell";
+import { Sidebar } from "./components/layout/Sidebar";
+import { Topbar } from "./components/layout/Topbar";
+import { EmptyState } from "./components/ui/EmptyState";
+import { StatusBadge, type BadgeTone } from "./components/ui/StatusBadge";
 
 type Status = "starting" | "ready" | "stale" | "error";
-type Tab = "dashboard" | "instances" | "activity" | "projects" | "system" | "wizard";
+// "create" is an action view, not a nav destination.
+type View = NavId | "create";
 type DetailTab = "overview" | "console" | "files" | "logs" | "players" | "plugins";
 
 interface APIConfig {
@@ -24,17 +32,6 @@ interface APIConfig {
   token: string;
   class: string;
 }
-
-// Templates, Testing, Performance and Tests tabs are hidden until scheduled:
-// they are simply not rendered.
-const TABS: { id: Tab; label: string }[] = [
-  { id: "dashboard", label: "Dashboard" },
-  { id: "instances", label: "Instances" },
-  { id: "activity", label: "Agent Activity" },
-  { id: "projects", label: "Projects" },
-  { id: "system", label: "System" },
-  { id: "wizard", label: "Wizard" },
-];
 
 const DETAIL_TABS: { id: DetailTab; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -69,7 +66,7 @@ function App() {
   const [message, setMessage] = useState("Locating the daemon...");
   const [detail, setDetail] = useState("");
   const [config, setConfig] = useState<APIConfig | null>(null);
-  const [tab, setTab] = useState<Tab>("dashboard");
+  const [view, setView] = useState<View>("overview");
   const [detailTab, setDetailTab] = useState<DetailTab>("overview");
   const [selectedInstanceId, setSelectedInstanceId] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -136,43 +133,117 @@ function App() {
     config?.token ?? null,
   );
 
+  const navigate = (id: NavId) => {
+    setView(id);
+    setSelectedInstanceId(null);
+    setDetailTab("overview");
+  };
+
+  const startCreate = () => {
+    setView("create");
+    setSelectedInstanceId(null);
+    setDetailTab("overview");
+  };
+
   const back = () => {
     setSelectedInstanceId(null);
     setDetailTab("overview");
-    setTab("instances");
+    setView("instances");
   };
 
+  const connection: { label: string; tone: BadgeTone } =
+    status === "ready"
+      ? { label: "Daemon connected", tone: "success" }
+      : status === "stale"
+        ? { label: "Daemon stale", tone: "warning" }
+        : status === "error"
+          ? { label: "Daemon unreachable", tone: "danger" }
+          : { label: "Connecting…", tone: "neutral" };
+
+  const activeNav: NavId = selectedInstanceId
+    ? "instances"
+    : view === "create"
+      ? "instances"
+      : view;
+  const navItem = NAV_ITEMS.find((item) => item.id === view);
+  const title =
+    selectedInstanceId ?? (view === "create" ? "Create instance" : (navItem?.label ?? "mctest"));
+
+  function renderPage(readyClient: Client) {
+    switch (view) {
+      case "overview":
+        return <Dashboard client={readyClient} stale={stale} refreshKey={resyncCount} />;
+      case "instances":
+        return (
+          <Instances
+            client={readyClient}
+            stale={stale}
+            refreshKey={resyncCount}
+            onSelect={setSelectedInstanceId}
+          />
+        );
+      case "projects":
+        return (
+          <Projects
+            client={readyClient}
+            credentialClass={credentialClass}
+            stale={stale}
+            refreshKey={resyncCount}
+          />
+        );
+      case "baselines":
+        return (
+          <EmptyState
+            icon={Layers}
+            title="Baselines"
+            description="Baseline management arrives in a later phase."
+          />
+        );
+      case "activity":
+        return <AgentActivity client={readyClient} stale={stale} refreshKey={resyncCount} />;
+      case "system":
+        return (
+          <System
+            client={readyClient}
+            credentialClass={credentialClass}
+            stale={stale}
+            refreshKey={resyncCount}
+          />
+        );
+      case "create":
+        return <CreateWizard client={readyClient} isAdmin={isAdmin} />;
+    }
+  }
+
   return (
-    <main
-      style={{
-        fontFamily: "Consolas, monospace",
-        background: "#06070f",
-        color: "#d7e0ff",
-        minHeight: "100vh",
-        padding: "2rem",
-      }}
+    <AppShell
+      sidebar={
+        <Sidebar
+          items={NAV_ITEMS}
+          activeId={activeNav}
+          onNavigate={navigate}
+          onCreateInstance={startCreate}
+          connection={connection}
+        />
+      }
+      topbar={
+        <Topbar
+          title={title}
+          back={selectedInstanceId ? { label: "Instances", onClick: back } : undefined}
+          actions={stale ? <StatusBadge state="stale" label="Stale daemon" /> : undefined}
+        />
+      }
     >
-      <h1 style={{ fontSize: "1.1rem", margin: 0 }}>mctest desktop</h1>
       {selectedInstanceId ? (
-        <section style={{ marginBottom: "1rem" }}>
-          <button onClick={back} style={{ background: "transparent", border: "1px solid #253052", color: "inherit", padding: "0.3rem 0.7rem", cursor: "pointer" }}>
-            ← Instances
-          </button>
-          <h2 style={{ margin: "1rem 0 0.5rem 0" }}>{selectedInstanceId}</h2>
-          <nav style={{ display: "flex", gap: "0.5rem", margin: "0.5rem 0 1rem" }}>
+        <section>
+          <nav className="tab-bar" aria-label="Instance sections">
             {DETAIL_TABS.map((t) => (
               <button
                 key={t.id}
+                type="button"
                 onClick={() => setDetailTab(t.id)}
                 aria-pressed={detailTab === t.id}
-                style={{
-                  background: detailTab === t.id ? "#253052" : "transparent",
-                  color: "inherit",
-                  border: "1px solid #253052",
-                  borderRadius: 4,
-                  padding: "0.3rem 0.7rem",
-                  cursor: "pointer",
-                }}
+                className={`tab${detailTab === t.id ? " is-active" : ""}`}
               >
                 {t.label}
               </button>
@@ -180,74 +251,17 @@ function App() {
           </nav>
           {detailPage(detailTab, client!, selectedInstanceId)}
         </section>
+      ) : status !== "ready" || !client ? (
+        <div data-testid="status" className="status-block">
+          <p>
+            [{status}] {message}
+          </p>
+          {detail && <p className="status-detail">{detail}</p>}
+        </div>
       ) : (
-        <>
-          <nav style={{ display: "flex", gap: "0.5rem", margin: "1rem 0" }}>
-            {TABS.map((t) => (
-              <button
-                key={t.id}
-                onClick={() => setTab(t.id)}
-                aria-pressed={tab === t.id}
-                style={{
-                  background: tab === t.id ? "#253052" : "transparent",
-                  color: "inherit",
-                  border: "1px solid #253052",
-                  borderRadius: 4,
-                  padding: "0.3rem 0.7rem",
-                  cursor: "pointer",
-                }}
-              >
-                {t.label}
-              </button>
-            ))}
-          </nav>
-          {status !== "ready" || !client ? (
-            <div data-testid="status">
-              <p>
-                [{status}] {message}
-              </p>
-              {detail && <p style={{ fontSize: "0.75rem", opacity: 0.6 }}>{detail}</p>}
-            </div>
-          ) : (
-            <>
-              {tab === "dashboard" && (
-                <Dashboard client={client} stale={stale} refreshKey={resyncCount} />
-              )}
-              {tab === "instances" && (
-                <Instances
-                  client={client}
-                  stale={stale}
-                  refreshKey={resyncCount}
-                  onSelect={setSelectedInstanceId}
-                />
-              )}
-              {tab === "activity" && (
-                <AgentActivity client={client} stale={stale} refreshKey={resyncCount} />
-              )}
-              {tab === "projects" && (
-                <Projects
-                  client={client}
-                  credentialClass={credentialClass}
-                  stale={stale}
-                  refreshKey={resyncCount}
-                />
-              )}
-              {tab === "system" && (
-                <System
-                  client={client}
-                  credentialClass={credentialClass}
-                  stale={stale}
-                  refreshKey={resyncCount}
-                />
-              )}
-              {tab === "wizard" && (
-                <CreateWizard client={client} isAdmin={isAdmin} />
-              )}
-            </>
-          )}
-        </>
+        renderPage(client)
       )}
-    </main>
+    </AppShell>
   );
 }
 
