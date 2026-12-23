@@ -252,6 +252,7 @@ func newAPIDaemon(t *testing.T) *testDaemon {
 	})
 	d.Tickets = ws.NewTicketIssuer()
 	d.Tickets.Clock = clock
+	a.OnStreamCancel = d.Tickets.CancelStreams
 	d.Events = ws.NewEventBus(st.DB())
 	d.Events.Clock = clock
 	d.S = &Server{

@@ -66,6 +66,10 @@ type TicketIssuer struct {
 
 	mu      sync.Mutex
 	byValue map[string]ticketEntry
+	// streams holds the cancel function of every live WS connection, keyed by
+	// the credential that opened it, so Revoke/Rotate can end them.
+	streams    map[string]map[uint64]context.CancelFunc
+	nextStream uint64
 }
 
 // NewTicketIssuer builds an issuer with the 60 s TTL and the real clock.
@@ -143,12 +147,69 @@ func (t *TicketIssuer) sweepLocked(now time.Time) {
 	}
 }
 
+// trackStream registers a live connection's cancel function under the
+// credential that opened it. The returned release removes the registration
+// when the connection ends.
+func (t *TicketIssuer) trackStream(credentialID string, cancel context.CancelFunc) (release func()) {
+	t.mu.Lock()
+	if t.streams == nil {
+		t.streams = map[string]map[uint64]context.CancelFunc{}
+	}
+	id := t.nextStream
+	t.nextStream++
+	if t.streams[credentialID] == nil {
+		t.streams[credentialID] = map[uint64]context.CancelFunc{}
+	}
+	t.streams[credentialID][id] = cancel
+	t.mu.Unlock()
+	return func() {
+		t.mu.Lock()
+		if m := t.streams[credentialID]; m != nil {
+			delete(m, id)
+			if len(m) == 0 {
+				delete(t.streams, credentialID)
+			}
+		}
+		t.mu.Unlock()
+	}
+}
+
+// CancelStreams terminates every live WS connection opened by a credential.
+// Revoke and Rotate call it so a revoked or rotated token stops receiving
+// console output and events immediately, not when its process exits.
+func (t *TicketIssuer) CancelStreams(credentialID string) {
+	t.mu.Lock()
+	cancels := t.streams[credentialID]
+	delete(t.streams, credentialID)
+	t.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
 // Conn is an accepted, ticket-authenticated WS connection. Ctx is canceled
-// when the peer goes away; writes should use it.
+// when the peer goes away or when the credential's streams are canceled by
+// Revoke/Rotate; writes should use it.
 type Conn struct {
 	*websocket.Conn
 	Principal auth.Principal
 	Ctx       context.Context
+
+	cancel  context.CancelFunc
+	release func()
+}
+
+// CloseNow drops the stream registration (so a revoked credential's map entry
+// does not leak) and closes the socket.
+func (c *Conn) CloseNow() {
+	if c.release != nil {
+		c.release()
+		c.release = nil
+	}
+	if c.cancel != nil {
+		c.cancel()
+	}
+	c.Conn.CloseNow()
 }
 
 // AcceptTicket upgrades the request and authenticates it with the first frame:
@@ -182,7 +243,14 @@ func AcceptTicket(w http.ResponseWriter, r *http.Request, issuer *TicketIssuer, 
 		c.Close(websocket.StatusPolicyViolation, "unauthorized")
 		return nil, err
 	}
-	return &Conn{Conn: c, Principal: p, Ctx: c.CloseRead(context.Background())}, nil
+	ctx, cancel := context.WithCancel(c.CloseRead(context.Background()))
+	return &Conn{
+		Conn:      c,
+		Principal: p,
+		Ctx:       ctx,
+		cancel:    cancel,
+		release:   issuer.trackStream(p.CredentialID, cancel),
+	}, nil
 }
 
 // WriteJSON sends v as one text frame.

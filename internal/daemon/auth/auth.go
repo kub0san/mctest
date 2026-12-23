@@ -38,6 +38,9 @@ type Authenticator struct {
 	// OnRevoke, when set, runs after a credential is revoked: derived
 	// credentials (hub tokens) are invalidated together with it.
 	OnRevoke func(credentialID string) error
+	// OnStreamCancel, when set, terminates live WebSocket streams opened by a
+	// credential that is being revoked or rotated.
+	OnStreamCancel func(credentialID string)
 	// AgentTTL, when > 0, expires credentials minted by MintAgent after it
 	// (config agent_credential_ttl_days).
 	AgentTTL time.Duration
@@ -321,6 +324,11 @@ func (a *Authenticator) Rotate(id string) (string, error) {
 }
 
 func (a *Authenticator) closeSessions(credentialID string) error {
+	// End live streams too: a closed session or a revoked/rotated credential
+	// must not keep receiving console output and events.
+	if a.OnStreamCancel != nil {
+		a.OnStreamCancel(credentialID)
+	}
 	_, err := a.db.Exec(`UPDATE sessions SET closed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 		WHERE credential_id = ? AND closed_at IS NULL`, credentialID)
 	return err

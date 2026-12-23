@@ -80,6 +80,50 @@ func TestWSTicketSingleUseExpiringScoped(t *testing.T) {
 	}
 }
 
+// TestRevokedCredentialEndsLiveStream: revoking a credential must terminate
+// its already-open WS streams, not only block new tickets.
+func TestRevokedCredentialEndsLiveStream(t *testing.T) {
+	d := newAPIDaemon(t)
+	agent := d.mintAgent(t, "a", false)
+	rr := d.request(t, http.MethodPost, "/api/v1/ws-ticket", agent, "", map[string]string{"scope": "events"})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("ws-ticket: %d %s", rr.Code, rr.Body)
+	}
+	var tk ws.Ticket
+	if err := json.Unmarshal(rr.Body.Bytes(), &tk); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, d.wsURLFor("events"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"auth","ticket":"`+tk.Value+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, msg, err := c.Read(ctx); err != nil || !strings.Contains(string(msg), `"ready"`) {
+		t.Fatalf("ready frame = %s, %v", msg, err)
+	}
+
+	if err := d.Auth.Revoke("agent-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The stream must end now, not when the read times out: a generous
+	// deadline plus an elapsed-time bound distinguishes the two.
+	readCtx, readCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer readCancel()
+	start := time.Now()
+	if _, _, err := c.Read(readCtx); err == nil {
+		t.Fatal("a revoked credential's stream must end")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("stream ended after %v (read timeout), not on revoke", elapsed)
+	}
+}
+
 func TestOriginPolicyPerRuntime(t *testing.T) {
 	cases := []struct {
 		origin string
