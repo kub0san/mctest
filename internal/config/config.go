@@ -132,6 +132,21 @@ func Default() Config {
 	}
 }
 
+// DataRoot resolves the data root shared by the CLI and the desktop app: an
+// explicit flag value, then MCTEST_DATA_ROOT, then %LOCALAPPDATA%\mctest.
+func DataRoot(flagValue string) (string, error) {
+	if flagValue != "" {
+		return flagValue, nil
+	}
+	if v := os.Getenv("MCTEST_DATA_ROOT"); v != "" {
+		return v, nil
+	}
+	if v := os.Getenv("LOCALAPPDATA"); v != "" {
+		return filepath.Join(v, "mctest"), nil
+	}
+	return "", fmt.Errorf("cannot determine the data root: pass --data-root or set MCTEST_DATA_ROOT")
+}
+
 // Validate rejects values the daemon cannot run with.
 func (c Config) Validate() error {
 	if c.DaemonPort < 1 || c.DaemonPort > 65535 {

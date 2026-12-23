@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"mctest/internal/config"
 )
 
 // fatalStartup reports a startup error where the user can actually see it.
@@ -21,7 +23,7 @@ func fatalStartup(err error) {
 // startupLogPath is the daemon data root's log directory, so desktop and
 // daemon errors sit together. Empty when the root cannot be resolved.
 func startupLogPath() string {
-	root, err := defaultDataRoot()
+	root, err := config.DataRoot("")
 	if err != nil {
 		return ""
 	}
