@@ -6,13 +6,18 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // fakeJDK lays out a JDK-like directory with a release file.
@@ -211,5 +216,138 @@ func TestInstallUsesVerifiedArchive(t *testing.T) {
 		if e.Name() != "downloads" { // the download cache dir is legitimate; a runtime dir is not
 			t.Fatalf("failed install left entries: %v", entries)
 		}
+	}
+}
+
+// adoptiumServer serves a JDK per API call: the i-th call points at
+// /jdk-<i>.zip so two installs never share a download-cache hit. onDownload
+// runs while a package download is in flight.
+func adoptiumServer(t *testing.T, zips [][]byte, onDownload func()) *httptest.Server {
+	t.Helper()
+	var calls int32
+	return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v3/assets/latest/25/hotspot"):
+			i := int(atomic.AddInt32(&calls, 1)) - 1
+			if i >= len(zips) {
+				i = len(zips) - 1
+			}
+			z := zips[i]
+			json.NewEncoder(w).Encode([]map[string]any{{
+				"binary": map[string]any{"package": map[string]any{
+					"link":     fmt.Sprintf("https://%s/jdk-%d.zip", r.Host, i),
+					"checksum": sha256Hex(z),
+					"name":     "OpenJDK25U-jdk_x64_windows_hotspot.zip",
+					"size":     len(z),
+				}},
+				"release_name": "jdk-25",
+			}})
+		case strings.HasPrefix(r.URL.Path, "/jdk-"):
+			var i int
+			fmt.Sscanf(strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/jdk-"), ".zip"), "%d", &i)
+			if i < 0 || i >= len(zips) {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if onDownload != nil {
+				onDownload()
+			}
+			w.Write(zips[i])
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+}
+
+// TestInstallAdoptiumKeepsOldRuntimeWhenSwapFails (#200): a failed rename of
+// the staged runtime into place must restore the previously working JDK.
+func TestInstallAdoptiumKeepsOldRuntimeWhenSwapFails(t *testing.T) {
+	zips := [][]byte{jdkZip(t, "25.0.5.1", "Eclipse Adoptium"), jdkZip(t, "25.0.6.1", "Eclipse Adoptium")}
+	ts := adoptiumServer(t, zips, nil)
+	defer ts.Close()
+
+	cache := filepath.Join(t.TempDir(), "java")
+	m := NewJavaMgr(nil, cache)
+	m.apiBase = ts.URL
+	m.Client = ts.Client()
+	m.DiskFree = func(string) (uint64, error) { return 1 << 40, nil }
+
+	first, err := m.InstallAdoptium(context.Background(), 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	failNext := true
+	m.Rename = func(oldpath, newpath string) error {
+		if failNext && newpath == first.Path {
+			failNext = false
+			return errors.New("simulated antivirus lock")
+		}
+		return os.Rename(oldpath, newpath)
+	}
+	if _, err := m.InstallAdoptium(context.Background(), 25); err == nil {
+		t.Fatal("a failed swap must be reported")
+	}
+
+	rt, ok := readJDK(first.Path)
+	if !ok {
+		t.Fatal("the old runtime is gone after a failed swap")
+	}
+	if rt.Version != "25.0.5.1" {
+		t.Fatalf("installed runtime = %s, want the old 25.0.5.1", rt.Version)
+	}
+	entries, err := os.ReadDir(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".old-") {
+			t.Fatalf("swap leftover not cleaned up: %s", e.Name())
+		}
+	}
+}
+
+// TestInstallAdoptiumSerializesConcurrentInstalls (#200): two installs of the
+// same major never download or swap at the same time.
+func TestInstallAdoptiumSerializesConcurrentInstalls(t *testing.T) {
+	zips := [][]byte{jdkZip(t, "25.0.5.1", "Eclipse Adoptium"), jdkZip(t, "25.0.6.1", "Eclipse Adoptium")}
+	var active, overlap int32
+	ts := adoptiumServer(t, zips, func() {
+		if atomic.AddInt32(&active, 1) > 1 {
+			atomic.StoreInt32(&overlap, 1)
+		}
+		time.Sleep(100 * time.Millisecond)
+		atomic.AddInt32(&active, -1)
+	})
+	defer ts.Close()
+
+	cache := filepath.Join(t.TempDir(), "java")
+	m := NewJavaMgr(nil, cache)
+	m.apiBase = ts.URL
+	m.Client = ts.Client()
+	m.DiskFree = func(string) (uint64, error) { return 1 << 40, nil }
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := m.InstallAdoptium(context.Background(), 25)
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if overlap != 0 {
+		t.Fatal("two installs ran concurrently: the install lock is not held")
 	}
 }
