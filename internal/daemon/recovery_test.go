@@ -884,6 +884,48 @@ func TestSalvagedInstanceGetsEndedSessionCleanup(t *testing.T) {
 	}
 }
 
+// A salvage whose port allocation fails must not commit the instance row: an
+// instance without ports is unusable, and the report must not call it salvaged.
+func TestSalvageRollsBackWhenPortAllocationFails(t *testing.T) {
+	h := newHarness(t)
+	// Fill every ephemeral slot so the mirror-only instance cannot get one.
+	for slot := 1; slot < 8; slot++ {
+		if _, err := h.st.DB().Exec(`INSERT INTO ports(instance_id, slot, game, devmcp, paperws) VALUES (?,?,?,?,?)`,
+			fmt.Sprintf("filler-%d", slot), slot, 25566+slot, 25374+slot, 25575+slot); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.st.RunBackupTimerOnce()
+
+	// Mirror written after the backup, without mirrored ports (GamePort 0).
+	id := "salvage-no-ports"
+	dir := filepath.Join(h.dir, "instances", id)
+	if err := instance.WriteMirror(dir, instance.Mirror{
+		ID: id, State: instance.STOPPED, Category: instance.Temporary, Owner: "user",
+		HeapMB: 1024, Dir: dir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.crash()
+	h.corruptDB()
+	res := h.restart()
+	if res.Mode != daemon.ModeRecovered {
+		t.Fatalf("mode = %q", res.Mode)
+	}
+	if h.instanceExists(id) {
+		t.Fatal("salvage committed an instance row without ports")
+	}
+	for _, s := range res.SalvagedInstances {
+		if s == id {
+			t.Fatalf("failed salvage reported as salvaged: %v", res.SalvagedInstances)
+		}
+	}
+	if !strings.Contains(strings.Join(res.Errors, "\n"), id) {
+		t.Fatalf("failed salvage not reported: %v", res.Errors)
+	}
+}
+
 func contains(list []string, want string) bool {
 	for _, s := range list {
 		if s == want {

@@ -582,7 +582,10 @@ func (r *Recovery) salvage(ctx context.Context, m instance.Mirror, dir string) {
 		_, err = r.ports.AllocateTx(ctx, tx, id)
 	}
 	if err != nil {
-		r.errf("salvage %s: ports: %v", id, err)
+		// An instance without ports can never start cleanly: roll the row back
+		// and report it as not salvaged instead of committing a half-fix.
+		r.errf("salvage %s: not salvaged: ports: %v", id, err)
+		return
 	}
 	if err := tx.Commit(); err != nil {
 		r.errf("salvage %s: commit: %v", id, err)
