@@ -398,6 +398,17 @@ func TestHTTPClientRejectsOversizedResponse(t *testing.T) {
 	}
 }
 
+// TestWaitTimeoutFitsProxyTimeout (#175): the daemon may hold a maximum wait
+// for waitTimeoutMax, so the proxy's own HTTP timeout must be comfortably
+// larger or the transport aborts the wait before the daemon answers.
+func TestWaitTimeoutFitsProxyTimeout(t *testing.T) {
+	got := NewHTTPClient("http://127.0.0.1:1", nil).httpClient().Timeout
+	maxWait := time.Duration(waitTimeoutMax) * time.Millisecond
+	if got < maxWait+5*time.Second {
+		t.Fatalf("proxy timeout = %s, want at least %s above the %s max wait", got, maxWait+5*time.Second, maxWait)
+	}
+}
+
 func TestNoAdminToolsExposed(t *testing.T) {
 	d := newTestDaemon(t)
 	p := startProxy(t, d, d.mintAgent(t, "tools", false), nil)
