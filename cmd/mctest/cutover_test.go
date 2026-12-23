@@ -73,7 +73,7 @@ type cutoverFakeBaselines struct {
 	profiles []baseline.CaptureProfile
 }
 
-func (f *cutoverFakeBaselines) CaptureExternalStopped(root string, p baseline.CaptureProfile) (baseline.BaselineID, error) {
+func (f *cutoverFakeBaselines) CaptureExternalStopped(ctx context.Context, root string, p baseline.CaptureProfile) (baseline.BaselineID, error) {
 	f.profiles = append(f.profiles, p)
 	if f.captured == nil {
 		f.captured = map[string]baseline.Baseline{}

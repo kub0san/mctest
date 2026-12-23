@@ -238,7 +238,7 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 	worldRels := relAll(serverRoot, worlds)
 	pluginRels := relAll(serverRoot, plugins)
 
-	c := &captureWriter{serverRoot: serverRoot, staging: staging}
+	c := &captureWriter{ctx: ctx, serverRoot: serverRoot, staging: staging}
 	// Capture the FULL server root so a restore never silently destroys
 	// files capture used to skip (eula.txt, whitelist.json, banned-players.json,
 	// top-level plugin files, logs, ...). session.lock is skipped by copyTree;
@@ -438,6 +438,7 @@ func (b *Baselines) DiscardStaging() error {
 // Staging copy
 
 type captureWriter struct {
+	ctx        context.Context
 	serverRoot string
 	staging    string
 }
@@ -459,6 +460,11 @@ func (c *captureWriter) copyTree(rel string) error {
 	}
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			return err
+		}
+		// The copy of a big server takes minutes: honor the caller's
+		// cancellation between entries.
+		if err := c.ctx.Err(); err != nil {
 			return err
 		}
 		if d.IsDir() {

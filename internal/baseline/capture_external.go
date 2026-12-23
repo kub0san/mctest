@@ -16,7 +16,7 @@ import (
 // folder during migration. It is migration-only: it needs no instance row and
 // never fabricates one. It refuses a folder whose server is still running (a
 // session lock or a listening server port) and verifies every copied hash.
-func (b *Baselines) CaptureExternalStopped(root string, profile CaptureProfile) (BaselineID, error) {
+func (b *Baselines) CaptureExternalStopped(ctx context.Context, root string, profile CaptureProfile) (BaselineID, error) {
 	serverRoot, err := fsutil.CanonicalPath(root)
 	if err != nil {
 		return "", err
@@ -32,7 +32,7 @@ func (b *Baselines) CaptureExternalStopped(root string, profile CaptureProfile) 
 	if profile.Owner == "" {
 		profile.Owner = "migration"
 	}
-	bl, err := b.capture(context.Background(), captureRequest{
+	bl, err := b.capture(ctx, captureRequest{
 		owner:      profile.Owner,
 		kind:       KindBaseline,
 		serverRoot: serverRoot,

@@ -38,7 +38,7 @@ type LifecycleOps interface {
 // BaselineService is the baseline subset the saga uses. The real
 // implementation is *baseline.Baselines.
 type BaselineService interface {
-	CaptureExternalStopped(root string, profile baseline.CaptureProfile) (baseline.BaselineID, error)
+	CaptureExternalStopped(ctx context.Context, root string, profile baseline.CaptureProfile) (baseline.BaselineID, error)
 	RestoreTo(ctx context.Context, baselineID, instanceID string) error
 	Get(ctx context.Context, id string) (baseline.Baseline, error)
 	List(ctx context.Context, owner string) ([]baseline.Baseline, error)
@@ -471,7 +471,7 @@ func (s *Saga) captureOld(ctx context.Context, r *sagaRow) error {
 		} else {
 			profile := s.cfg.Profile
 			profile.Owner = owner
-			id, err := s.cfg.Baselines.CaptureExternalStopped(r.OldRoot, profile)
+			id, err := s.cfg.Baselines.CaptureExternalStopped(ctx, r.OldRoot, profile)
 			if err != nil {
 				return err
 			}

@@ -389,7 +389,7 @@ func TestCaptureExternalStoppedNeverUsesInstanceID(t *testing.T) {
 		Allowed:   []Identity{{Name: "AgentView"}},
 		Usercache: usercacheFor("AgentView"),
 	}
-	id, err := b.CaptureExternalStopped(root, profile)
+	id, err := b.CaptureExternalStopped(context.Background(), root, profile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +422,7 @@ func TestCaptureExternalStoppedNeverUsesInstanceID(t *testing.T) {
 
 	// A live session lock refuses the capture.
 	writeFixtureFile(t, filepath.Join(root, "world", "session.lock"), "locked")
-	if _, err := b.CaptureExternalStopped(root, profile); err == nil {
+	if _, err := b.CaptureExternalStopped(context.Background(), root, profile); err == nil {
 		t.Fatal("session.lock must refuse the capture")
 	}
 	os.Remove(filepath.Join(root, "world", "session.lock"))
@@ -433,10 +433,39 @@ func TestCaptureExternalStoppedNeverUsesInstanceID(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	if _, err := b.CaptureExternalStopped(root, profile); err == nil {
+	if _, err := b.CaptureExternalStopped(context.Background(), root, profile); err == nil {
 		t.Fatal("a listening server port must refuse the capture")
 	}
 	if n := countRows(t, db, `SELECT COUNT(*) FROM baselines`); n != 1 {
 		t.Fatalf("baselines=%d, refused captures must not register", n)
+	}
+}
+
+// TestCaptureExternalStoppedHonorsContext: the external capture runs on the
+// caller's context, so a canceled migration aborts the copy instead of waiting
+// for the whole server folder.
+func TestCaptureExternalStoppedHonorsContext(t *testing.T) {
+	b, _ := newBaselineStore(t)
+	root := t.TempDir()
+	port := freePort(t)
+	writeFixtureFile(t, filepath.Join(root, "server.properties"), "level-name=world\nserver-port="+strconv.Itoa(port)+"\n")
+	writeFixtureFile(t, filepath.Join(root, "world", "level.dat"), "world")
+	writeFixtureFile(t, filepath.Join(root, "world", "region", "r.0.0.mca"), "region")
+	writeFixtureFile(t, filepath.Join(root, "plugins", "Foo", "data.yml"), "data")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	copied := 0
+	copyFileHook = func(string, string) error {
+		copied++
+		if copied == 1 {
+			cancel()
+		}
+		return nil
+	}
+	defer func() { copyFileHook = nil }()
+
+	if _, err := b.CaptureExternalStopped(ctx, root, CaptureProfile{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
