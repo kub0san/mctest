@@ -41,6 +41,13 @@ func (a *ArtifactRefs) Add(tx *sql.Tx, sha256, refType, refID string) error {
 	return err
 }
 
+// Remove releases the references a refType/refID names. Each pair names at most
+// one artifact, so once its rows are gone GC may prune the artifact.
+func (a *ArtifactRefs) Remove(tx *sql.Tx, refType, refID string) error {
+	_, err := tx.Exec(`DELETE FROM artifact_refs WHERE ref_type = ? AND ref_id = ?`, refType, refID)
+	return err
+}
+
 func (a *ArtifactRefs) now() time.Time {
 	if a.Now != nil {
 		return a.Now()

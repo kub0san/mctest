@@ -234,23 +234,33 @@ func TestDeployReplacesSamePluginAtomically(t *testing.T) {
 	if jars := pluginJars(t, plugins); len(jars) != 1 {
 		t.Fatalf("plugins = %v, want exactly one jar (same plugin replaced, never duplicated)", jars)
 	}
+	// A verified deploy ends the rollback window: the .bak and its artifact
+	// ref are released.
 	bak := filepath.Join(plugins, pluginJars(t, plugins)[0]+".bak")
-	if _, err := os.Stat(bak); err != nil {
-		t.Fatalf("previous jar not kept as .bak: %v", err)
-	}
-	bakSHA, err := fileSHA256(bak)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bakSHA != sha1 {
-		t.Fatalf(".bak sha = %s, want the previous jar %s", bakSHA, sha1)
+	if _, err := os.Stat(bak); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf(".bak survived a verified deploy: %v", err)
 	}
 	var refs int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM artifact_refs WHERE sha256=? AND ref_type='plugin_bak'`, sha1).Scan(&refs); err != nil {
 		t.Fatal(err)
 	}
-	if refs != 1 {
-		t.Fatalf("artifact_refs rows for the .bak = %d, want 1", refs)
+	if refs != 0 {
+		t.Fatalf("artifact_refs rows for the .bak = %d, want 0", refs)
+	}
+	// With the ref released, GC can prune the superseded jar from the cache.
+	cache := filepath.Join(t.TempDir(), "cache")
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, sha1), []byte("cached previous jar"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pruned, err := (&baseline.ArtifactRefs{DB: db, CacheDir: cache}).GC(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pruned) != 1 || pruned[0] != sha1 {
+		t.Fatalf("GC pruned %v, want [%s] (the .bak ref still pins it)", pruned, sha1)
 	}
 }
 
