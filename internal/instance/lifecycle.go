@@ -1164,6 +1164,9 @@ func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Ope
 		return l.failStarting(ctx, inst.ID, op, err, startedAt)
 	}
 	l.procs[inst.ID] = proc
+	if out, ok := proc.(processOutput); ok {
+		drainProcess(out, consoleLogPathFor(inst))
+	}
 
 	// P1.5 has no readiness probe; a successful launch is treated as READY.
 	if err := l.transitionLocked(ctx, inst.ID, STARTING, EvReadinessOK); err != nil {
@@ -1196,6 +1199,13 @@ func (l *Lifecycle) watchProcessStart(instanceID string, proc Process, op Operat
 	ctx := context.Background()
 	inst, err := loadInstance(ctx, l.db, instanceID)
 	if err != nil {
+		return
+	}
+	switch inst.State {
+	case STARTING, READY:
+	default:
+		// STOPPING is left to the stop path, which owns the handle: reaping it
+		// here would turn a failed stop into a false success.
 		return
 	}
 	delete(l.procs, instanceID)

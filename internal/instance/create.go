@@ -416,11 +416,21 @@ type processOutput interface {
 	Stderr() io.ReadCloser
 }
 
+// consoleLogPathFor is the mctest-owned capture of the raw process streams.
+// It must not be latest.log: the server writes that file itself, and two
+// unsynchronized writers corrupt lines (readiness can then miss "Done (").
+func consoleLogPathFor(inst Instance) string {
+	return filepath.Join(inst.WorkingDir(""), "logs", "mctest-console.log")
+}
+
 // drainProcess copies the process streams into the instance log so a server
 // cannot block on a full pipe while the daemon only reads the log file. Both
 // streams are drained in the background so launch() is not blocked waiting for
 // the process to exit; the log file stays open until both drains finish.
 func drainProcess(proc processOutput, logPath string) {
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		return
+	}
 	out, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return
@@ -578,7 +588,7 @@ func (p *Provisioner) launch(ctx context.Context, inst Instance, op Operation, r
 	l.procs[inst.ID] = proc
 	l.mu.Unlock()
 	if out, ok := proc.(processOutput); ok {
-		drainProcess(out, logPathFor(inst))
+		drainProcess(out, consoleLogPathFor(inst))
 	}
 
 	cfg := p.cfg.Readiness

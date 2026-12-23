@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -733,6 +734,73 @@ func (p *gatedProcess) WaitExit(timeout time.Duration) error {
 }
 func (*gatedProcess) KillJob() error { return nil }
 func (*gatedProcess) Close()         {}
+
+// drainGateProcess is a live process with pipe-backed stdio, so tests can
+// prove a launch path drains the raw streams into the mctest console log (#148).
+type drainGateProcess struct {
+	gatedProcess
+	outR, errR io.ReadCloser
+}
+
+func (p *drainGateProcess) Stdout() io.ReadCloser { return p.outR }
+func (p *drainGateProcess) Stderr() io.ReadCloser { return p.errR }
+
+// TestStartDrainsProcessOutput: startForOperation (the start and restart launch
+// path) must drain stdout/stderr so a full pipe cannot deadlock the server, and
+// must keep them out of the server-owned latest.log (#148).
+func TestStartDrainsProcessOutput(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "inst-1", STOPPED, Temporary, "user", Immediate, dir)
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		outW.Close()
+		t.Fatal(err)
+	}
+	proc := &drainGateProcess{gatedProcess: gatedProcess{done: make(chan struct{})}, outR: outR, errR: errR}
+	t.Cleanup(proc.exit)
+	l := testLifecycle(t, db, LifecycleConfig{
+		StartProcess: func(context.Context, Instance) (Process, error) { return proc, nil },
+	})
+	ctx := internalCtx()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ports.AllocateTx(ctx, tx, "inst-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Start(ctx, "inst-1"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	fmt.Fprintln(outW, "drained console line")
+	_ = outW.Close()
+	_ = errW.Close()
+
+	console := filepath.Join(dir, "server", "logs", "mctest-console.log")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, rerr := os.ReadFile(console); rerr == nil && strings.Contains(string(b), "drained console line") {
+			if _, serr := os.Stat(filepath.Join(dir, "server", "logs", "latest.log")); !os.IsNotExist(serr) {
+				t.Fatalf("drain wrote the server-owned latest.log: %v", serr)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	b, _ := os.ReadFile(console)
+	t.Fatalf("console log = %q, want the drained line", b)
+}
 
 // TestReadyProcessExitMarksFailed: a READY server that crashes must not stay
 // READY; the wait goroutine is the production driver of EvCrash.
