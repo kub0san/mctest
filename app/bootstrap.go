@@ -86,18 +86,6 @@ func isFile(p string) bool {
 	return err == nil && !st.IsDir()
 }
 
-// defaultDataRoot is the CLI's resolution without a flag: MCTEST_DATA_ROOT,
-// then %LOCALAPPDATA%\mctest.
-func defaultDataRoot() (string, error) {
-	if v := os.Getenv("MCTEST_DATA_ROOT"); v != "" {
-		return v, nil
-	}
-	if v := os.Getenv("LOCALAPPDATA"); v != "" {
-		return filepath.Join(v, "mctest"), nil
-	}
-	return "", fmt.Errorf("cannot determine the data root: set MCTEST_DATA_ROOT")
-}
-
 // Bootstrapper owns daemon discovery, first-run start and the UI credential.
 // Zero values are sensible defaults; tests replace the seams.
 type Bootstrapper struct {

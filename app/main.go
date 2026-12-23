@@ -78,7 +78,7 @@ func (d *DaemonService) APIConfig() (*APIConfigResult, error) {
 }
 
 func main() {
-	dataRoot, err := defaultDataRoot()
+	dataRoot, err := config.DataRoot("")
 	if err != nil {
 		fatalStartup(err)
 	}
