@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ApiError, type Client } from "../api/client";
-import type { Baseline, Instance } from "../api/types";
+import type { Baseline, Instance, Operation } from "../api/types";
 import { Baselines } from "./Baselines";
 
 function instance(over: Partial<Instance> = {}): Instance {
@@ -54,18 +54,33 @@ function baseline(over: Partial<Baseline> = {}): Baseline {
   };
 }
 
+function operation(over: Partial<Operation> = {}): Operation {
+  return {
+    ID: "op-restore",
+    Kind: "baseline_restore",
+    InstanceID: "i-1",
+    State: "succeeded",
+    Progress: 100,
+    Error: null,
+    TerminalIntent: "",
+    ...over,
+  };
+}
+
 function setup(init: { baselines?: Baseline[]; instances?: Instance[] } = {}) {
   const list = vi.fn(async () => init.baselines ?? [baseline()]);
   const get = vi.fn(async (id: string) => baseline({ id }));
-  const restore = vi.fn(async () => ({ ok: true }));
+  const restore = vi.fn(async () => operation());
+  const poll = vi.fn(async (id: string) => operation({ ID: id }));
   const listInstances = vi.fn(
     async () => init.instances ?? [instance(), instance({ ID: "i-2", State: "READY" })],
   );
   const client = {
     baselines: { list, get, restore },
     instances: { list: listInstances },
+    operations: { poll },
   } as unknown as Client;
-  return { client, list, get, restore, listInstances };
+  return { client, list, get, restore, poll, listInstances };
 }
 
 describe("Baselines", () => {
@@ -133,7 +148,45 @@ describe("Baselines", () => {
     fireEvent.click(screen.getByRole("button", { name: "Restore" }));
 
     await waitFor(() => expect(m.restore).toHaveBeenCalledWith("bl-1", { instance_id: "i-1" }));
+    expect(m.poll).toHaveBeenCalledWith("op-restore");
     expect(await screen.findByText(/restored to i-1/)).toBeTruthy();
+  });
+
+  it("waits for the restore operation to reach a terminal state before claiming success", async () => {
+    const m = setup();
+    let finish!: (op: Operation) => void;
+    m.poll.mockImplementationOnce(
+      () => new Promise<Operation>((resolve) => (finish = resolve)),
+    );
+    render(<Baselines client={m.client} />);
+
+    fireEvent.click(await screen.findByTestId("baseline-row"));
+    fireEvent.click(await screen.findByRole("button", { name: "Restore baseline" }));
+    fireEvent.click(screen.getByRole("button", { name: "Restore" }));
+
+    await waitFor(() => expect(m.poll).toHaveBeenCalledWith("op-restore"));
+    expect(screen.queryByText(/restored to i-1/)).toBeNull();
+
+    await act(async () => finish(operation()));
+    expect(await screen.findByText(/restored to i-1/)).toBeTruthy();
+  });
+
+  it("reports a failed restore operation instead of claiming success", async () => {
+    const m = setup();
+    m.poll.mockResolvedValueOnce(
+      operation({
+        State: "failed",
+        Error: { Code: "RESTORE_FAILED", Message: "disk full", Retryable: false, Diagnostics: "" },
+      }),
+    );
+    render(<Baselines client={m.client} />);
+
+    fireEvent.click(await screen.findByTestId("baseline-row"));
+    fireEvent.click(await screen.findByRole("button", { name: "Restore baseline" }));
+    fireEvent.click(screen.getByRole("button", { name: "Restore" }));
+
+    expect(await screen.findByText(/RESTORE_FAILED: disk full/)).toBeTruthy();
+    expect(screen.queryByText(/restored to i-1/)).toBeNull();
   });
 
   it("does not restore when the confirmation is cancelled", async () => {

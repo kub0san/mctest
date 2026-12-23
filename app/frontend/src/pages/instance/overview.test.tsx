@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ApiError, type Client } from "../../api/client";
-import type { Baseline, Instance, Operation } from "../../api/types";
+import type { Instance, Operation } from "../../api/types";
 import { Overview } from "./Overview";
 
 function instance(over: Partial<Instance> = {}): Instance {
@@ -39,19 +39,6 @@ function operation(over: Partial<Operation> = {}): Operation {
   };
 }
 
-function baseline(): Baseline {
-  return {
-    id: "bl-1",
-    kind: "snapshot",
-    state: "READY",
-    instance_id: "i-1",
-    owner: "agent:alice",
-    dir: "C:\\data\\baselines\\bl-1",
-    manifest: {},
-    created_at: "2026-12-24T10:00:00Z",
-  };
-}
-
 function setup(over: Partial<Instance> = {}) {
   const get = vi.fn(async () => instance(over));
   const javaList = vi.fn(async () => ({
@@ -61,14 +48,16 @@ function setup(over: Partial<Instance> = {}) {
   }));
   const snapshot = vi.fn(async () => operation());
   const reset = vi.fn(async () => operation({ Kind: "reset" }));
-  const create = vi.fn(async () => baseline());
+  const create = vi.fn(async () => operation({ ID: "op-baseline", Kind: "baseline_capture" }));
+  const poll = vi.fn(async (id: string) => operation({ ID: id }));
   const client = {
     instances: { get },
     java: { list: javaList },
     snapshots: { snapshot, reset },
     baselines: { create },
+    operations: { poll },
   } as unknown as Client;
-  return { client, get, snapshot, reset, create };
+  return { client, get, snapshot, reset, create, poll };
 }
 
 describe("instance Overview", () => {
@@ -93,7 +82,24 @@ describe("instance Overview", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Capture snapshot" }));
 
     await waitFor(() => expect(m.snapshot).toHaveBeenCalledWith("i-1", "snapshot"));
+    expect(m.poll).toHaveBeenCalledWith("op-1");
     expect(await screen.findByText(/Snapshot succeeded/)).toBeTruthy();
+  });
+
+  it("reports a failed snapshot operation instead of claiming success", async () => {
+    const m = setup();
+    m.poll.mockResolvedValueOnce(
+      operation({
+        State: "failed",
+        Error: { Code: "SNAPSHOT_FAILED", Message: "world busy", Retryable: false, Diagnostics: "" },
+      }),
+    );
+    render(<Overview client={m.client} instanceId="i-1" />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Capture snapshot" }));
+
+    expect(await screen.findByText(/Snapshot failed: SNAPSHOT_FAILED: world busy/)).toBeTruthy();
+    expect(screen.queryByText(/Snapshot succeeded/)).toBeNull();
   });
 
   it("gates a world reset behind the danger confirmation", async () => {
@@ -109,6 +115,8 @@ describe("instance Overview", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reset world now" }));
 
     await waitFor(() => expect(m.reset).toHaveBeenCalledWith("i-1", { mode: "world" }));
+    // Reset stays a direct call: it returns its summary, not an operation.
+    expect(m.poll).not.toHaveBeenCalled();
   });
 
   it("does not reset when the confirmation is cancelled", async () => {

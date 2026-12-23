@@ -5,8 +5,8 @@
 // a refused action keeps the daemon's code (INVALID_STATE included) visible.
 
 import { useEffect, useState } from "react";
-import { ApiError, type Client } from "../../api/client";
-import type { Instance, JavaList } from "../../api/types";
+import { ApiError, operationError, type Client } from "../../api/client";
+import type { Instance, JavaList, Operation } from "../../api/types";
 import { Button } from "../../components/ui/Button";
 import { ConfirmDialog } from "../../components/ui/ConfirmDialog";
 import { Field } from "../../components/ui/Field";
@@ -58,12 +58,32 @@ export function Overview({ client, instanceId }: OverviewProps) {
     };
   }, [client, instanceId, attempt]);
 
-  // runDirect reports the daemon's own answer: snapshot/reset/baseline are
-  // synchronous routes that return their result, not an operation to poll.
+  // runDirect reports the daemon's own answer for a synchronous route.
   const runDirect = async (label: string, call: () => Promise<unknown>) => {
     setBusy(label);
     try {
       await call();
+      notify(`${label} succeeded.`, "success");
+      setAttempt((n) => n + 1);
+    } catch (err: unknown) {
+      notify(`${label} failed: ${errorText(err)}`, "danger");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // runOperation waits for a detached operation: the 202 reply is only the
+  // start, so success (and the refresh) waits for a terminal poll.
+  const runOperation = async (label: string, call: () => Promise<Operation>) => {
+    setBusy(label);
+    try {
+      const op = await call();
+      const done = await client.operations.poll(op.ID);
+      const failure = operationError(done);
+      if (failure) {
+        notify(`${label} failed: ${failure}`, "danger");
+        return;
+      }
       notify(`${label} succeeded.`, "success");
       setAttempt((n) => n + 1);
     } catch (err: unknown) {
@@ -126,13 +146,14 @@ export function Overview({ client, instanceId }: OverviewProps) {
               <Panel title="Snapshot">
                 <p>
                   Captures the stopped instance's world, config and plugin data as a sanitized
-                  snapshot. The daemon answers with the captured baseline.
+                  snapshot. The daemon starts a detached operation and this page waits for it
+                  to finish.
                 </p>
                 <Button
                   disabled={!stopped || busy !== null}
                   loading={busy === "Snapshot"}
                   onClick={() =>
-                    void runDirect("Snapshot", () =>
+                    void runOperation("Snapshot", () =>
                       client.snapshots.snapshot(instanceId, "snapshot"),
                     )
                   }
@@ -191,7 +212,7 @@ export function Overview({ client, instanceId }: OverviewProps) {
                   disabled={!stopped || busy !== null}
                   loading={busy === "Baseline"}
                   onClick={() =>
-                    void runDirect("Baseline", () =>
+                    void runOperation("Baseline", () =>
                       client.baselines.create({ instance_id: instanceId, kind: baselineKind }),
                     )
                   }

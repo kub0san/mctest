@@ -336,11 +336,6 @@ export interface Baseline {
   created_at: string;
 }
 
-/** RestoreReply is POST /baselines/{id}/restore's body (api/baselines.go). */
-export interface RestoreReply {
-  ok: boolean;
-}
-
 /** HubStatus is GET /hub and POST /hub/ensure's body (api/hub.go). */
 export interface HubStatus {
   port: number;

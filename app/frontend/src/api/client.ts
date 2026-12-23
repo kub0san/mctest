@@ -107,6 +107,12 @@ export function isTerminalOperation(op: T.Operation): boolean {
   return op.State === "succeeded" || op.State === "failed";
 }
 
+/** operationError is a failed operation's daemon code and message, else null. */
+export function operationError(op: T.Operation): string | null {
+  if (op.State !== "failed") return null;
+  return op.Error ? `${op.Error.Code}: ${op.Error.Message}` : `operation ${op.ID} failed`;
+}
+
 /**
  * createClient builds the typed client for the daemon at baseURL.
  * token is the ui.token bearer; it is sent on every route except /health.
@@ -225,7 +231,7 @@ export function createClient(baseURL: string, token: string) {
 
     snapshots: {
       snapshot: (id: string, kind: string) =>
-        request<T.Baseline>("POST", `/instances/${enc(id)}/snapshot`, {
+        request<T.Operation>("POST", `/instances/${enc(id)}/snapshot`, {
           body: { kind } satisfies T.SnapshotRequest,
         }),
       reset: (id: string, req: T.ResetRequest) =>
@@ -251,10 +257,10 @@ export function createClient(baseURL: string, token: string) {
       /** The daemon currently ignores the instance query; pages filter rows. */
       list: (instanceId?: string) =>
         request<T.Baseline[]>("GET", "/baselines", { query: { instance: instanceId } }),
-      create: (req: T.BaselineRequest) => request<T.Baseline>("POST", "/baselines", { body: req }),
+      create: (req: T.BaselineRequest) => request<T.Operation>("POST", "/baselines", { body: req }),
       get: (id: string) => request<T.Baseline>("GET", `/baselines/${enc(id)}`),
       restore: (id: string, req: T.RestoreRequest) =>
-        request<T.RestoreReply>("POST", `/baselines/${enc(id)}/restore`, { body: req }),
+        request<T.Operation>("POST", `/baselines/${enc(id)}/restore`, { body: req }),
     },
 
     projects: {

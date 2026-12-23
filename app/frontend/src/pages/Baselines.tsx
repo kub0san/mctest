@@ -6,7 +6,7 @@
 
 import { useEffect, useState } from "react";
 import { Layers } from "lucide-react";
-import { ApiError, type Client } from "../api/client";
+import { ApiError, operationError, type Client } from "../api/client";
 import type { Baseline, Instance } from "../api/types";
 import { Button } from "../components/ui/Button";
 import { ConfirmDialog } from "../components/ui/ConfirmDialog";
@@ -158,7 +158,14 @@ export function Baselines({ client, stale, refreshKey = 0 }: BaselinesProps) {
     setPending(null);
     setRestore({ busy: true, message: null, error: null });
     try {
-      await client.baselines.restore(row.id, { instance_id: target });
+      // The 202 is only the start: report the outcome of the terminal poll.
+      const op = await client.baselines.restore(row.id, { instance_id: target });
+      const done = await client.operations.poll(op.ID);
+      const failure = operationError(done);
+      if (failure) {
+        setRestore({ busy: false, message: null, error: failure });
+        return;
+      }
       setRestore({ busy: false, message: `Baseline ${row.id} restored to ${target}.`, error: null });
       setAttempt((n) => n + 1);
     } catch (err: unknown) {
