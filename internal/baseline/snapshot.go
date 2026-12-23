@@ -238,7 +238,7 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 	worldRels := relAll(serverRoot, worlds)
 	pluginRels := relAll(serverRoot, plugins)
 
-	c := &captureWriter{serverRoot: serverRoot, staging: staging}
+	c := &captureWriter{ctx: ctx, serverRoot: serverRoot, staging: staging}
 	// Capture the FULL server root so a restore never silently destroys
 	// files capture used to skip (eula.txt, whitelist.json, banned-players.json,
 	// top-level plugin files, logs, ...). session.lock is skipped by copyTree;
@@ -438,6 +438,7 @@ func (b *Baselines) DiscardStaging() error {
 // Staging copy
 
 type captureWriter struct {
+	ctx        context.Context
 	serverRoot string
 	staging    string
 }
@@ -461,11 +462,19 @@ func (c *captureWriter) copyTree(rel string) error {
 		if err != nil {
 			return err
 		}
+		// The copy of a big server takes minutes: honor the caller's
+		// cancellation between entries.
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
+		// A link or reparse point (symlink, Windows junction, special file) is
+		// never traversed nor copied, and a restore swaps the whole tree: it
+		// would destroy content that was never captured. Fail closed instead.
+		if d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+			return auth.Coded("INVALID_REQUEST", "capture refused: %s is a link or reparse point; its content cannot be captured", path)
+		}
 		if d.IsDir() {
 			return nil
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			return nil // a link is never traversed nor copied
 		}
 		if d.Name() == "session.lock" {
 			return nil

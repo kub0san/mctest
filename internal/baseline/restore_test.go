@@ -535,6 +535,79 @@ func TestRestoreKeepsTargetIdentity(t *testing.T) {
 	}
 }
 
+// TestRestoreAfterSwapOutcomes (#170): a baseline without config/ (an external
+// capture of an old server) restores and gets its bridge secrets written, and a
+// post-swap failure that cannot be rolled back is reported as RESTORE_PARTIAL
+// (the target was already replaced), not as a plain failure.
+func TestRestoreAfterSwapOutcomes(t *testing.T) {
+	setup := func(t *testing.T, srcFiles map[string]string) restoreEnv {
+		t.Helper()
+		b, db := newBaselineStore(t)
+		srcRoot := filepath.Join(t.TempDir(), "instances", "i1")
+		srcServer := filepath.Join(srcRoot, "server")
+		for rel, content := range srcFiles {
+			writeFixtureFile(t, filepath.Join(srcServer, filepath.FromSlash(rel)), content)
+		}
+		seedInstance(t, db, "i1", instance.STOPPED, "user", srcRoot)
+		bl, err := b.CaptureStopped(context.Background(), "i1", KindSnapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		instRoot := filepath.Join(t.TempDir(), "instances", "i2")
+		target := filepath.Join(instRoot, "server")
+		writeFixtureFile(t, filepath.Join(target, "old-world", "level.dat"), "prior target data")
+		seedInstance(t, db, "i2", instance.STOPPED, "user", instRoot)
+		seedPorts(t, db, "i2", 1, 25567, 25375, 25576)
+		cache := filepath.Join(t.TempDir(), "cache")
+		b.CacheDir = cache
+		for _, j := range bl.Manifest.Jars {
+			data, err := os.ReadFile(filepath.Join(srcServer, filepath.FromSlash(j.Path)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFixtureFile(t, filepath.Join(cache, j.SHA256), string(data))
+		}
+		return restoreEnv{b: b, db: db, bl: bl, target: target, cache: cache}
+	}
+
+	t.Run("missing config dir is created", func(t *testing.T) {
+		e := setup(t, map[string]string{
+			"world/level.dat": "baseline world",
+			"server.jar":      "fake server jar",
+		})
+		if err := e.restore(t); err != nil {
+			t.Fatalf("restore: %v", err)
+		}
+		data, err := os.ReadFile(filepath.Join(e.target, "config", "mctest.yml"))
+		if err != nil {
+			t.Fatalf("bridge secrets not written: %v", err)
+		}
+		if !strings.Contains(string(data), "instance: i2\n") {
+			t.Fatalf("mctest.yml not re-keyed to the target: %q", data)
+		}
+	})
+
+	t.Run("post-swap failure is RESTORE_PARTIAL", func(t *testing.T) {
+		// config is a regular file, so the bridge-secret rewrite fails only
+		// after the swap.
+		e := setup(t, map[string]string{
+			"config":          "not a directory",
+			"world/level.dat": "baseline world",
+			"server.jar":      "fake server jar",
+		})
+		err := e.restore(t)
+		if auth.CodeOf(err) != "RESTORE_PARTIAL" {
+			t.Fatalf("err = %v, want RESTORE_PARTIAL", err)
+		}
+		if _, err := os.Stat(filepath.Join(e.target, "world", "level.dat")); err != nil {
+			t.Fatalf("target was not swapped in: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(e.target, "old-world")); err == nil {
+			t.Fatal("prior target still in place: the swap should have happened")
+		}
+	})
+}
+
 // treeHashMap is treeHash as a path->sha map, useful for excluding files whose
 // content is intentionally regenerated on restore (config/mctest.yml).
 func treeHashMap(t *testing.T, root string) map[string]string {
