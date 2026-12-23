@@ -87,6 +87,9 @@ func newCLIDaemon(t *testing.T) *cliDaemon {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Fake processes: never let a real host port (a leftover server on 25567)
+	// decide whether a start succeeds.
+	ports.SetBindCheckForTest(func(int) error { return nil })
 	lc := instance.NewLifecycle(st.DB(), ports, instance.LifecycleConfig{
 		MaxConcurrentInstances: 10,
 		RAMBudgetMB:            64 * 1024,

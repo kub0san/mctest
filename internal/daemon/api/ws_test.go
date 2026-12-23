@@ -86,7 +86,8 @@ func TestWSTicketSingleUseExpiringScoped(t *testing.T) {
 func TestRevokedCredentialEndsLiveStream(t *testing.T) {
 	d := newAPIDaemon(t)
 	agent := d.mintAgent(t, "a", false)
-	rr := d.request(t, http.MethodPost, "/api/v1/ws-ticket", agent, "", map[string]string{"scope": "events"})
+	sess := d.openSession(t, agent)
+	rr := d.request(t, http.MethodPost, "/api/v1/ws-ticket", agent, sess, map[string]string{"scope": "events"})
 	if rr.Code != http.StatusOK {
 		t.Fatalf("ws-ticket: %d %s", rr.Code, rr.Body)
 	}

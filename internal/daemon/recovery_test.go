@@ -101,6 +101,14 @@ func newHarness(t *testing.T) *harness {
 
 func (h *harness) dbPath() string { return filepath.Join(h.dir, "db.sqlite") }
 
+// bindCheck models foreign listeners for the injected BindTest.
+func (h *harness) bindCheck(port int) error {
+	if h.heldPorts[port] {
+		return fmt.Errorf("port %d held by a foreign listener", port)
+	}
+	return nil
+}
+
 func (h *harness) newRecovery() *daemon.Recovery {
 	h.t.Helper()
 	rec, err := daemon.NewRecovery(daemon.RecoveryConfig{
@@ -122,12 +130,7 @@ func (h *harness) newRecovery() *daemon.Recovery {
 		CleanupConfig: instance.CleanupConfig{
 			Players: func(id string) (int, error) { return h.players[id], nil },
 		},
-		BindTest: func(port int) error {
-			if h.heldPorts[port] {
-				return fmt.Errorf("port %d held by a foreign listener", port)
-			}
-			return nil
-		},
+		BindTest: h.bindCheck,
 	})
 	if err != nil {
 		h.t.Fatalf("NewRecovery: %v", err)
@@ -157,6 +160,10 @@ func (h *harness) restart() daemon.RecoveryResult {
 	h.st = h.rec.Store()
 	h.lc = h.rec.Lifecycle()
 	h.sm = h.rec.Sessions()
+	// The lifecycle's OccupyStart must see the same fake bind as recovery, or
+	// a real listener on a pool port (a leftover server on 25567) decides
+	// whether a fake-process start succeeds.
+	h.rec.Ports().SetBindCheckForTest(h.bindCheck)
 	return res
 }
 

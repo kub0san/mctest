@@ -53,6 +53,11 @@ func NewPorts(size int) (*PortManager, error) {
 // Size is the total slot count (including slot 0).
 func (pm *PortManager) Size() int { return pm.size }
 
+// SetBindCheckForTest replaces the advisory availability check; production
+// code never sets it. Tests in other packages inject a no-op or a fake so
+// fake-process lifecycles never depend on real host ports.
+func (pm *PortManager) SetBindCheckForTest(f func(int) error) { pm.bind = f }
+
 // AllocateTx reserves the lowest free slot for instanceID inside the caller's
 // transaction. Idempotent: an existing reservation is returned as-is. Unique
 // constraints on every port column make concurrent duplicates impossible.
