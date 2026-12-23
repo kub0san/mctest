@@ -7,7 +7,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
 	"path/filepath"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -81,11 +80,11 @@ func (d *DaemonService) APIConfig() (*APIConfigResult, error) {
 func main() {
 	dataRoot, err := defaultDataRoot()
 	if err != nil {
-		log.Fatal(err)
+		fatalStartup(err)
 	}
 	cfg, err := config.Load(filepath.Join(dataRoot, "config.toml"))
 	if err != nil {
-		log.Fatal(err)
+		fatalStartup(err)
 	}
 	boot := &Bootstrapper{
 		DataRoot:        dataRoot,
@@ -135,6 +134,6 @@ func main() {
 	setupTray(app, win)
 
 	if err := app.Run(); err != nil {
-		log.Fatal(err)
+		fatalStartup(err)
 	}
 }
