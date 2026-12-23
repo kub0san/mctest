@@ -519,19 +519,45 @@ func daemonStart(args []string, stdout io.Writer) error {
 		return err
 	}
 	pid := cmd.Process.Pid
+	// Track the daemon before waiting: a failure after this point must never
+	// leave a running daemon that `daemon stop` cannot find.
 	if err := writePIDFile(root, pid); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		return err
 	}
 	_ = cmd.Process.Release()
-	deadline := time.Now().Add(15 * time.Second)
+	return awaitDaemonHealth(base, pid, root, stdout, daemonStartHealthBudget, daemonUp, processAlive)
+}
+
+// daemonStartHealthBudget bounds waiting for a detached daemon to answer
+// health. A cold start runs recovery over the whole data root first, which can
+// take far longer than the old fixed 15 s on a large root.
+const daemonStartHealthBudget = 60 * time.Second
+
+// daemonStartPoll is the health retry cadence while starting.
+const daemonStartPoll = 100 * time.Millisecond
+
+// awaitDaemonHealth waits for base to answer health, bounded by budget. It is
+// status-aware: an exited process fails immediately (and its pid file is
+// dropped), while a process still alive at the deadline is reported as
+// started-but-not-healthy instead of a failure that would spawn a duplicate.
+func awaitDaemonHealth(base string, pid int, root string, stdout io.Writer, budget time.Duration,
+	up func(string) bool, alive func(int) bool) error {
+	deadline := time.Now().Add(budget)
 	for time.Now().Before(deadline) {
-		if daemonUp(base) {
+		if up(base) {
 			fmt.Fprintf(stdout, "daemon started (pid %d)\n", pid)
 			return nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		if !alive(pid) {
+			_ = os.Remove(pidFilePath(root))
+			return fmt.Errorf("daemon exited before becoming healthy at %s; see %s", base, filepath.Join(root, "logs", "daemon.log"))
+		}
+		time.Sleep(daemonStartPoll)
 	}
-	return fmt.Errorf("daemon did not become healthy at %s", base)
+	fmt.Fprintf(stdout, "daemon started (pid %d) but not yet healthy at %s\n", pid, base)
+	return nil
 }
 
 // processAlive checks a pid without assuming it is our child.

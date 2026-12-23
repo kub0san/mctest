@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +15,46 @@ import (
 	"mctest/internal/config"
 	"mctest/internal/store"
 )
+
+// TestAwaitDaemonHealth: the start wait is status-aware - an exited child is a
+// failure that drops its pid file, a live-but-slow child is reported as
+// started, and a healthy one succeeds.
+func TestAwaitDaemonHealth(t *testing.T) {
+	root := t.TempDir()
+	pidFile := pidFilePath(root)
+	if err := os.WriteFile(pidFile, []byte("123 456"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	never := func(string) bool { return false }
+
+	// The child exited: fail now and remove the stale pid file.
+	err := awaitDaemonHealth("http://127.0.0.1:1", 123, root, &out, time.Minute, never, func(int) bool { return false })
+	if err == nil || !strings.Contains(err.Error(), "exited") {
+		t.Fatalf("exited child = %v, want an error naming the exit", err)
+	}
+	if _, statErr := os.Stat(pidFile); !os.IsNotExist(statErr) {
+		t.Fatalf("pid file still present after an exited child: %v", statErr)
+	}
+
+	// Alive but not healthy at the deadline: a tracked daemon, not a failure.
+	out.Reset()
+	if err := awaitDaemonHealth("http://127.0.0.1:1", 123, root, &out, 0, never, func(int) bool { return true }); err != nil {
+		t.Fatalf("slow child = %v, want nil (started but not healthy)", err)
+	}
+	if !strings.Contains(out.String(), "not yet healthy") {
+		t.Fatalf("output = %q, want the started-but-not-healthy note", out.String())
+	}
+
+	// Healthy: the normal success path.
+	out.Reset()
+	if err := awaitDaemonHealth("http://127.0.0.1:1", 123, root, &out, time.Minute, func(string) bool { return true }, func(int) bool { return true }); err != nil {
+		t.Fatalf("healthy child = %v", err)
+	}
+	if !strings.Contains(out.String(), "daemon started (pid 123)") {
+		t.Fatalf("output = %q, want the started line", out.String())
+	}
+}
 
 // TestStartupRecoversBaselineDirs proves the daemon startup helper repairs a
 // killed restore (the aside dir may hold the only good copy) before discarding
