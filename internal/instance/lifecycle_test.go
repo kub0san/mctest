@@ -203,6 +203,11 @@ func TestDestroyStopFailureDoesNotDelete(t *testing.T) {
 	}
 }
 
+// TestRestartStopFailureDoesNotStartSecondProcess: a Restart whose stop fails
+// reports the failure on the operation, never starts a second process and
+// keeps the tracked handle. The process must be alive before the restart, or
+// the watcher could mark the instance FAILED first and Restart would refuse it
+// up front instead of reaching the failing stop.
 func TestRestartStopFailureDoesNotStartSecondProcess(t *testing.T) {
 	db, root := newTestDB(t)
 	dir := filepath.Join(root, "instances", "inst-1")
@@ -211,18 +216,14 @@ func TestRestartStopFailureDoesNotStartSecondProcess(t *testing.T) {
 	}
 	seedInstance(t, db, "inst-1", STOPPED, Temporary, "user", Immediate, dir)
 
+	proc := &trackedProcess{done: make(chan struct{})}
+	t.Cleanup(proc.exit)
 	starts := 0
-	var first Process
 	cfg := LifecycleConfig{
 		StartProcess: func(context.Context, Instance) (Process, error) {
 			starts++
-			p := &fakeProcess{}
-			if first == nil {
-				first = p
-			}
-			return p, nil
+			return proc, nil
 		},
-		StopProcess: func(context.Context, Process, time.Duration) error { return nil },
 	}
 	l := testLifecycle(t, db, cfg)
 	ctx := internalCtx()
@@ -236,8 +237,11 @@ func TestRestartStopFailureDoesNotStartSecondProcess(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Start(ctx, "inst-1"); err != nil {
-		t.Fatalf("start: %v", err)
+	if op, err := l.Start(ctx, "inst-1"); err != nil || op.State != OpSucceeded {
+		t.Fatalf("start: op=%+v err=%v", op, err)
+	}
+	if got := instanceState(t, db, "inst-1"); got != READY {
+		t.Fatalf("state before restart = %s, want READY", got)
 	}
 
 	l.cfg.StopProcess = func(context.Context, Process, time.Duration) error {
@@ -247,14 +251,48 @@ func TestRestartStopFailureDoesNotStartSecondProcess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Restart must report the failure on the operation: %v", err)
 	}
-	if op.State != OpFailed {
-		t.Fatalf("restart after failed stop = %+v, want failed", op)
+	if op.State != OpFailed || op.Error == nil {
+		t.Fatalf("restart after failed stop = %+v, want failed operation with a report", op)
 	}
 	if starts != 1 {
 		t.Fatalf("restart started %d processes, want no second start", starts)
 	}
-	if l.procs["inst-1"] != first {
+	if l.procs["inst-1"] != proc {
 		t.Fatal("restart overwrote the tracked process handle")
+	}
+}
+
+// TestRestartRefusesFailedWithTrackedHandle documents the split: FAILED is
+// recovered with Start (which retries the tracked stop) or Destroy, never with
+// Restart. Restart must refuse it up front and leave the handle untouched
+// (#162).
+func TestRestartRefusesFailedWithTrackedHandle(t *testing.T) {
+	db, root := newTestDB(t)
+	dir := filepath.Join(root, "instances", "inst-1")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, "inst-1", FAILED, Temporary, "user", Immediate, dir)
+
+	proc := &trackedProcess{done: make(chan struct{})}
+	t.Cleanup(proc.exit)
+	starts := 0
+	l := testLifecycle(t, db, LifecycleConfig{
+		StartProcess: func(context.Context, Instance) (Process, error) {
+			starts++
+			return proc, nil
+		},
+	})
+	l.procs["inst-1"] = proc
+
+	if _, err := l.Restart(internalCtx(), "inst-1"); auth.CodeOf(err) != "INVALID_STATE" {
+		t.Fatalf("Restart(FAILED) error = %v, want INVALID_STATE", err)
+	}
+	if starts != 0 {
+		t.Fatalf("refused restart started %d processes", starts)
+	}
+	if l.procs["inst-1"] != proc {
+		t.Fatal("refused restart dropped the tracked handle")
 	}
 }
 
@@ -329,8 +367,13 @@ func TestStopFailureSurfacesError(t *testing.T) {
 	}
 	seedInstance(t, db, "inst-1", STOPPED, Temporary, "user", Immediate, dir)
 
-	cfg := LifecycleConfig{}
-	fakeHooks(&cfg)
+	// A live process keeps the instance READY: an immediately-exiting fake
+	// would race the watcher into FAILED and Stop would be refused instead.
+	proc := &trackedProcess{done: make(chan struct{})}
+	t.Cleanup(proc.exit)
+	cfg := LifecycleConfig{
+		StartProcess: func(context.Context, Instance) (Process, error) { return proc, nil },
+	}
 	l := testLifecycle(t, db, cfg)
 	ctx := internalCtx()
 	tx, err := db.BeginTx(ctx, nil)
@@ -343,8 +386,8 @@ func TestStopFailureSurfacesError(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Start(ctx, "inst-1"); err != nil {
-		t.Fatalf("start: %v", err)
+	if op, err := l.Start(ctx, "inst-1"); err != nil || op.State != OpSucceeded {
+		t.Fatalf("start: op=%+v err=%v", op, err)
 	}
 
 	stopErr := errors.New("console stop failed")
