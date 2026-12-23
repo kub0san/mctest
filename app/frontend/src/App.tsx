@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Layers } from "lucide-react";
 import { DaemonService } from "../bindings/mctest/app";
 import { createClient, type Client } from "./api/client";
-import { Dashboard } from "./pages/Dashboard";
+import { OverviewPage } from "./pages/Overview";
 import { Instances } from "./pages/Instances";
 import { AgentActivity } from "./pages/AgentActivity";
 import { Projects } from "./pages/Projects";
@@ -19,6 +19,8 @@ import { NAV_ITEMS, type NavId } from "./app/navigation";
 import { AppShell } from "./components/layout/AppShell";
 import { Sidebar } from "./components/layout/Sidebar";
 import { Topbar } from "./components/layout/Topbar";
+import { ShellGates } from "./components/ShellGates";
+import { ConfirmDialog } from "./components/ui/ConfirmDialog";
 import { EmptyState } from "./components/ui/EmptyState";
 import { StatusBadge, type BadgeTone } from "./components/ui/StatusBadge";
 
@@ -70,6 +72,8 @@ function App() {
   const [detailTab, setDetailTab] = useState<DetailTab>("overview");
   const [selectedInstanceId, setSelectedInstanceId] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  // Non-null while the stale-daemon prompt is open; holds the daemon's message.
+  const [stalePrompt, setStalePrompt] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -89,17 +93,7 @@ function App() {
         if (text.includes("STALE_DAEMON")) {
           setStatus("stale");
           // Blocking prompt: never talk to a stale daemon silently.
-          if (window.confirm(`${text}\n\nRestart the daemon now?`)) {
-            try {
-              await DaemonService.RestartDaemon();
-              setAttempt((n) => n + 1);
-              return;
-            } catch (restartErr) {
-              setStatus("error");
-              setMessage(restartErr instanceof Error ? restartErr.message : String(restartErr));
-              return;
-            }
-          }
+          setStalePrompt(text);
           setMessage("Blocked: the running daemon is stale. Restart it to continue.");
           return;
         }
@@ -151,6 +145,17 @@ function App() {
     setView("instances");
   };
 
+  const restartDaemon = async () => {
+    setStalePrompt(null);
+    try {
+      await DaemonService.RestartDaemon();
+      setAttempt((n) => n + 1);
+    } catch (err) {
+      setStatus("error");
+      setMessage(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const connection: { label: string; tone: BadgeTone } =
     status === "ready"
       ? { label: "Daemon connected", tone: "success" }
@@ -172,7 +177,14 @@ function App() {
   function renderPage(readyClient: Client) {
     switch (view) {
       case "overview":
-        return <Dashboard client={readyClient} stale={stale} refreshKey={resyncCount} />;
+        return (
+          <OverviewPage
+            client={readyClient}
+            stale={stale}
+            refreshKey={resyncCount}
+            onSelect={setSelectedInstanceId}
+          />
+        );
       case "instances":
         return (
           <Instances
@@ -180,6 +192,7 @@ function App() {
             stale={stale}
             refreshKey={resyncCount}
             onSelect={setSelectedInstanceId}
+            onCreate={startCreate}
           />
         );
       case "projects":
@@ -234,6 +247,15 @@ function App() {
         />
       }
     >
+      {client && <ShellGates client={client} isAdmin={isAdmin} />}
+      <ConfirmDialog
+        open={stalePrompt !== null}
+        title="Restart the stale daemon?"
+        description={stalePrompt ?? ""}
+        confirmLabel="Restart daemon"
+        onConfirm={() => void restartDaemon()}
+        onCancel={() => setStalePrompt(null)}
+      />
       {selectedInstanceId ? (
         <section>
           <nav className="tab-bar" aria-label="Instance sections">

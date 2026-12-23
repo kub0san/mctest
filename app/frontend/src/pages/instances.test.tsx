@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
-import { ApiError, type Client } from "../api/client";
-import type { Instance } from "../api/types";
+import { ApiError, type Client, type PollOptions } from "../api/client";
+import type { Instance, Operation } from "../api/types";
 import { useEventStream } from "../ui/events";
 import { Instances } from "./Instances";
 
@@ -35,13 +35,38 @@ function clientWith(list: () => Promise<Instance[]>): Client {
   return { instances: { list: vi.fn(list) } } as unknown as Client;
 }
 
+function operation(over: Partial<Operation> = {}): Operation {
+  return {
+    ID: "op-1",
+    Kind: "start",
+    InstanceID: "i-1",
+    State: "queued",
+    Progress: 0,
+    Error: null,
+    TerminalIntent: "",
+    ...over,
+  };
+}
+
+function lifecycleClient(
+  list: () => Promise<Instance[]>,
+  starter: () => Promise<Operation>,
+  poll: (id: string, opts?: PollOptions) => Promise<Operation>,
+): Client {
+  return {
+    instances: { list: vi.fn(list) },
+    lifecycle: { start: vi.fn(starter), stop: vi.fn(starter), restart: vi.fn(starter) },
+    operations: { poll: vi.fn(poll) },
+  } as unknown as Client;
+}
+
 describe("Instances", () => {
   afterEach(cleanup);
 
-  it("renders an instance card with state, owner, ports, heap and uptime", async () => {
+  it("renders an instance row with state, owner, ports, heap and uptime", async () => {
     render(<Instances client={clientWith(async () => [instance()])} />);
 
-    expect((await screen.findByTestId("instance-state")).textContent).toBe("READY");
+    expect((await screen.findByTestId("instance-state")).textContent).toBe("Ready");
     expect(screen.getByText("agent:alice")).toBeTruthy();
     expect(screen.getByTestId("instance-ports").textContent).toContain("25565");
     expect(screen.getByTestId("instance-ports").textContent).toContain("25575");
@@ -94,7 +119,69 @@ describe("Instances", () => {
     fireEvent.change(screen.getByLabelText(/filter by state/i), { target: { value: "STOPPED" } });
 
     const states = screen.getAllByTestId("instance-state").map((el) => el.textContent);
-    expect(states).toEqual(["STOPPED"]);
+    expect(states).toEqual(["Stopped"]);
+  });
+
+  it("searches by instance id or owner", async () => {
+    render(
+      <Instances
+        client={clientWith(async () => [
+          instance({ ID: "i-1", Owner: "agent:alice" }),
+          instance({ ID: "i-2", Owner: "agent:bob" }),
+        ])}
+      />,
+    );
+    await screen.findAllByTestId("instance-card");
+
+    fireEvent.change(screen.getByLabelText(/search instances/i), { target: { value: "bob" } });
+    expect(screen.getAllByTestId("instance-card")).toHaveLength(1);
+    expect(screen.getByText("i-2")).toBeTruthy();
+  });
+
+  it("runs a lifecycle action through the operation poller and refetches the list", async () => {
+    const list = vi.fn(async () => [instance({ State: "STOPPED" })]);
+    const startOp = vi.fn(async () => operation());
+    const poll = vi.fn(async (_id: string, opts?: PollOptions) => {
+      opts?.onProgress?.(operation({ State: "running", Progress: 40 }));
+      return operation({ State: "succeeded", Progress: 100 });
+    });
+    render(<Instances client={lifecycleClient(list, startOp, poll)} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Start" }));
+
+    await waitFor(() => expect(startOp).toHaveBeenCalledTimes(1));
+    expect(poll).toHaveBeenCalledWith(
+      "op-1",
+      expect.objectContaining({ onProgress: expect.any(Function) }),
+    );
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    const run = await screen.findByTestId("operation-run");
+    expect(run.textContent).toContain("succeeded");
+    expect(run.textContent).toContain("100%");
+  });
+
+  it("surfaces a failed lifecycle operation and still refetches", async () => {
+    const list = vi.fn(async () => [instance({ State: "READY" })]);
+    const stopOp = vi.fn(async () => operation({ Kind: "stop" }));
+    const poll = vi.fn(async () =>
+      operation({
+        Kind: "stop",
+        State: "failed",
+        Progress: 60,
+        Error: {
+          Code: "INVALID_STATE",
+          Message: "cannot stop",
+          Retryable: false,
+          Diagnostics: "",
+        },
+      }),
+    );
+    render(<Instances client={lifecycleClient(list, stopOp, poll)} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Stop" }));
+
+    expect((await screen.findByText(/INVALID_STATE/)).textContent).toContain("cannot stop");
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
   });
 });
 

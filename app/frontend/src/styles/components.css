@@ -674,3 +674,42 @@
   color: var(--text-faint) !important;
   overflow-wrap: anywhere;
 }
+
+/* ----- Overview + Instances (A2) ------------------------------------------ */
+
+.page-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.metric-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+}
+
+.toolbar .field {
+  min-width: 200px;
+}
+
+.row-actions {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.table tr.is-clickable {
+  cursor: pointer;
+}
+
+.table tr.is-clickable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
