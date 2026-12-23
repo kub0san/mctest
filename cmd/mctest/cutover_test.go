@@ -124,11 +124,14 @@ func (f *cutoverFakeConfigs) Verify(ctx context.Context, c migration.CutoverConf
 	return nil
 }
 
-type cutoverFakeSmoke struct{ calls int }
+type cutoverFakeSmoke struct {
+	calls int
+	err   error
+}
 
 func (f *cutoverFakeSmoke) Smoke(ctx context.Context, inst instance.Instance) error {
 	f.calls++
-	return nil
+	return f.err
 }
 
 type cutoverFakeBridge struct {
@@ -310,8 +313,35 @@ func TestCutoverDryRunCLI(t *testing.T) {
 	if !strings.Contains(e.out.String(), "rehearsal") {
 		t.Fatalf("output does not describe itself as a rehearsal:\n%s", e.out.String())
 	}
+	if !strings.Contains(e.out.String(), "S2-S9 run for real") {
+		t.Fatalf("output does not say which steps run for real:\n%s", e.out.String())
+	}
 	if state := e.sagaState(t); state != "rolled_back" {
 		t.Fatalf("saga state = %s, want rolled_back after the rehearsal", state)
+	}
+}
+
+// TestDryRunFailureParksForManualRollback: a failed rehearsal step after the
+// commit point is not rolled back automatically, so the output must say the
+// rollback is manual instead of implying the rehearsal was already reversed.
+func TestDryRunFailureParksForManualRollback(t *testing.T) {
+	e := newCutoverTestEnv(t)
+	e.old.running = false
+	e.env.wiring.oldServer = &dryOldServer{inner: e.old, out: e.out}
+	e.setPersistedGates(t, "i-new", true)
+	e.smoke.err = errors.New("smoke failed")
+	if err := e.run(t, cutoverOptions{dryRun: true, instanceID: "i-new"}); err == nil {
+		t.Fatal("want the failed rehearsal step to surface an error")
+	}
+	out := e.out.String()
+	if !strings.Contains(out, "did not reach its rollback") || !strings.Contains(out, "--rollback") {
+		t.Fatalf("output does not say the rollback is manual:\n%s", out)
+	}
+	if strings.Contains(out, "dry run rolled back") {
+		t.Fatalf("output claims the rehearsal was rolled back:\n%s", out)
+	}
+	if state := e.sagaState(t); state != "awaiting_decision" {
+		t.Fatalf("saga state = %s, want awaiting_decision", state)
 	}
 }
 
