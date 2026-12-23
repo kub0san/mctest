@@ -333,13 +333,17 @@ func (b *Bootstrapper) stopDaemon(ctx context.Context, exe string) error {
 	if b.StopDaemon != nil {
 		return b.StopDaemon(ctx, exe, b.DataRoot)
 	}
-	return runDaemonCommand(ctx, exe, b.DataRoot, "stop")
+	// --graceful-only: a restart must never hard-kill the daemon (its Job
+	// Objects take running Minecraft servers with them). If the graceful stop
+	// is impossible the error is surfaced instead.
+	return runDaemonCommand(ctx, exe, b.DataRoot, "stop", "--graceful-only")
 }
 
 // runDaemonCommand shells out to the daemon CLI; the daemon start itself
 // detaches, so this process only waits for its exit.
-func runDaemonCommand(ctx context.Context, exe, dataRoot, sub string) error {
-	cmd := exec.CommandContext(ctx, exe, "daemon", sub, "--data-root", dataRoot)
+func runDaemonCommand(ctx context.Context, exe, dataRoot, sub string, extra ...string) error {
+	args := append([]string{"daemon", sub, "--data-root", dataRoot}, extra...)
+	cmd := exec.CommandContext(ctx, exe, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("mctest daemon %s failed: %w: %s", sub, err, strings.TrimSpace(string(out)))
