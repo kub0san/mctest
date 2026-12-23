@@ -228,6 +228,24 @@ func (s *Subscription) deliver(ev Event) bool {
 	}
 }
 
+// drainAvailable moves every buffered live event from sub into pending
+// without blocking, and reports whether the subscription is still open.
+// Draining during replay keeps the bounded buffer from filling and dropping
+// the subscription while replay is written out.
+func drainAvailable(sub *Subscription, pending []Event) ([]Event, bool) {
+	for {
+		select {
+		case ev, open := <-sub.C:
+			if !open {
+				return pending, false
+			}
+			pending = append(pending, ev)
+		default:
+			return pending, true
+		}
+	}
+}
+
 // CloseReason is the WS close reason for a subscription error.
 func CloseReason(err error) string {
 	if errors.Is(err, ErrResyncRequired) {
@@ -295,6 +313,12 @@ func (h *EventsHandler) Serve(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 
+	// pending holds live events drained while replay is written out, so the
+	// bounded subscription buffer cannot overflow (and drop the subscription)
+	// because of a long replay. subOpen tracks whether sub.C is still open.
+	var pending []Event
+	subOpen := true
+
 	if raw := r.URL.Query().Get("cursor"); raw != "" {
 		cursor, ok := ParseCursor(raw)
 		if !ok {
@@ -311,9 +335,13 @@ func (h *EventsHandler) Serve(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			} else {
+				pending, subOpen = drainAvailable(sub, pending)
 				for _, ev := range events {
 					if !send(ev) {
 						return
+					}
+					if subOpen {
+						pending, subOpen = drainAvailable(sub, pending)
 					}
 				}
 			}
@@ -322,6 +350,17 @@ func (h *EventsHandler) Serve(w http.ResponseWriter, r *http.Request) {
 
 	if WriteJSON(ctx, conn.Conn, map[string]string{"type": "ready"}) != nil {
 		return
+	}
+	// Flush what arrived during replay, still draining between writes for the
+	// same reason. A closed subscription is reported by the live loop below.
+	for len(pending) > 0 {
+		if !send(pending[0]) {
+			return
+		}
+		pending = pending[1:]
+		if subOpen {
+			pending, subOpen = drainAvailable(sub, pending)
+		}
 	}
 	for {
 		select {

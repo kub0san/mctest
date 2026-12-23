@@ -253,13 +253,50 @@ func AcceptTicket(w http.ResponseWriter, r *http.Request, issuer *TicketIssuer, 
 	}, nil
 }
 
-// WriteJSON sends v as one text frame.
+// WriteJSON sends v as one text frame. The write is bounded by its own
+// deadline (per write, not per connection), so a peer that stops reading
+// cannot block the handler forever while a long-lived stream keeps flowing.
 func WriteJSON(ctx context.Context, c *websocket.Conn, v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
 	return c.Write(ctx, websocket.MessageText, b)
+}
+
+// writeTimeout bounds a single WS write.
+const writeTimeout = 10 * time.Second
+
+// DefaultStreamLimit caps concurrent WS streams in the daemon: each costs a
+// goroutine, a ticket and (console) a file handle.
+const DefaultStreamLimit = 64
+
+// StreamLimit caps concurrent WS streams. A nil limit is unbounded (tests).
+type StreamLimit chan struct{}
+
+// NewStreamLimit builds a limit of n concurrent streams.
+func NewStreamLimit(n int) StreamLimit { return make(StreamLimit, n) }
+
+// Acquire takes a slot without blocking; false means the cap is reached.
+func (l StreamLimit) Acquire() bool {
+	if l == nil {
+		return true
+	}
+	select {
+	case l <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// Release returns a slot taken by Acquire.
+func (l StreamLimit) Release() {
+	if l != nil {
+		<-l
+	}
 }
 
 // TicketHandler serves POST /ws-ticket over authenticated HTTP. It authorizes

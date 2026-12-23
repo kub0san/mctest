@@ -66,3 +66,40 @@ func TestEventsStreamOwnerScoped(t *testing.T) {
 		t.Fatalf("admin replay = %d events, want 2", len(all))
 	}
 }
+
+// TestDrainDuringReplayPreventsResync: while replay is written out, live
+// events must be drained into a local slice. With a tiny buffer, not draining
+// would drop the subscription (ErrResyncRequired) on the second round.
+func TestDrainDuringReplayPreventsResync(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	b := NewEventBus(st.DB())
+	b.Buffer = 2
+	sub := b.Subscribe("")
+	defer b.Unsubscribe(sub)
+
+	var pending []Event
+	for round := 0; round < 3; round++ {
+		// Two live events arrive while one replayed event is written.
+		for i := 0; i < 2; i++ {
+			if _, err := b.Publish(Event{Type: "state"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var open bool
+		pending, open = drainAvailable(sub, pending)
+		if !open {
+			t.Fatalf("round %d: subscription closed", round)
+		}
+		if err := sub.Err(); err != nil {
+			t.Fatalf("round %d: subscription dropped during replay: %v", round, err)
+		}
+	}
+	if len(pending) != 6 {
+		t.Fatalf("drained %d events, want 6", len(pending))
+	}
+}
