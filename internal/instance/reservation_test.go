@@ -3,6 +3,7 @@ package instance
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -140,6 +141,45 @@ func TestReserveCreateTxEnforcesDiskAndSlots(t *testing.T) {
 	}
 	if n := countRows(t, s.DB(), `SELECT COUNT(*) FROM instances WHERE state <> 'DELETED'`); n != 1 {
 		t.Fatalf("active instances = %d, want 1", n)
+	}
+}
+
+// TestReserveCreateTxCountsDataRootFootprint: with a data root, cached jars and
+// other managed data count against the same budget as reservations, so a
+// create is refused once they fill it.
+func TestReserveCreateTxCountsDataRootFootprint(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	dataRoot := t.TempDir()
+	cache := filepath.Join(dataRoot, "cache")
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const cached = 2 << 20
+	if err := os.WriteFile(filepath.Join(cache, "paper.jar"), make([]byte, cached), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Room for one estimate, but not for the estimate plus the cached jar.
+	l := testLifecycle(t, s.DB(), LifecycleConfig{
+		RAMBudgetMB:            8192,
+		MaxConcurrentInstances: 8,
+		DiskBudgetBytes:        DiskEstimatePerInstanceBytes + (1 << 20),
+		PortPoolSize:           8,
+		DataRoot:               dataRoot,
+	})
+
+	tx, err := s.DB().BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	_, err = l.ReserveCreateTx(context.Background(), tx, CreateRequest{HeapMB: 1024, Autostart: false, Category: Temporary}, adminPrincipal())
+	if auth.CodeOf(err) != "QUOTA_EXCEEDED" {
+		t.Fatalf("reserve with a full cache = %v, want QUOTA_EXCEEDED", err)
 	}
 }
 
