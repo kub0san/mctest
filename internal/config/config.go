@@ -224,6 +224,20 @@ func (c Config) Validate() error {
 	if err := checkDirs(c.ProjectRegistry, "project_registry"); err != nil {
 		return err
 	}
+	// A project's id is its directory base name and lookup matches it
+	// case-insensitively, so two paths sharing a base name would silently
+	// resolve to the first one: building or deploying the wrong project.
+	seenIDs := map[string]string{}
+	for _, dir := range c.ProjectRegistry {
+		clean := filepath.Clean(dir)
+		id := filepath.Base(clean)
+		for prevID, prev := range seenIDs {
+			if strings.EqualFold(prevID, id) {
+				return fmt.Errorf("project_registry entries %q and %q share the project id %q", prev, clean, id)
+			}
+		}
+		seenIDs[id] = clean
+	}
 	if err := checkDirs(c.ApprovedRoots, "approved_roots"); err != nil {
 		return err
 	}

@@ -155,6 +155,26 @@ func TestValidateDirectories(t *testing.T) {
 	}
 }
 
+// Two registered directories with the same base name would both answer to
+// the same project id, so validation must reject them instead of letting
+// lookup pick one silently.
+func TestValidateProjectIDCollision(t *testing.T) {
+	a := filepath.Join(t.TempDir(), "core")
+	b := filepath.Join(t.TempDir(), "core")
+	for _, dir := range []string{a, b} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := Default()
+	c.ProjectRegistry = []string{a, b}
+	c.ApprovedRoots = []string{t.TempDir()}
+	err := c.Validate()
+	if err == nil || !strings.Contains(err.Error(), "core") {
+		t.Fatalf("Validate accepted two project dirs sharing the id \"core\": %v", err)
+	}
+}
+
 func TestValidateMaxConcurrentBuilds(t *testing.T) {
 	c := Default()
 	c.ProjectRegistry = []string{t.TempDir()}
