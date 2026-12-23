@@ -47,7 +47,7 @@ func runMigrate(args []string, stdout io.Writer) error {
 	qcartCount := fs.String("qcart-player-count", "", "console player-count line (gates)")
 	qcartJoin := fs.String("qcart-join-log", "", "join log line (gates)")
 	confirm := fs.Bool("confirm", false, "confirm the irreversible deletion of the old server folder (delete-old, cutover)")
-	dryRun := fs.Bool("dry-run", false, "cutover: run the non-destructive steps and stop before deletion")
+	dryRun := fs.Bool("dry-run", false, "cutover: rehearse S2-S9 for real against the live server and bridge, roll them back after, and skip the S1 stop and S10 deletion")
 	resume := fs.Bool("resume", false, "cutover: continue the persisted saga")
 	rollback := fs.Bool("rollback", false, "cutover: reverse a cutover that has not deleted the old folder")
 	decide := fs.String("decide", "", "cutover: resolve the pending step (forward|rollback)")

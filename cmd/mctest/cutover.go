@@ -92,7 +92,7 @@ func runCutover(ctx context.Context, env cutoverEnv, opts cutoverOptions) error 
 	}
 
 	if opts.dryRun {
-		fmt.Fprintln(env.stdout, "cutover plan (rehearsal): S2-S9 run for real against the live server and bridge, then the whole rehearsal is rolled back; S1 is skipped and only S10 deletion is skipped:")
+		fmt.Fprintln(env.stdout, "cutover plan (rehearsal): S2-S9 run for real against the live server and bridge, then the whole rehearsal is rolled back when it completes; S1 (stop old) and S10 (delete) are skipped:")
 		for _, p := range cutoverPlan {
 			note := ""
 			switch p.Step {
@@ -218,6 +218,10 @@ func runCutover(ctx context.Context, env cutoverEnv, opts cutoverOptions) error 
 		return nil
 	}
 	if err != nil {
+		var nd *migration.NeedsDecisionError
+		if opts.dryRun && errors.As(err, &nd) {
+			fmt.Fprintln(env.stdout, "the rehearsal did not reach its rollback: its state is persisted; run mctest migrate cutover --rollback to reverse it")
+		}
 		reportCutoverFailure(ctx, s, env.stdout, err)
 	}
 	return err
