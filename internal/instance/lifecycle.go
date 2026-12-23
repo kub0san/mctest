@@ -90,6 +90,10 @@ type Lifecycle struct {
 	// mu. While it is set the stop owns the process handle and Destroy must not
 	// drive the same handle (it applies the destroy intent when the stop ends).
 	stopping map[string]bool
+	// resetting marks instances whose world reset is running outside mu. While
+	// it is set Start, Restart and Destroy refuse the instance: the reset is
+	// deleting its world and must stay the only owner of that tree.
+	resetting map[string]bool
 }
 
 // NewLifecycle builds a lifecycle over the store, the port manager and cfg.
@@ -109,7 +113,8 @@ func NewLifecycle(db *sql.DB, ports *PortManager, cfg LifecycleConfig) *Lifecycl
 	if cfg.TempTTLHours == 0 {
 		cfg.TempTTLHours = 8
 	}
-	return &Lifecycle{db: db, ports: ports, cfg: cfg, procs: map[string]Process{}, stopping: map[string]bool{}}
+	return &Lifecycle{db: db, ports: ports, cfg: cfg, procs: map[string]Process{},
+		stopping: map[string]bool{}, resetting: map[string]bool{}}
 }
 
 // SetStartGate installs the pre-start gate (startup recovery). It must be set
@@ -658,6 +663,9 @@ func (l *Lifecycle) Destroy(ctx context.Context, instanceID string) (Operation, 
 	if err != nil {
 		return Operation{}, err
 	}
+	if err := l.checkNotResettingLocked(inst.ID); err != nil {
+		return Operation{}, err
+	}
 	if inst.State == DELETED {
 		return l.latestDestroyOp(ctx, instanceID)
 	}
@@ -683,6 +691,9 @@ func (l *Lifecycle) ResumeDestroy(ctx context.Context, instanceID string) (Opera
 	defer l.mu.Unlock()
 	inst, _, err := l.authorizeInstance(ctx, instanceID)
 	if err != nil {
+		return Operation{}, err
+	}
+	if err := l.checkNotResettingLocked(inst.ID); err != nil {
 		return Operation{}, err
 	}
 	if inst.State == DELETED {
@@ -1117,12 +1128,24 @@ func (l *Lifecycle) failCleanup(ctx context.Context, instanceID string, op Opera
 	return l.loadOp(ctx, op.ID)
 }
 
+// checkNotResettingLocked refuses lifecycle operations on an instance whose
+// world reset is running outside mu. Callers must hold l.mu.
+func (l *Lifecycle) checkNotResettingLocked(instanceID string) error {
+	if l.resetting[instanceID] {
+		return auth.Coded("INVALID_STATE", "instance %s is resetting; retry when it finishes", instanceID)
+	}
+	return nil
+}
+
 // clearTrackedProcessLocked makes sure no earlier process handle survives into
 // a start. A tracked handle means the previous process may still be alive (a
 // failed stop leaves FAILED plus the handle), so its stop is retried before a
 // second JVM is launched; overwriting the handle would leak the old tree's Job
 // object. Callers must hold l.mu.
 func (l *Lifecycle) clearTrackedProcessLocked(ctx context.Context, instanceID string) error {
+	if err := l.checkNotResettingLocked(instanceID); err != nil {
+		return err
+	}
 	if l.stopping[instanceID] {
 		return auth.Coded("INVALID_STATE", "instance %s is stopping; retry when it finishes", instanceID)
 	}
