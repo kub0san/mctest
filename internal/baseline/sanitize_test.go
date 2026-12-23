@@ -144,6 +144,38 @@ func TestUnresolvableIdentityFailsClosed(t *testing.T) {
 	}
 }
 
+// TestMalformedUsercacheUUIDFailsClosed (#172): an empty or malformed uuid in
+// the usercache must abort the capture. Treating it as resolved sets keep[""],
+// so the allowed player's real files are deleted while the report claims they
+// were kept - the opposite of the documented fail-closed contract.
+func TestMalformedUsercacheUUIDFailsClosed(t *testing.T) {
+	cases := []struct {
+		name    string
+		entries []UsercacheEntry
+	}{
+		{"missing uuid", []UsercacheEntry{{Name: "AgentView"}}},
+		{"malformed uuid", []UsercacheEntry{{Name: "AgentView", UUID: "not-a-uuid"}}},
+		{"duplicate name, last empty", []UsercacheEntry{
+			{Name: "AgentView", UUID: testUUID("AgentView")},
+			{Name: "AgentView"},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inst := stoppedInstanceWith(t, worldDir("world", uuidsFor("AgentView", "stranger")))
+			_, err := SanitizeServer(inst.ServerDir(),
+				[]string{filepath.Join(inst.ServerDir(), "world")}, nil,
+				[]Identity{{Name: "AgentView"}}, fakeUsercache{entries: tc.entries})
+			if err == nil {
+				t.Fatal("a malformed usercache uuid must abort the capture")
+			}
+			if !hasPlayerFile(inst.ServerDir(), "AgentView") {
+				t.Fatal("the allowed player's data was deleted because of a malformed cache entry")
+			}
+		})
+	}
+}
+
 func TestSanitizerEdgeCases(t *testing.T) {
 	oldAgentView := "11111111-1111-1111-1111-111111111111"
 	current := "22222222-2222-2222-2222-222222222222"
