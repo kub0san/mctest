@@ -340,7 +340,7 @@ func (c *Cleanup) temporaryIDs(ctx context.Context) ([]string, error) {
 
 func running(st State) bool { return st == READY || st == STARTING }
 
-var presenceLine = regexp.MustCompile(`(\S+) (joined|left) the game`)
+var presenceLine = regexp.MustCompile(`^(\S+) (joined|left) the game\s*$`)
 
 // logPlayers counts players from the server log's join/leave lines. A missing
 // log means no recorded joins yet.
@@ -354,7 +354,18 @@ func logPlayers(path string) (int, error) {
 	}
 	online := map[string]bool{}
 	for _, line := range strings.Split(string(data), "\n") {
-		m := presenceLine.FindStringSubmatch(line)
+		// Only the message after the log prefix counts, and chat lines
+		// ("<player> ...") are never events: a player typing "joined the
+		// game" must not become a phantom online player that blocks cleanup.
+		i := strings.Index(line, "]: ")
+		if i < 0 {
+			continue
+		}
+		msg := line[i+3:]
+		if strings.HasPrefix(msg, "<") {
+			continue
+		}
+		m := presenceLine.FindStringSubmatch(msg)
 		if m == nil {
 			continue
 		}
