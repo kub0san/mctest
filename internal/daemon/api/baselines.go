@@ -84,6 +84,7 @@ func (h *BaselinesAPI) list(w http.ResponseWriter, r *http.Request) {
 type createBaselineRequest struct {
 	InstanceID string `json:"instance_id"`
 	Kind       string `json:"kind"`
+	Name       string `json:"name"`
 }
 
 func (h *BaselinesAPI) create(w http.ResponseWriter, r *http.Request) {
@@ -107,7 +108,7 @@ func (h *BaselinesAPI) create(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	bl, err := h.Baselines.CaptureStopped(r.Context(), req.InstanceID, kind)
+	bl, err := h.Baselines.CaptureStoppedNamed(r.Context(), req.InstanceID, kind, req.Name)
 	if err != nil {
 		writeServiceError(w, err)
 		return

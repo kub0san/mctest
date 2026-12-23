@@ -80,7 +80,10 @@ type testDaemon struct {
 	Admin     string
 }
 
-func newTestDaemon(t *testing.T) *testDaemon {
+// daemonOption adjusts the real test daemon before its HTTP handler is built.
+type daemonOption func(*api.Server, *store.Store, string)
+
+func newTestDaemon(t *testing.T, opts ...daemonOption) *testDaemon {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
@@ -125,6 +128,9 @@ func newTestDaemon(t *testing.T) *testDaemon {
 		DataRoot:   dir,
 		Port:       24817,
 		StartedAt:  time.Now(),
+	}
+	for _, opt := range opts {
+		opt(srv, st, dir)
 	}
 	d := &testDaemon{
 		t: t, dir: dir, Store: st, Auth: a, Sessions: sm, Lifecycle: lc, Events: ev,

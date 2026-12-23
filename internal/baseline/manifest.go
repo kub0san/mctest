@@ -54,6 +54,8 @@ type Manifest struct {
 	CreatedAt  time.Time `json:"created_at"`
 	Owner      string    `json:"owner"`
 	InstanceID string    `json:"instance_id,omitempty"`
+	// Name is the caller-supplied display name, if any.
+	Name string `json:"name,omitempty"`
 
 	// Files is every copied file, after sanitization, relative to the server
 	// root. Jars are not copied (see Jars).
