@@ -151,6 +151,11 @@ func (s *Store) Close() error {
 
 // IntegrityCheck runs PRAGMA integrity_check on the live database.
 func (s *Store) IntegrityCheck() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.db == nil {
+		return errors.New("store is closed")
+	}
 	var res string
 	if err := s.db.QueryRow("PRAGMA integrity_check").Scan(&res); err != nil {
 		return err

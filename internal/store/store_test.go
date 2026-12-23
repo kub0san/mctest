@@ -66,6 +66,19 @@ func TestWALAndMigrations(t *testing.T) {
 	}
 }
 
+func TestIntegrityCheckAfterClose(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.IntegrityCheck(); err == nil {
+		t.Fatal("IntegrityCheck on a closed store succeeded")
+	}
+}
+
 func TestMissingExistingDBRequiresRecovery(t *testing.T) {
 	dir := t.TempDir()
 	db := filepath.Join(dir, "db.sqlite")
