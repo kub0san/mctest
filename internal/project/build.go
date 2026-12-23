@@ -150,6 +150,9 @@ func (p *Projects) Build(ctx context.Context, id string) (BuildArtifact, error) 
 		return BuildArtifact{}, err
 	}
 	changed := changedJars(before, after)
+	if entry.JarGlob == DefaultJarGlob {
+		changed = plainArtifacts(changed)
+	}
 	if len(changed) != 1 {
 		return BuildArtifact{}, auth.Coded("AMBIGUOUS_BUILD_OUTPUT",
 			"build of %s produced %d new or changed artifacts matching %s; exactly one is required (%s)",
@@ -372,6 +375,30 @@ func changedJars(before, after map[string]jarCandidate) []jarCandidate {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
+// classifierSuffixes name the extra jars Gradle publishes beside the main
+// artifact. The default glob matches them, but they are never deployable.
+var classifierSuffixes = []string{"-sources", "-javadoc", "-tests", "-test", "-dev", "-plain"}
+
+// plainArtifacts drops classifier jars from a changed set. It is applied only
+// to the default glob: an explicit glob is exactly what the operator asked for.
+func plainArtifacts(cs []jarCandidate) []jarCandidate {
+	out := make([]jarCandidate, 0, len(cs))
+	for _, c := range cs {
+		name := strings.TrimSuffix(strings.ToLower(filepath.Base(c.Path)), ".jar")
+		classified := false
+		for _, suffix := range classifierSuffixes {
+			if strings.HasSuffix(name, suffix) {
+				classified = true
+				break
+			}
+		}
+		if !classified {
+			out = append(out, c)
+		}
+	}
 	return out
 }
 

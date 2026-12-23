@@ -201,6 +201,37 @@ func TestExactlyOneNewArtifact(t *testing.T) {
 	}
 }
 
+// TestDefaultGlobPrefersPlainArtifact (#201): Gradle's sources/javadoc/dev
+// classifier jars sit next to the main jar and must not make the build
+// ambiguous. An explicit glob is still honoured verbatim.
+func TestDefaultGlobPrefersPlainArtifact(t *testing.T) {
+	dir := projectDir(t, "pvp-core")
+	libs := filepath.Join(dir, "build", "libs")
+	main := filepath.Join(libs, "pvp-core-1.0.jar")
+	p := newProjects(t, dir)
+	p.Launch = fakeLaunch(func(string) []string {
+		for _, name := range []string{
+			"pvp-core-1.0.jar",
+			"pvp-core-1.0-sources.jar",
+			"pvp-core-1.0-javadoc.jar",
+			"pvp-core-1.0-dev.jar",
+			"pvp-core-1.0-plain.jar",
+		} {
+			if err := os.WriteFile(filepath.Join(libs, name), []byte(name), 0o644); err != nil {
+				t.Error(err)
+			}
+		}
+		return nil
+	})
+	art, err := p.Build(adminCtx(), "pvp-core")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.EqualFold(filepath.Clean(art.Path), canonical(t, main)) {
+		t.Fatalf("selected %s, want the plain artifact %s", art.Path, main)
+	}
+}
+
 func buildWinLaunchHelper(t *testing.T) string {
 	t.Helper()
 	exe := filepath.Join(t.TempDir(), "helper.exe")
