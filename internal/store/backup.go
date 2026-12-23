@@ -39,6 +39,9 @@ func (s *Store) ConfigureBackups(destDir string, retention int) {
 	s.backupRetention = retention
 }
 
+// renameFile is os.Rename; a test replaces it to force a failure at one step.
+var renameFile = os.Rename
+
 // Backup writes a verified point-in-time copy of the database into destDir:
 // VACUUM INTO a unique .tmp name, PRAGMA integrity_check on the copy, a
 // .sha256 sidecar, then an atomic rename. Old backups beyond the retention
@@ -87,11 +90,15 @@ func (s *Store) Backup(destDir string) (BackupInfo, error) {
 		cleanup()
 		return BackupInfo{}, err
 	}
-	if err := os.Rename(tmp, final); err != nil {
+	if err := renameFile(tmp, final); err != nil {
 		cleanup()
 		return BackupInfo{}, err
 	}
-	if err := os.Rename(tmp+".sha256", final+".sha256"); err != nil {
+	if err := renameFile(tmp+".sha256", final+".sha256"); err != nil {
+		// The database copy is already final: without its sidecar it is an
+		// unverified orphan no retention pass can ever match, so drop it.
+		os.Remove(final)
+		cleanup()
 		return BackupInfo{}, err
 	}
 
@@ -236,11 +243,15 @@ func (s *Store) pruneBackups(destDir string) error {
 		entries = append(entries, entry{b, st.ModTime()})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].mod.After(entries[j].mod) }) // newest first
+	var errs []error
 	for i := s.backupRetention; i < len(entries); i++ {
-		os.Remove(entries[i].path)
-		os.Remove(entries[i].path + ".sha256")
+		for _, path := range []string{entries[i].path, entries[i].path + ".sha256"} {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("prune %s: %w", path, err))
+			}
+		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func verifySQLiteFile(path string) error {
