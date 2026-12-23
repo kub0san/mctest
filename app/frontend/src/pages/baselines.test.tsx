@@ -71,8 +71,9 @@ function setup(init: { baselines?: Baseline[]; instances?: Instance[] } = {}) {
 describe("Baselines", () => {
   afterEach(cleanup);
 
-  it("lists the baseline inventory from the wire shape", async () => {
-    render(<Baselines client={setup().client} />);
+  it("lists summary rows without loading the manifest", async () => {
+    const m = setup({ baselines: [baseline({ manifest: {} })] });
+    render(<Baselines client={m.client} />);
 
     const row = await screen.findByTestId("baseline-row");
     expect(row.textContent).toContain("bl-1");
@@ -80,6 +81,9 @@ describe("Baselines", () => {
     expect(row.textContent).toContain("i-1");
     expect(row.textContent).toContain("agent:alice");
     expect(row.textContent).toContain("2026-12-24T10:00:00Z");
+    // The list route carries no manifest: detail fields must not be read from it.
+    expect(m.get).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Allowed identities/)).toBeNull();
   });
 
   it("shows an intentional empty state when there are no baselines", async () => {

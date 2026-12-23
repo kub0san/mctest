@@ -1,7 +1,8 @@
-// Baselines: the captured snapshot/baseline inventory, a detail panel served
-// by GET /baselines/{id}, and restore behind a danger confirmation. The wire
-// shape is baseline.Baseline; baselineRow reads only fields it can verify and
-// ignores the rest, so a daemon adding fields never breaks the page.
+// Baselines: the captured snapshot/baseline inventory and a detail panel served
+// by GET /baselines/{id}. The list route returns summary rows only (no
+// manifest), so manifest-derived fields are read from the detail fetch. The
+// wire shape is baseline.Baseline; baselineRow reads only fields it can verify
+// and ignores the rest, so a daemon adding fields never breaks the page.
 
 import { useEffect, useState } from "react";
 import { Layers } from "lucide-react";
@@ -178,7 +179,6 @@ export function Baselines({ client, stale, refreshKey = 0 }: BaselinesProps) {
   const shown = query
     ? rows.filter((row) => row.instanceId.toLowerCase().includes(query))
     : rows;
-  const retention = [...new Set(rows.map((row) => row.retention).filter(Boolean))];
 
   return (
     <section className="page-stack">
@@ -269,6 +269,7 @@ export function Baselines({ client, stale, refreshKey = 0 }: BaselinesProps) {
                   <MetricCard label="Instance" value={row.instanceId || "-"} />
                   <MetricCard label="Owner" value={row.owner} />
                   <MetricCard label="Created" value={row.createdAt} />
+                  <MetricCard label="Retention" value={row.retention || "not reported"} />
                   <MetricCard label="Files" value={row.files} hint={`${row.jars} jars recorded`} />
                   <MetricCard
                     label="Sanitized"
@@ -333,21 +334,6 @@ export function Baselines({ client, stale, refreshKey = 0 }: BaselinesProps) {
           </StateView>
         </Panel>
       )}
-
-      <Panel title="Retention">
-        {retention.length === 0 ? (
-          <EmptyState
-            title="No retention information"
-            description="The daemon API does not report baseline retention."
-          />
-        ) : (
-          <ul>
-            {retention.map((value) => (
-              <li key={value}>{value}</li>
-            ))}
-          </ul>
-        )}
-      </Panel>
 
       <ConfirmDialog
         open={pending !== null}
