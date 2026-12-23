@@ -119,7 +119,10 @@ func open(path string, refuseMissing bool) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if !existed {
+	// The marker proves this database held state. Repair it whenever it is
+	// missing (a DB copied/restored without it, or a marker write that failed
+	// after a successful migration), not only when the file is new.
+	if _, err := os.Stat(marker); err != nil {
 		if err := os.WriteFile(marker, []byte("mctest db initialized\n"), 0o644); err != nil {
 			db.Close()
 			return nil, err
