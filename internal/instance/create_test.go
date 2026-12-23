@@ -543,6 +543,45 @@ func TestCreateUsesReservationAndAutostartFalse(t *testing.T) {
 	}
 }
 
+// downloadMissingJar returns a server jar path that does not exist, so
+// provisioning fails after the instance layout has been created.
+type downloadMissingJar struct{ SoftwareSource }
+
+func (downloadMissingJar) Download(context.Context, provision.Build) (string, error) {
+	return filepath.Join(os.TempDir(), "mctest-no-such-server.jar"), nil
+}
+
+// TestFailedProvisionRecordsDirForCleanup: a provisioning failure after the
+// layout was created must leave the dir on the row, or Destroy can never
+// remove the orphaned tree (#164).
+func TestFailedProvisionRecordsDirForCleanup(t *testing.T) {
+	env := newProvisionEnv(t, nil)
+	env.prov.cfg.Providers["paper"] = downloadMissingJar{env.prov.cfg.Providers["paper"]}
+	ctx := internalCtx()
+	req := CreateRequest{Software: "paper", Version: "26.3", HeapMB: 1024, Autostart: false, Category: Temporary}
+	op, err := env.lc.Create(ctx, req)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	failed, err := env.prov.provisionStopped(ctx, op, req)
+	if err != nil {
+		t.Fatalf("provision: %v", err)
+	}
+	if failed.State != OpFailed {
+		t.Fatalf("operation state = %s, want failed", failed.State)
+	}
+	inst := env.instance(t, failed.InstanceID)
+	if inst.Dir == "" {
+		t.Fatal("failed provisioning recorded no dir: destroy can never remove the created tree")
+	}
+	if _, err := env.lc.Destroy(ctx, inst.ID); err != nil {
+		t.Fatalf("destroy after failed provisioning: %v", err)
+	}
+	if _, err := os.Stat(inst.Dir); !os.IsNotExist(err) {
+		t.Fatalf("destroy left the provisioned tree behind: %v", err)
+	}
+}
+
 // TestCreateStoppedProvisionFailureMarksFailed: a reservation-only create
 // whose file provisioning fails must not stay STOPPED. STOPPED looks
 // startable, but the failed operation released the slot and reservation, so

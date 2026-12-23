@@ -321,13 +321,24 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 
 	// Layout: instance root holds instance.json; everything the server sees
 	// lives under server\.
-	// shortcut: files are written before the dir column is CAS'd, so a destroy
-	// racing this provisioning can still leave orphan files; the durable row
-	// and mirror resurrection is closed by the CAS below. Upgrade to a
-	// per-instance lock (or a context tied to the instance) if orphan trees
-	// matter.
 	root := InstanceRoot(p.cfg.DataRoot, inst.ID, "")
 	serverDir := filepath.Join(root, "server")
+	// Record the root before creating anything under it: a failure below goes
+	// to failProvision, and Destroy can only remove a tree whose dir is on the
+	// row. The CAS keeps a concurrent destroy that already moved the row on
+	// from getting its directory recorded back.
+	res, err := l.db.ExecContext(ctx, `UPDATE instances SET dir = ?, updated_at = ? WHERE id = ? AND state = ?`,
+		root, nowTS(), inst.ID, string(inst.State))
+	if err != nil {
+		return run, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return run, ErrStateChanged
+	}
+	inst.Dir = root
+	l.writeMirror(ctx, inst.ID)
+	run.instanceDir = root
+
 	for _, d := range []string{
 		serverDir,
 		filepath.Join(serverDir, "plugins"),
@@ -398,20 +409,6 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 			run.craftwire.HubURL = p.cfg.CraftwireHubURL
 		}
 	}
-
-	// CAS the durable write: a concurrent destroy that already moved the row on
-	// (CLEANUP/DELETED) must not get its directory recorded back.
-	res, err := l.db.ExecContext(ctx, `UPDATE instances SET dir = ?, updated_at = ? WHERE id = ? AND state = ?`,
-		root, nowTS(), inst.ID, string(inst.State))
-	if err != nil {
-		return run, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return run, ErrStateChanged
-	}
-	inst.Dir = root
-	l.writeMirror(ctx, inst.ID)
-	run.instanceDir = root
 
 	// Write the generated Craftwire plugin config (instance name <slot>-<shortid>)
 	// so the hub handshake resolves the instance by name, not a folder fallback.
