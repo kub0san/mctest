@@ -22,7 +22,8 @@ import (
 // never logs and never puts in a URL; WS sockets still use short-lived tickets.
 type DaemonService struct{ Boot *Bootstrapper }
 
-// ServiceName keeps the generated binding stable across renames.
+// ServiceName labels the service in Wails logs; the generated TS bindings are
+// named after the Go type (DaemonService), not this string.
 func (d *DaemonService) ServiceName() string { return "Daemon" }
 
 // EnsureDaemon starts the daemon when unreachable (bounded wait) and returns
