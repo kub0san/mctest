@@ -82,6 +82,40 @@ func TestBackupTimerFires(t *testing.T) {
 	}
 }
 
+// A restore that cannot stage its replacement must leave the live database
+// untouched: before the fix the file was deleted before the copy was attempted.
+func TestRestoreKeepsCurrentDBOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "db.sqlite")
+	s, err := Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := s.Backup(s.backupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	// A directory where the staged copy goes makes the copy fail.
+	if err := os.Mkdir(db+".restore.tmp", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restore(info.Path); err == nil {
+		t.Fatal("restore succeeded despite the blocked staging path")
+	}
+	os.Remove(db + ".restore.tmp")
+
+	reopened, err := Open(db)
+	if err != nil {
+		t.Fatalf("old database did not survive the failed restore: %v", err)
+	}
+	defer reopened.Close()
+	if err := reopened.IntegrityCheck(); err != nil {
+		t.Fatalf("old database integrity after failed restore: %v", err)
+	}
+}
+
 func TestRestoreDropsSidecarsAndReopens(t *testing.T) {
 	dir := t.TempDir()
 	db := filepath.Join(dir, "db.sqlite")

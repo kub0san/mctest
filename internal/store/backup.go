@@ -129,6 +129,10 @@ func (s *Store) RunBackupTimerOnce() (BackupInfo, error) { return s.Backup(s.bac
 // the store MUST be closed first (it refuses otherwise), and the caller reopens
 // afterwards. Stale -wal/-shm sidecars are removed so SQLite cannot replay
 // them over the restored file.
+//
+// The replacement is staged and verified next to the live file first, and the
+// old file is only moved aside (never deleted) until the swap succeeded, so a
+// failed restore leaves the previous database in place.
 func (s *Store) Restore(backupPath string) error {
 	if s.db != nil {
 		return errors.New("store must be closed before restore")
@@ -136,12 +140,45 @@ func (s *Store) Restore(backupPath string) error {
 	if err := verifySQLiteFile(backupPath); err != nil {
 		return fmt.Errorf("backup not usable: %w", err)
 	}
-	for _, f := range []string{s.path, s.path + "-wal", s.path + "-shm"} {
+	tmp := s.path + ".restore.tmp"
+	if err := copyFileSynced(backupPath, tmp); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := verifySQLiteFile(tmp); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("restored copy not usable: %w", err)
+	}
+
+	old := s.path + ".restore.old"
+	if err := os.Remove(old); err != nil && !os.IsNotExist(err) { // leftover from an interrupted restore
+		os.Remove(tmp)
+		return err
+	}
+	hadOld := false
+	if _, err := os.Stat(s.path); err == nil {
+		if err := os.Rename(s.path, old); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		hadOld = true
+	}
+	if err := os.Rename(tmp, s.path); err != nil {
+		if hadOld {
+			os.Rename(old, s.path) // put the old database back
+		}
+		os.Remove(tmp)
+		return err
+	}
+	if hadOld {
+		os.Remove(old)
+	}
+	for _, f := range []string{s.path + "-wal", s.path + "-shm"} {
 		if err := os.Remove(f); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
-	return copyFileAtomic(backupPath, s.path)
+	return nil
 }
 
 // Recover restores the newest verified backup when the database is missing or
@@ -244,30 +281,25 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func copyFileAtomic(src, dst string) error {
-	tmp := dst + ".restore.tmp"
+// copyFileSynced copies src to dst and fsyncs it: the caller can rely on dst
+// being complete on disk before it swaps it into place.
+func copyFileSynced(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
-		os.Remove(tmp)
 		return err
 	}
 	if err := out.Sync(); err != nil {
 		out.Close()
-		os.Remove(tmp)
 		return err
 	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, dst)
+	return out.Close()
 }
