@@ -266,8 +266,9 @@ func registerTools(s *sdk.Server, c DaemonClient) {
 		InstanceID string `json:"instance_id"`
 		Query      string `json:"query"`
 		Limit      int    `json:"limit,omitempty"`
+		Cursor     int64  `json:"cursor,omitempty"`
 	}
-	addTool(s, "mctest_logs_search", "Search your instance's log for a substring (bounded result).", func(ctx context.Context, in searchIn) (any, error) {
+	addTool(s, "mctest_logs_search", "Search your instance's log for a substring from a cursor (bounded result).", func(ctx context.Context, in searchIn) (any, error) {
 		id, err := instanceID(in.InstanceID)
 		if err != nil {
 			return nil, err
@@ -275,29 +276,24 @@ func registerTools(s *sdk.Server, c DaemonClient) {
 		if in.Query == "" {
 			return nil, fmt.Errorf("INVALID_REQUEST: query required")
 		}
-		raw, err := c.Call(ctx, http.MethodGet, logsPath(id, 0, logLimitMax), nil)
+		cursor := in.Cursor
+		if cursor < 0 {
+			cursor = 0
+		}
+		raw, err := c.Call(ctx, http.MethodGet, "/api/v1/instances/"+id+"/logs/search?q="+url.QueryEscape(in.Query)+
+			"&cursor="+strconv.FormatInt(cursor, 10)+"&limit="+strconv.Itoa(clamp(in.Limit, logLimitDefault, logLimitMax)), nil)
 		if err != nil {
 			return nil, err
 		}
 		var chunk struct {
-			Lines  []string `json:"lines"`
-			Cursor int64    `json:"cursor"`
+			Lines      []string `json:"lines"`
+			NextCursor int64    `json:"next_cursor"`
+			Done       bool     `json:"done"`
 		}
 		if err := json.Unmarshal(raw, &chunk); err != nil {
 			return nil, err
 		}
-		limit := clamp(in.Limit, logLimitDefault, logLimitMax)
-		q := strings.ToLower(in.Query)
-		matches := []string{}
-		for _, line := range chunk.Lines {
-			if strings.Contains(strings.ToLower(line), q) {
-				matches = append(matches, line)
-				if len(matches) == limit {
-					break
-				}
-			}
-		}
-		return map[string]any{"lines": matches, "cursor": chunk.Cursor}, nil
+		return map[string]any{"lines": chunk.Lines, "cursor": chunk.NextCursor, "done": chunk.Done}, nil
 	})
 
 	// projects --------------------------------------------------------------

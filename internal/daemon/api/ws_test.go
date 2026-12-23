@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -277,12 +278,27 @@ func TestRequestLimits(t *testing.T) {
 	if len(chunk.Lines) != 200 {
 		t.Fatalf("default log lines = %d, want 200", len(chunk.Lines))
 	}
+	// Cursor 0 is the tail: the newest lines, not the oldest.
+	if chunk.Lines[0] != "line 2800" || chunk.Lines[199] != "line 2999" {
+		t.Fatalf("default log = %q .. %q, want the last 200 lines", chunk.Lines[0], chunk.Lines[199])
+	}
+	// The returned cursor continues at EOF, not from byte 0.
+	rr = d.request(t, http.MethodGet, "/api/v1/instances/"+id+"/logs?cursor="+strconv.FormatInt(chunk.Cursor, 10), d.Admin, "", nil)
+	if err := json.Unmarshal(rr.Body.Bytes(), &chunk); err != nil {
+		t.Fatal(err)
+	}
+	if len(chunk.Lines) != 0 {
+		t.Fatalf("continuation after tail = %d lines, want 0", len(chunk.Lines))
+	}
 	rr = d.request(t, http.MethodGet, "/api/v1/instances/"+id+"/logs?limit=5000", d.Admin, "", nil)
 	if err := json.Unmarshal(rr.Body.Bytes(), &chunk); err != nil {
 		t.Fatal(err)
 	}
 	if len(chunk.Lines) != 2000 {
 		t.Fatalf("capped log lines = %d, want 2000", len(chunk.Lines))
+	}
+	if chunk.Lines[0] != "line 1000" || chunk.Lines[1999] != "line 2999" {
+		t.Fatalf("capped log = %q .. %q, want the last 2000 lines", chunk.Lines[0], chunk.Lines[1999])
 	}
 }
 
