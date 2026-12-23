@@ -146,6 +146,43 @@ func TestBootstrapAdminRestoresMirrorRebuild(t *testing.T) {
 	}
 }
 
+// Startup treats the admin token files as the source of truth: a row that
+// disagrees (crash between Rotate's two writes, restored DB) or is missing
+// (mirror rebuild) must converge on the file, never lock the admin out.
+func TestAdminReconcilesTokenFileAsSourceOfTruth(t *testing.T) {
+	d := newTestDaemon(t)
+	dir := d.Auth.TokenDir()
+	fileToken := func(id string) string {
+		b, err := os.ReadFile(filepath.Join(dir, id+".token"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(b))
+	}
+	uiToken, cliToken := fileToken("ui"), fileToken("cli")
+
+	if _, err := d.DB.Exec(`UPDATE credentials SET token_sha256 = ? WHERE id = 'ui'`, HashToken("stale-row")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.DB.Exec(`DELETE FROM credentials WHERE id = 'cli'`); err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := NewAuthenticator(d.DB, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Verify(uiToken); err != nil {
+		t.Fatalf("ui file token no longer verifies: %v", err)
+	}
+	if _, err := a.Verify("stale-row"); err == nil {
+		t.Fatal("stale ui row token still accepted")
+	}
+	if _, err := a.Verify(cliToken); err != nil {
+		t.Fatalf("cli row not re-created from its file: %v", err)
+	}
+}
+
 func TestRedeemRevokedCredentialFails(t *testing.T) {
 	a := newTestDaemon(t)
 	_, err := a.Auth.MintAgent("red", false)
