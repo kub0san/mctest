@@ -68,6 +68,7 @@ func newRestoreEnv(t *testing.T) restoreEnv {
 	writeFixtureFile(t, filepath.Join(target, "old-world", "level.dat"), "prior target data")
 	writeFixtureFile(t, filepath.Join(target, "server.properties"), "level-name=old\n")
 	seedInstance(t, db, "i2", instance.STOPPED, "user", instRoot)
+	seedPorts(t, db, "i2", 1, 25567, 25375, 25576)
 
 	cache := filepath.Join(t.TempDir(), "cache")
 	b.CacheDir = cache
@@ -226,9 +227,10 @@ func TestGCVersusRestoreSerialization(t *testing.T) {
 		if !artifactExists(e.cache, jarSha) {
 			t.Error("artifact deleted despite the restore ref")
 		}
-		// config/mctest.yml is regenerated with the target's own secrets on
-		// restore, so it intentionally diverges from the captured manifest.
-		exclude := map[string]bool{"config/mctest.yml": true}
+		// config/mctest.yml is regenerated with the target's own secrets and
+		// server.properties/ops.json/whitelist.json are re-keyed to the target's
+		// identity on restore, so they intentionally diverge from the manifest.
+		exclude := map[string]bool{"config/mctest.yml": true, "server.properties": true, "ops.json": true, "whitelist.json": true}
 		got := treeHashMap(t, e.target)
 		want := map[string]string{}
 		for _, f := range append([]FileRecord{}, e.bl.Manifest.Files...) {
@@ -249,7 +251,7 @@ func TestGCVersusRestoreSerialization(t *testing.T) {
 		// regenerated mctest.yml.
 		extras := []string{}
 		for path := range got {
-			if _, ok := want[path]; !ok && path != "config/mctest.yml" {
+			if _, ok := want[path]; !ok && !exclude[path] {
 				extras = append(extras, path)
 			}
 		}
@@ -457,6 +459,7 @@ func TestRestoreRegeneratesBridgeSecrets(t *testing.T) {
 	writeFixtureFile(t, filepath.Join(target, "config", "mctest.yml"),
 		"instance: i2\ncraftwire_instance: 0-i2\ndevmcp_port: 12345\ndevmcp_token: target-token\n")
 	seedInstance(t, db, "i2", instance.STOPPED, "user", instRoot)
+	seedPorts(t, db, "i2", 1, 25567, 25375, 25576)
 
 	cache := filepath.Join(t.TempDir(), "cache")
 	b.CacheDir = cache
@@ -486,11 +489,49 @@ func TestRestoreRegeneratesBridgeSecrets(t *testing.T) {
 	if !strings.Contains(content, "instance: i2\n") {
 		t.Fatalf("restore did not re-key mctest.yml to the target: %q", content)
 	}
-	if !strings.Contains(content, "craftwire_instance: 0-i2") {
+	if !strings.Contains(content, "craftwire_instance: 1-i2") {
 		t.Fatalf("restore reused the source instance's craftwire name: %q", content)
 	}
-	if !strings.Contains(content, "devmcp_port: 0\n") {
+	if !strings.Contains(content, "devmcp_port: 25375\n") {
 		t.Fatalf("restore did not set the target's devmcp port: %q", content)
+	}
+}
+
+// TestRestoreKeepsTargetIdentity (#150): the baseline carries the source's
+// server-port, rcon/query endpoints and ops identities; the restored target
+// keeps its own port and identity files instead.
+func TestRestoreKeepsTargetIdentity(t *testing.T) {
+	e := newRestoreEnv(t) // target i2: slot 1, game 25567
+	writeFixtureFile(t, filepath.Join(e.target, "server.properties"),
+		"level-name=target\nserver-port=30000\nenable-rcon=true\nenable-query=true\nrcon.port=30001\nrcon.password=source-secret\n")
+	writeFixtureFile(t, filepath.Join(e.target, "ops.json"), `[{"uuid":"target","name":"TargetAdmin"}]`)
+	writeFixtureFile(t, filepath.Join(e.target, "whitelist.json"), `[{"uuid":"target","name":"TargetAdmin"}]`)
+
+	if err := e.restore(t); err != nil {
+		t.Fatal(err)
+	}
+
+	props, err := os.ReadFile(filepath.Join(e.target, "server.properties"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(props)
+	for _, want := range []string{"server-port=25567", "enable-rcon=false", "enable-query=false", "level-name=world"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("server.properties missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "server-port=25565") || strings.Contains(got, "server-port=30000") {
+		t.Errorf("source or stale target port kept:\n%s", got)
+	}
+	for _, name := range []string{"ops.json", "whitelist.json"} {
+		data, err := os.ReadFile(filepath.Join(e.target, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != `[{"uuid":"target","name":"TargetAdmin"}]` {
+			t.Errorf("%s = %s, want the target's own identity", name, data)
+		}
 	}
 }
 

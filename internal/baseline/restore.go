@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"mctest/internal/daemon/auth"
@@ -168,6 +169,11 @@ func (b *Baselines) RestoreTo(ctx context.Context, baselineID, instanceID string
 	if cur.State != instance.STOPPED {
 		return auth.Coded("INVALID_STATE", "instance %s became %s during restore", instanceID, cur.State)
 	}
+	// The verified staging is still the source's tree: re-key it to the
+	// target before the swap so a failure here leaves the target untouched.
+	if err := b.applyTargetIdentity(ctx, target, staging, instanceID); err != nil {
+		return err
+	}
 
 	// Swap: the old target aside, the verified staging in, the old target
 	// deleted only after the swap is committed.
@@ -229,6 +235,60 @@ func (b *Baselines) RestoreTo(ctx context.Context, baselineID, instanceID string
 		return err
 	}
 	return nil
+}
+
+// applyTargetIdentity re-keys the staged baseline tree to the target instance.
+// A baseline captured from another instance carries that instance's game port
+// and player identity files; restoring it must not make the target listen on
+// the source's port or inherit its admins. server-port comes from the target's
+// slot, rcon/query stay off (the daemon has no target port for them, and the
+// source's endpoints/password are not the target's), and ops.json/whitelist.json
+// are the target's own (removed when the target has none).
+func (b *Baselines) applyTargetIdentity(ctx context.Context, target, staging, instanceID string) error {
+	var game int
+	err := b.DB.QueryRowContext(ctx, `SELECT game FROM ports WHERE instance_id = ?`, instanceID).Scan(&game)
+	if errors.Is(err, sql.ErrNoRows) {
+		return auth.Coded("INVALID_STATE", "instance %s has no port reservation", instanceID)
+	}
+	if err != nil {
+		return err
+	}
+	props := filepath.Join(staging, "server.properties")
+	if _, err := os.Stat(props); err == nil {
+		if err := instance.SetServerProperty(props, "server-port", strconv.Itoa(game)); err != nil {
+			return err
+		}
+		for _, key := range []string{"enable-rcon", "enable-query"} {
+			if err := instance.SetServerProperty(props, key, "false"); err != nil {
+				return err
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, name := range []string{"ops.json", "whitelist.json"} {
+		if err := keepTargetFile(target, staging, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// keepTargetFile replaces staging's copy of name with the target's own file, or
+// removes it when the target has none: identity belongs to the target.
+func keepTargetFile(target, staging, name string) error {
+	data, err := os.ReadFile(filepath.Join(target, name))
+	dst := filepath.Join(staging, name)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, data, 0o644)
 }
 
 // regenerateBridgeSecrets rewrites config/mctest.yml with the target
