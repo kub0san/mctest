@@ -289,6 +289,13 @@ export function CreateWizard({
     setDraft((d) => ({ ...d, channel, build: build ? String(build.id) : "" }));
   }
 
+  function chooseBuild(id: string) {
+    // Picking an exact build also moves the channel to that build's channel so
+    // the warning and the channel label never disagree.
+    const build = builds.find((b) => String(b.id) === id);
+    setDraft((d) => ({ ...d, build: id, channel: build ? build.channel : d.channel }));
+  }
+
   function toggleSet(name: string, on: boolean) {
     setDraft((d) => ({
       ...d,
@@ -426,7 +433,28 @@ export function CreateWizard({
                 ))}
               </select>
             </label>
-            {selectedBuild && <p>Selected build {selectedBuild.Name || selectedBuild.id}.</p>}
+            <label>
+              Build{" "}
+              <select
+                data-testid="build-select"
+                value={draft.build}
+                disabled={draft.channel === ""}
+                onChange={(e) => chooseBuild(e.target.value)}
+              >
+                {draft.build === "" && <option value="">(latest in channel)</option>}
+                {builds.map((b) => (
+                  <option key={b.id} value={String(b.id)}>
+                    #{b.id} · {b.channel}
+                    {b.Name ? ` · ${b.Name}` : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {selectedBuild && (
+              <p data-testid="selected-build">
+                Selected build {selectedBuild.Name || selectedBuild.id} ({selectedBuild.channel}).
+              </p>
+            )}
           </div>
         );
 

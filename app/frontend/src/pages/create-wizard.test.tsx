@@ -174,6 +174,44 @@ describe("CreateWizard", () => {
     await waitFor(() => expect(onCreate).toHaveBeenCalled());
   });
 
+  it("lists builds with channel labels and warns on a non-STABLE exact build", async () => {
+    render(<CreateWizard client={createClient()} isAdmin />);
+
+    await pick(/software/i, "Paper");
+    next();
+    await pick(/minecraft version/i, "26.3");
+    next();
+    await pick(/build channel/i, "STABLE");
+
+    const buildSelect = (await screen.findByTestId("build-select")) as HTMLSelectElement;
+    expect([...buildSelect.options].map((o) => o.textContent)).toEqual([
+      "#10 · STABLE · paper-10",
+      "#11 · ALPHA · paper-11",
+    ]);
+    expect(screen.queryByTestId("alpha-warning")).toBeNull();
+
+    fireEvent.change(buildSelect, { target: { value: "11" } });
+    expect(screen.getByTestId("alpha-warning").textContent).toMatch(/alpha/i);
+    expect(screen.getByTestId("selected-build").textContent).toContain("ALPHA");
+    expect((screen.getByLabelText(/build channel/i) as HTMLSelectElement).value).toBe("ALPHA");
+  });
+
+  it("sends the exact build picked, not the first build of the channel", async () => {
+    render(<CreateWizard client={createClient()} isAdmin />);
+
+    await pick(/software/i, "Paper");
+    next();
+    await pick(/minecraft version/i, "26.3");
+    next();
+    await pick(/build channel/i, "ALPHA");
+    fireEvent.change(screen.getByTestId("build-select"), { target: { value: "10" } });
+    next(7); // java, memory, port, plugins, world, lifetime, review
+
+    const payload = reviewPayload();
+    expect(payload.Build).toBe("10");
+    expect(payload.Channel).toBe("STABLE");
+  });
+
   it("keeps the accepted operation, shows progress and blocks duplicate creates", async () => {
     const client = createClient();
     let finish!: (op: Operation) => void;
