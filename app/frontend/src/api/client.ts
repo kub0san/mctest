@@ -225,11 +225,11 @@ export function createClient(baseURL: string, token: string) {
 
     snapshots: {
       snapshot: (id: string, kind: string) =>
-        request<T.Operation>("POST", `/instances/${enc(id)}/snapshot`, {
+        request<T.Baseline>("POST", `/instances/${enc(id)}/snapshot`, {
           body: { kind } satisfies T.SnapshotRequest,
         }),
       reset: (id: string, req: T.ResetRequest) =>
-        request<T.Operation>("POST", `/instances/${enc(id)}/reset`, { body: req }),
+        request<T.ResetSummary>("POST", `/instances/${enc(id)}/reset`, { body: req }),
     },
 
     provisioning: {

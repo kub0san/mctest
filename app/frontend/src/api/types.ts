@@ -367,6 +367,14 @@ export interface ResetRequest {
   confirm_paths?: string[];
 }
 
+/** ResetSummary is POST /instances/{id}/reset's body (api/instances.go). */
+export interface ResetSummary {
+  instance_id: string;
+  mode: string;
+  cleared_plugin_data: boolean;
+  confirmed_paths: string[] | null;
+}
+
 /** BaselineRequest is POST /baselines' body. */
 export interface BaselineRequest {
   instance_id: string;

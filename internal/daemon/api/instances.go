@@ -84,6 +84,14 @@ type resetRequest struct {
 	ConfirmPaths    []string `json:"confirm_paths"`
 }
 
+// resetSummary is POST /instances/{id}/reset's body: what the reset did.
+type resetSummary struct {
+	InstanceID        string   `json:"instance_id"`
+	Mode              string   `json:"mode"`
+	ClearedPluginData bool     `json:"cleared_plugin_data"`
+	ConfirmedPaths    []string `json:"confirmed_paths"`
+}
+
 // reset performs a destructive world reset of a stopped instance. The "world"
 // mode runs WorldReset; any other mode is refused before anything is deleted.
 // clear_plugin_data requires confirm_paths to name exactly the plugin data
@@ -106,11 +114,11 @@ func (h *InstancesAPI) reset(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"instance_id":            id,
-		"mode":                   mode,
-		"cleared_plugin_data":    req.ClearPluginData,
-		"confirmed_paths":        req.ConfirmPaths,
+	writeJSON(w, http.StatusOK, resetSummary{
+		InstanceID:        id,
+		Mode:              mode,
+		ClearedPluginData: req.ClearPluginData,
+		ConfirmedPaths:    req.ConfirmPaths,
 	})
 }
 

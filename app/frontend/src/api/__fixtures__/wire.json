@@ -1,0 +1,192 @@
+{
+  "activity_page": {
+    "items": [
+      {
+        "seq": 7,
+        "time": "2026-12-24T12:00:00Z",
+        "type": "instance"
+      }
+    ],
+    "next_cursor": 7
+  },
+  "baseline": {
+    "id": "bl-1",
+    "kind": "snapshot",
+    "state": "READY",
+    "instance_id": "i-1",
+    "owner": "agent:agent-builder:s-1",
+    "dir": "C:\\data\\baselines\\bl-1",
+    "manifest": {
+      "id": "bl-1",
+      "kind": "snapshot",
+      "created_at": "2026-12-24T12:00:00Z",
+      "owner": "agent:agent-builder:s-1",
+      "instance_id": "i-1",
+      "name": "before reset",
+      "files": [
+        {
+          "path": "server.properties",
+          "size": 120,
+          "sha256": "aa"
+        }
+      ],
+      "jars": [
+        {
+          "path": "paper.jar",
+          "size": 4096,
+          "sha256": "bb"
+        }
+      ],
+      "config_snapshot": [
+        {
+          "path": "ops.json",
+          "size": 42,
+          "sha256": "cc"
+        }
+      ],
+      "world_dirs": [
+        "world"
+      ],
+      "plugin_data_dirs": [
+        "plugins/Essentials"
+      ],
+      "world_ref": {
+        "snapshot_id": "wr-1",
+        "size": 2048,
+        "sha256": "dd"
+      },
+      "sanitized": true,
+      "partially_sanitized": false,
+      "allowed_identities": [
+        {
+          "name": "mimi",
+          "uuid": "11111111-2222-3333-4444-555555555555"
+        }
+      ],
+      "sanitized_categories": [
+        "ops"
+      ],
+      "unsanitized_categories": [
+        "plugins"
+      ],
+      "startup_args": [
+        "-Xmx2G",
+        "-jar",
+        "paper.jar"
+      ]
+    },
+    "created_at": "2026-12-24T12:00:00Z"
+  },
+  "build": {
+    "id": 42,
+    "channel": "STABLE",
+    "Name": "paper-1.21.4-42",
+    "URL": "https://example.invalid/paper-42.jar",
+    "SHA256": "ff",
+    "Size": 4096
+  },
+  "build_artifact": {
+    "id": "art-1",
+    "project_id": "p-1",
+    "sha256": "ee",
+    "path": "C:\\data\\builds\\p-1\\app.jar",
+    "size": 8192,
+    "log": "BUILD SUCCESSFUL",
+    "created_at": "2026-12-24T12:00:00Z"
+  },
+  "credential": {
+    "ID": "agent-builder",
+    "Class": "agent",
+    "Name": "builder",
+    "AllowBuild": true,
+    "ExpiresAt": "2026-12-24T14:00:00Z"
+  },
+  "event": {
+    "seq": 7,
+    "time": "2026-12-24T12:00:00Z",
+    "type": "instance",
+    "instance_id": "i-1",
+    "owner": "agent:agent-builder:s-1",
+    "session_id": "s-1",
+    "action": "start",
+    "result": "ok",
+    "detail": "started"
+  },
+  "file_list": {
+    "path": "plugins",
+    "entries": [
+      {
+        "name": "x.jar",
+        "dir": false,
+        "size": 10,
+        "mod_time": "2026-12-24T12:00:00Z"
+      }
+    ]
+  },
+  "health": {
+    "status": "ok",
+    "version": "0.1.0",
+    "commit": "abc1234",
+    "uptime_seconds": 90,
+    "time": "2026-12-24T12:00:00Z"
+  },
+  "instance": {
+    "ID": "i-1",
+    "State": "READY",
+    "Category": "temporary",
+    "Owner": "agent:agent-builder:s-1",
+    "CleanupPolicy": "timeout",
+    "TTLHours": 2,
+    "ExpiresAt": "2026-12-24T14:00:00Z",
+    "LastActivity": "2026-12-24T12:00:00Z",
+    "Dir": "C:\\data\\instances\\i-1",
+    "HeapMB": 2048,
+    "Slot": {
+      "Index": 3,
+      "InstanceID": "i-1",
+      "Game": 25569,
+      "DevMCP": 25377,
+      "PaperWS": 25578
+    },
+    "CredentialID": "agent-builder",
+    "SessionID": "s-1",
+    "TerminalIntent": "",
+    "ProtectedPersistent": false
+  },
+  "log_chunk": {
+    "lines": [
+      "[12:00:00] [Server thread/INFO]: Done (3.2s)!"
+    ],
+    "cursor": 4096
+  },
+  "operation": {
+    "ID": "op-1",
+    "Kind": "create",
+    "InstanceID": "i-1",
+    "State": "running",
+    "Progress": 40,
+    "Error": {
+      "Code": "PORT_UNAVAILABLE",
+      "Message": "port busy",
+      "Retryable": true,
+      "Diagnostics": "slot 3"
+    },
+    "TerminalIntent": "destroy"
+  },
+  "reset_summary": {
+    "instance_id": "i-1",
+    "mode": "world",
+    "cleared_plugin_data": true,
+    "confirmed_paths": [
+      "plugins/Essentials"
+    ]
+  },
+  "session": {
+    "ID": "s-1",
+    "CredentialID": "agent-builder",
+    "ExternalID": "ext-1",
+    "Owner": "agent:agent-builder:s-1",
+    "LeaseExpiresAt": "2026-12-24T14:00:00Z",
+    "ClosedAt": "2026-12-24T12:00:00Z"
+  }
+}
