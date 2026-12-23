@@ -319,29 +319,36 @@ func registerTools(s *sdk.Server, c DaemonClient) {
 	})
 	type deployIn struct {
 		InstanceID string `json:"instance_id"`
-		ProjectID  string `json:"project_id"`
+		ProjectID  string `json:"project_id,omitempty"`
+		JarPath    string `json:"jar_path,omitempty"`
 	}
-	addTool(s, "mctest_server_deploy", "Deploy a built project jar to one instance you own.", func(ctx context.Context, in deployIn) (any, error) {
+	addTool(s, "mctest_server_deploy", "Deploy a jar to one instance you own. With jar_path, deploy that approved jar directly (no build, no allow_build); with project_id, build the project first and deploy its artifact.", func(ctx context.Context, in deployIn) (any, error) {
 		id, err := instanceID(in.InstanceID)
 		if err != nil {
 			return nil, err
 		}
-		if in.ProjectID == "" {
-			return nil, fmt.Errorf("INVALID_REQUEST: project_id required")
+		jarPath := in.JarPath
+		if jarPath == "" {
+			if in.ProjectID == "" {
+				return nil, fmt.Errorf("INVALID_REQUEST: jar_path or project_id required")
+			}
+			// Build first, then deploy the artifact this daemon produced: the
+			// deploy API takes jar_path, not a project id.
+			buildRaw, err := c.Call(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(in.ProjectID)+"/build", nil)
+			if err != nil {
+				return nil, err
+			}
+			var art struct {
+				Path string `json:"path"`
+			}
+			if err := json.Unmarshal(buildRaw, &art); err != nil || art.Path == "" {
+				return nil, fmt.Errorf("BUILD_FAILED: build returned no artifact path")
+			}
+			jarPath = art.Path
 		}
-		// Build first, then deploy the artifact this daemon produced: the
-		// deploy API takes jar_path, not a project id.
-		buildRaw, err := c.Call(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(in.ProjectID)+"/build", nil)
-		if err != nil {
-			return nil, err
-		}
-		var art struct {
-			Path string `json:"path"`
-		}
-		if err := json.Unmarshal(buildRaw, &art); err != nil || art.Path == "" {
-			return nil, fmt.Errorf("BUILD_FAILED: build returned no artifact path")
-		}
-		raw, err := c.Call(ctx, http.MethodPost, "/api/v1/instances/"+id+"/deploy", map[string]string{"jar_path": art.Path})
+		// The daemon still enforces provenance on jar_path (recorded build
+		// output or approved custom jar), whichever route supplied it.
+		raw, err := c.Call(ctx, http.MethodPost, "/api/v1/instances/"+id+"/deploy", map[string]string{"jar_path": jarPath})
 		if err != nil {
 			return nil, err
 		}
