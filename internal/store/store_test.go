@@ -152,6 +152,37 @@ func TestMissingExistingDBRequiresRecovery(t *testing.T) {
 	}
 }
 
+// Every baseline delete and restore release filters artifact_refs by ref_id,
+// which the (sha256, ref_type, ref_id) primary key cannot serve.
+func TestArtifactRefsRefIDLookupUsesIndex(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	rows, err := s.DB().Query("EXPLAIN QUERY PLAN DELETE FROM artifact_refs WHERE ref_id = ?", "baseline-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan strings.Builder
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(detail + "\n")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan.String(), "idx_artifact_refs_ref") {
+		t.Fatalf("ref_id delete does not use idx_artifact_refs_ref:\n%s", plan.String())
+	}
+}
+
 // An existing but truncated DB is indistinguishable from a brand-new one to
 // SQLite; the initialized marker is what proves it held state.
 func TestTruncatedExistingDBRequiresRecovery(t *testing.T) {
