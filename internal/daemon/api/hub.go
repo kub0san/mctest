@@ -41,7 +41,10 @@ func (h *HubAPI) ensure(w http.ResponseWriter, r *http.Request) {
 	if _, ok := requireAdmin(w, r); !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), hubStatusTimeout)
+	// A cold hub may need its whole start budget (npx craftwire serve), so
+	// ensure is not bounded by the short status timeout; the extra status
+	// timeout covers the initial probe before the spawn.
+	ctx, cancel := context.WithTimeout(r.Context(), h.Hub.StartBudget()+hubStatusTimeout)
 	defer cancel()
 	st, err := h.Hub.Ensure(ctx)
 	if err != nil {

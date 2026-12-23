@@ -186,6 +186,10 @@ func (h *Hub) startTimeout() time.Duration {
 	return h.StartTimeout
 }
 
+// StartBudget is how long a caller should allow Ensure to wait for a cold hub
+// to answer the handshake. It is the same bound the startup wait uses.
+func (h *Hub) StartBudget() time.Duration { return h.startTimeout() }
+
 func (h *Hub) pollInterval() time.Duration {
 	if h.PollInterval <= 0 {
 		return 250 * time.Millisecond
@@ -193,10 +197,37 @@ func (h *Hub) pollInterval() time.Duration {
 	return h.PollInterval
 }
 
+// lock acquires the state mutex, giving up when ctx is done. A cold hub start
+// holds the mutex for its whole wait, so status and a second ensure must never
+// block past their own deadline behind it.
+func (h *Hub) lock(ctx context.Context) bool {
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		if h.mu.TryLock() {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(h.pollInterval()):
+		}
+	}
+}
+
+// busyStatus is what a caller sees when the lock wait hit its deadline.
+func (h *Hub) busyStatus(ctx context.Context) Status {
+	return Status{Port: h.port(), Endpoint: h.Endpoint(), Version: h.version(),
+		Detail: "hub busy: " + ctx.Err().Error()}
+}
+
 // Status observes the hub port. It reports what is there and whether this Hub
 // owns it; it changes nothing.
 func (h *Hub) Status(ctx context.Context) Status {
-	h.mu.Lock()
+	if !h.lock(ctx) {
+		return h.busyStatus(ctx)
+	}
 	defer h.mu.Unlock()
 	return h.statusLocked(ctx)
 }
@@ -241,7 +272,9 @@ func (h *Hub) statusLocked(ctx context.Context) Status {
 // (a singleton is never duplicated). An incompatible or unknown listener is
 // reported with the identity that could be gathered and left running.
 func (h *Hub) Ensure(ctx context.Context) (Status, error) {
-	h.mu.Lock()
+	if !h.lock(ctx) {
+		return h.busyStatus(ctx), fmt.Errorf("CRAFTWIRE_HUB_STARTUP: %w", ctx.Err())
+	}
 	defer h.mu.Unlock()
 
 	st := h.statusLocked(ctx)
