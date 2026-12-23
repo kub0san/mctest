@@ -129,15 +129,18 @@ func (c *HTTPClient) Call(ctx context.Context, method, path string, body any) ([
 const maxAttempts = 3
 
 // call runs callOnce and retries with bounded backoff while the daemon's error
-// envelope says the same request might succeed.
+// envelope says the same request might succeed. Only idempotent methods are
+// retried automatically: a retryable TIMEOUT on a POST can arrive after the
+// daemon already performed the action, so repeating it could duplicate it.
 func (c *HTTPClient) call(ctx context.Context, method, path string, body any) ([]byte, error) {
+	retryable := method == http.MethodGet || method == http.MethodHead
 	for attempt := 0; ; attempt++ {
 		data, err := c.callOnce(ctx, method, path, body)
 		if err == nil {
 			return data, nil
 		}
 		var de *DaemonError
-		if attempt == maxAttempts-1 || !errors.As(err, &de) || !de.Retryable {
+		if !retryable || attempt == maxAttempts-1 || !errors.As(err, &de) || !de.Retryable {
 			return nil, err
 		}
 		select {

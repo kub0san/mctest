@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -100,6 +101,32 @@ func TestHTTPClientDoesNotRetryPermanentError(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("daemon calls = %d, want 1 (no retry)", calls)
+	}
+}
+
+// TestHTTPClientDoesNotRetryRetryablePost: a retryable envelope on a
+// non-idempotent request is returned as-is; repeating it could duplicate an
+// action the daemon already performed.
+func TestHTTPClientDoesNotRetryRetryablePost(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusGatewayTimeout)
+		io.WriteString(w, `{"code":"TIMEOUT","message":"start timed out","retryable":true}`)
+	}))
+	defer srv.Close()
+	c := NewHTTPClient(srv.URL, nil)
+	_, err := c.Call(context.Background(), http.MethodPost, "/api/v1/instances/x/start", nil)
+	if err == nil {
+		t.Fatal("Call succeeded, want the daemon error")
+	}
+	if calls != 1 {
+		t.Fatalf("daemon calls = %d, want 1 (no retry for POST)", calls)
+	}
+	var de *DaemonError
+	if !errors.As(err, &de) || !de.Retryable {
+		t.Fatalf("err = %v, want a *DaemonError keeping Retryable=true", err)
 	}
 }
 
