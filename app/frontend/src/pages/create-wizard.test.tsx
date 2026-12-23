@@ -131,12 +131,10 @@ describe("CreateWizard", () => {
     });
     next();
 
-    // world source: the snapshot selector is fed by its prop, seed by text.
-    const world = screen.getByLabelText(/world source/i);
-    fireEvent.change(world, { target: { value: "snapshot" } });
-    expect(screen.getByRole("option", { name: "before-pvp" })).toBeTruthy();
-    fireEvent.change(world, { target: { value: "seed" } });
-    fireEvent.change(screen.getByLabelText(/^seed$/i), { target: { value: "abc123" } });
+    // world source: only fresh is offered while the daemon accepts just that.
+    const world = screen.getByLabelText(/world source/i) as HTMLSelectElement;
+    expect([...world.options].map((option) => option.value)).toEqual(["fresh"]);
+    expect(screen.queryByRole("option", { name: "before-pvp" })).toBeNull();
     next();
 
     // lifetime policy (admin): persistent proves the admin control is wired.
@@ -160,7 +158,6 @@ describe("CreateWizard", () => {
       PluginSets: ["bridges"],
       ExplicitPlugins: ["EssentialsX", "WorldEdit"],
       ExcludePlugins: ["worldguard"],
-      WorldSource: { Kind: "seed", Path: "abc123" },
     });
     for (const forbidden of ["Owner", "CredentialID", "SessionID", "Migration"]) {
       expect(payload).not.toHaveProperty(forbidden);
@@ -171,7 +168,7 @@ describe("CreateWizard", () => {
     await waitFor(() => expect(onCreate).toHaveBeenCalled());
   });
 
-  it("refuses a non-fresh world source until its value is chosen", async () => {
+  it("offers only the world source the daemon accepts (#82)", async () => {
     render(
       <CreateWizard
         client={createClient()}
@@ -188,31 +185,13 @@ describe("CreateWizard", () => {
     await pick(/build channel/i, "STABLE");
     next(5); // java, memory, port, plugins -> world source
 
-    const nextButton = () => screen.getByRole("button", { name: "Next" }) as HTMLButtonElement;
-    const world = screen.getByLabelText(/world source/i);
-
-    // Every non-fresh kind is gated until its value exists: an empty choice
-    // must never silently fall back to a fresh world.
-    fireEvent.change(world, { target: { value: "seed" } });
-    expect(nextButton().disabled).toBe(true);
-
-    fireEvent.change(world, { target: { value: "snapshot" } });
-    expect(nextButton().disabled).toBe(true);
-    fireEvent.change(screen.getByLabelText(/snapshot/i), { target: { value: "snap-1" } });
-    expect(nextButton().disabled).toBe(false);
-
-    fireEvent.change(world, { target: { value: "baseline" } });
-    expect(nextButton().disabled).toBe(true);
-    fireEvent.change(screen.getByLabelText(/baseline/i), { target: { value: "base-1" } });
-    expect(nextButton().disabled).toBe(false);
-
-    fireEvent.change(world, { target: { value: "seed" } });
-    fireEvent.change(screen.getByLabelText(/^seed$/i), { target: { value: "abc123" } });
-    expect(nextButton().disabled).toBe(false);
-    next(); // lifetime
-    next(); // review
-
-    expect(reviewPayload().WorldSource).toEqual({ Kind: "seed", Path: "abc123" });
+    const world = screen.getByLabelText(/world source/i) as HTMLSelectElement;
+    expect([...world.options].map((option) => option.value)).toEqual(["fresh"]);
+    // Snapshot/baseline props must not become dead options the daemon rejects.
+    expect(screen.queryByRole("option", { name: "before-pvp" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "clean" })).toBeNull();
+    expect(screen.getByTestId("world-source-note").textContent).toMatch(/daemon/i);
+    expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it("hides lifetime controls for agents and always sends temporary", async () => {

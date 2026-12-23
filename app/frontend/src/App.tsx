@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { DaemonService } from "../bindings/mctest/app";
 import { createClient, type Client } from "./api/client";
 import { OverviewPage } from "./pages/Overview";
@@ -20,6 +20,7 @@ import { AppShell } from "./components/layout/AppShell";
 import { Sidebar } from "./components/layout/Sidebar";
 import { Topbar } from "./components/layout/Topbar";
 import { ShellGates } from "./components/ShellGates";
+import { InstanceDetailHeader } from "./components/InstanceDetailHeader";
 import { ConfirmDialog } from "./components/ui/ConfirmDialog";
 import { StatusBadge, type BadgeTone } from "./components/ui/StatusBadge";
 
@@ -70,6 +71,8 @@ function App() {
   const [view, setView] = useState<View>("overview");
   const [detailTab, setDetailTab] = useState<DetailTab>("overview");
   const [selectedInstanceId, setSelectedInstanceId] = useState<string | null>(null);
+  // Bumped when the detail header finishes an operation so the open tab refetches.
+  const [detailVersion, setDetailVersion] = useState(0);
   const [attempt, setAttempt] = useState(0);
   // Non-null while the stale-daemon prompt is open; holds the daemon's message.
   const [stalePrompt, setStalePrompt] = useState<string | null>(null);
@@ -251,6 +254,12 @@ function App() {
       />
       {selectedInstanceId ? (
         <section>
+          <InstanceDetailHeader
+            client={client!}
+            instanceId={selectedInstanceId}
+            onBack={back}
+            onChanged={() => setDetailVersion((n) => n + 1)}
+          />
           <nav className="tab-bar" aria-label="Instance sections">
             {DETAIL_TABS.map((t) => (
               <button
@@ -264,7 +273,9 @@ function App() {
               </button>
             ))}
           </nav>
-          {detailPage(detailTab, client!, selectedInstanceId)}
+          <Fragment key={detailVersion}>
+            {detailPage(detailTab, client!, selectedInstanceId)}
+          </Fragment>
         </section>
       ) : status !== "ready" || !client ? (
         <div data-testid="status" className="status-block">

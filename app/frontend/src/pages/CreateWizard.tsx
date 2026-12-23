@@ -16,6 +16,9 @@ import type {
   Version,
 } from "../api/types";
 import { Steps, WIZARD_STEPS } from "../components/wizard/Steps";
+import { Button } from "../components/ui/Button";
+import { Field } from "../components/ui/Field";
+import { Panel } from "../components/ui/Panel";
 import { classifyError } from "../ui/state";
 
 /** WorldChoice is one selectable snapshot or baseline world source. */
@@ -80,7 +83,9 @@ const INITIAL_DRAFT: Draft = {
   baselineId: "",
 };
 
-const WORLD_KINDS = ["fresh", "seed", "snapshot", "baseline"] as const;
+// The daemon currently accepts only a fresh world (instance/create.go); the
+// other kinds stay out of the picker until the create API supports them.
+const ACCEPTED_WORLD_KINDS = ["fresh"] as const;
 const CLEANUP_POLICIES = ["", "immediate", "timeout", "preserve-on-failure", "preserve-manual"];
 
 function field(o: JsonObject, names: string[]): string {
@@ -166,8 +171,6 @@ export function CreateWizard({
   isAdmin,
   bytecodeFloor,
   namedSets = [],
-  snapshots = [],
-  baselines = [],
   onCreate,
 }: CreateWizardProps) {
   const [step, setStep] = useState(0);
@@ -489,47 +492,23 @@ export function CreateWizard({
       case "World source":
         return (
           <div>
-            <label>
-              World source{" "}
-              <select value={draft.worldKind} onChange={(e) => set("worldKind", e.target.value)}>
-                {WORLD_KINDS.map((k) => (
+            <Field label="World source" htmlFor="world-source">
+              <select
+                id="world-source"
+                value={draft.worldKind}
+                onChange={(e) => set("worldKind", e.target.value)}
+              >
+                {ACCEPTED_WORLD_KINDS.map((k) => (
                   <option key={k} value={k}>
                     {k}
                   </option>
                 ))}
               </select>
-            </label>
-            {draft.worldKind === "seed" && (
-              <label>
-                Seed <input value={draft.seed} onChange={(e) => set("seed", e.target.value)} />
-              </label>
-            )}
-            {draft.worldKind === "snapshot" && (
-              <label>
-                Snapshot{" "}
-                <select value={draft.snapshotId} onChange={(e) => set("snapshotId", e.target.value)}>
-                  <option value="">(choose a snapshot)</option>
-                  {snapshots.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name ?? s.id}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            {draft.worldKind === "baseline" && (
-              <label>
-                Baseline{" "}
-                <select value={draft.baselineId} onChange={(e) => set("baselineId", e.target.value)}>
-                  <option value="">(choose a baseline)</option>
-                  {baselines.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.name ?? b.id}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
+            </Field>
+            <p role="status" data-testid="world-source-note">
+              The daemon accepts only a fresh world today. Seed, snapshot and baseline sources
+              are not offered until the create API supports them.
+            </p>
           </div>
         );
 
@@ -579,17 +558,16 @@ export function CreateWizard({
             <p>POST /instances will receive:</p>
             <pre data-testid="review-json">{JSON.stringify(payload, null, 2)}</pre>
             {createError && <p role="alert">{createError}</p>}
-            <button onClick={() => void submit()} disabled={creating}>
-              {creating ? "Creating…" : "Create instance"}
-            </button>
+            <Button variant="primary" onClick={() => void submit()} loading={creating}>
+              Create instance
+            </Button>
           </div>
         );
     }
   }
 
   return (
-    <section>
-      <h2>Create instance</h2>
+    <Panel title="Create instance">
       <Steps steps={WIZARD_STEPS} current={step} />
       {loadError && <p role="alert">{loadError}</p>}
       {selectedBuild && selectedBuild.channel.toUpperCase() !== "STABLE" && (
@@ -599,18 +577,18 @@ export function CreateWizard({
       )}
       <h3>{label}</h3>
       {renderStep()}
-      <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.75rem" }}>
+      <div className="row-actions" style={{ marginTop: "0.75rem" }}>
         {step > 0 && (
-          <button onClick={() => setStep((s) => s - 1)} disabled={creating}>
+          <Button variant="ghost" onClick={() => setStep((s) => s - 1)} disabled={creating}>
             Back
-          </button>
+          </Button>
         )}
         {step < WIZARD_STEPS.length - 1 && (
-          <button onClick={() => setStep((s) => s + 1)} disabled={!canAdvance}>
+          <Button variant="primary" onClick={() => setStep((s) => s + 1)} disabled={!canAdvance}>
             Next
-          </button>
+          </Button>
         )}
       </div>
-    </section>
+    </Panel>
   );
 }

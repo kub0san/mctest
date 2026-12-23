@@ -15,6 +15,7 @@ import { MetricCard } from "../components/ui/MetricCard";
 import { Panel } from "../components/ui/Panel";
 import { StatusBadge } from "../components/ui/StatusBadge";
 import { Table, TBody, TD, TH, THead, TR } from "../components/ui/Table";
+import { Toast } from "../components/ui/Toast";
 import { StateView } from "../ui/StateView";
 import { classifyError, loading, type ViewState } from "../ui/state";
 
@@ -313,8 +314,20 @@ export function Baselines({ client, stale, refreshKey = 0 }: BaselinesProps) {
                 >
                   Restore baseline
                 </Button>
-                {restore.message && <p role="status">{restore.message}</p>}
-                {restore.error && <p role="alert">{restore.error}</p>}
+                {restore.message && (
+                  <Toast
+                    message={restore.message}
+                    tone="success"
+                    onDismiss={() => setRestore(IDLE_RESTORE)}
+                  />
+                )}
+                {restore.error && (
+                  <Toast
+                    message={restore.error}
+                    tone="danger"
+                    onDismiss={() => setRestore(IDLE_RESTORE)}
+                  />
+                )}
               </>
             )}
           </StateView>

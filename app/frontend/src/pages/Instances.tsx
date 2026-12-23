@@ -8,12 +8,14 @@ import { Server } from "lucide-react";
 import type { Client } from "../api/client";
 import type { Instance, Operation } from "../api/types";
 import { OperationView, useOperationRun } from "../components/DeployControl";
-import { formatUptime, portsOf } from "../components/InstanceCard";
+import { formatUptime, lifecycleActions, portsOf } from "../components/InstanceCard";
 import { Button } from "../components/ui/Button";
 import { EmptyState } from "../components/ui/EmptyState";
 import { Field } from "../components/ui/Field";
 import { StatusBadge } from "../components/ui/StatusBadge";
 import { Table, TBody, TD, TH, THead, TR } from "../components/ui/Table";
+import { Toast } from "../components/ui/Toast";
+import { useToast } from "../components/ui/useToast";
 import { StateView } from "../ui/StateView";
 import { classifyError, loading, type ViewState } from "../ui/state";
 
@@ -29,22 +31,9 @@ export interface InstancesProps {
   onCreate?: () => void;
 }
 
-/** lifecycleActions is the state gate for the row buttons. */
-export function lifecycleActions(state: string): {
-  start: boolean;
-  stop: boolean;
-  restart: boolean;
-} {
-  switch (state.toUpperCase()) {
-    case "READY":
-      return { start: false, stop: true, restart: true };
-    case "STOPPED":
-    case "FAILED":
-      return { start: true, stop: false, restart: false };
-    default:
-      return { start: false, stop: false, restart: false };
-  }
-}
+/** lifecycleActions is the state gate for the row buttons: re-exported from
+ * InstanceCard so the detail header and this table share one rule. */
+export { lifecycleActions };
 
 /** matches narrows a row by the free-text search over id and owner. */
 function matches(instance: Instance, query: string): boolean {
@@ -67,6 +56,7 @@ export function Instances({
   const [search, setSearch] = useState("");
   const [attempt, setAttempt] = useState(0);
   const { run, start } = useOperationRun(client);
+  const { toast, notify, dismiss } = useToast();
   const busy = run.kind === "running";
 
   useEffect(() => {
@@ -88,9 +78,19 @@ export function Instances({
 
   // runAction polls the started operation to its terminal state, then refetches
   // so the row reflects what the daemon actually did.
-  const runAction = async (starter: () => Promise<Operation>) => {
+  const runAction = async (label: string, starter: () => Promise<Operation>) => {
     const done = await start(starter);
-    if (done) setAttempt((n) => n + 1);
+    if (!done) return;
+    if (done.State === "failed") {
+      const error = done.Error;
+      notify(
+        `${label} failed: ${error ? `${error.Code}: ${error.Message}` : done.ID}`,
+        "danger",
+      );
+    } else {
+      notify(`${label} succeeded.`, "success");
+    }
+    setAttempt((n) => n + 1);
   };
 
   const rows = state.kind === "ready" ? state.data : [];
@@ -133,6 +133,7 @@ export function Instances({
         </div>
       )}
       <OperationView run={run} />
+      {toast && <Toast message={toast.message} tone={toast.tone} onDismiss={dismiss} />}
       <StateView state={state} label="instances">
         {(list) => {
           if (list.length === 0) {
@@ -212,7 +213,9 @@ export function Instances({
                             <Button
                               size="sm"
                               disabled={busy}
-                              onClick={() => void runAction(() => client.lifecycle.start(instance.ID))}
+                              onClick={() =>
+                                void runAction("Start", () => client.lifecycle.start(instance.ID))
+                              }
                             >
                               Start
                             </Button>
@@ -221,7 +224,9 @@ export function Instances({
                             <Button
                               size="sm"
                               disabled={busy}
-                              onClick={() => void runAction(() => client.lifecycle.stop(instance.ID))}
+                              onClick={() =>
+                                void runAction("Stop", () => client.lifecycle.stop(instance.ID))
+                              }
                             >
                               Stop
                             </Button>
@@ -231,7 +236,9 @@ export function Instances({
                               size="sm"
                               disabled={busy}
                               onClick={() =>
-                                void runAction(() => client.lifecycle.restart(instance.ID))
+                                void runAction("Restart", () =>
+                                  client.lifecycle.restart(instance.ID),
+                                )
                               }
                             >
                               Restart

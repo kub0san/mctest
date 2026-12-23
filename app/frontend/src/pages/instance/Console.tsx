@@ -14,6 +14,9 @@ import {
   type TerminalHandle,
   type TerminalSize,
 } from "../../components/ConsoleXterm";
+import { Button } from "../../components/ui/Button";
+import { Field } from "../../components/ui/Field";
+import { Panel } from "../../components/ui/Panel";
 
 /** LOG_PAGE_LIMIT is the logs API's max page (api/logs.go). */
 const LOG_PAGE_LIMIT = 2000;
@@ -240,15 +243,18 @@ export function Console({ client, instanceId, createTerminal }: ConsoleProps) {
     : [];
 
   return (
-    <section>
-      <h2>Console</h2>
+    <Panel title="Console">
       <p data-testid="console-status">
         [{status}] buffered: <span data-testid="console-buffered">{buffered}</span> lines
       </p>
-      <label>
-        Search{" "}
-        <input value={search} onChange={(event) => setSearch(event.target.value)} />
-      </label>
+      <Field label="Search" htmlFor="console-search">
+        <input
+          id="console-search"
+          type="search"
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+        />
+      </Field>
       {matches.length > 0 && (
         <ul data-testid="console-matches">
           {matches.map((line, index) => (
@@ -264,30 +270,32 @@ export function Console({ client, instanceId, createTerminal }: ConsoleProps) {
         onData={handleTerminalData}
         onResize={handleResize}
       />
-      <label>
-        Command{" "}
-        <input
-          data-testid="console-input"
-          value={input}
-          onChange={(event) => {
-            inputRef.current = event.target.value;
-            setInput(event.target.value);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") {
-              event.preventDefault();
-              void submit();
-            } else if (event.key === "ArrowUp") {
-              event.preventDefault();
-              historyPrev();
-            } else if (event.key === "ArrowDown") {
-              event.preventDefault();
-              historyNext();
-            }
-          }}
-        />
-      </label>{" "}
-      <button onClick={() => void submit()}>Send</button>
-    </section>
+      <div className="toolbar">
+        <Field label="Command" htmlFor="console-input">
+          <input
+            id="console-input"
+            data-testid="console-input"
+            value={input}
+            onChange={(event) => {
+              inputRef.current = event.target.value;
+              setInput(event.target.value);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void submit();
+              } else if (event.key === "ArrowUp") {
+                event.preventDefault();
+                historyPrev();
+              } else if (event.key === "ArrowDown") {
+                event.preventDefault();
+                historyNext();
+              }
+            }}
+          />
+        </Field>
+        <Button onClick={() => void submit()}>Send</Button>
+      </div>
+    </Panel>
   );
 }

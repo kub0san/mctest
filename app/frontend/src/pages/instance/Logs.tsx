@@ -5,6 +5,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { Client } from "../../api/client";
+import { Button } from "../../components/ui/Button";
+import { Panel } from "../../components/ui/Panel";
 
 /** LOGS_PAGE default page size; the daemon caps limit at 2000. */
 const LOGS_PAGE = 200;
@@ -44,15 +46,18 @@ export function Logs({ client, instanceId }: LogsProps) {
   }, [client, instanceId]);
 
   return (
-    <section>
-      <h2>Logs</h2>
+    <Panel
+      title="Logs"
+      actions={
+        <Button size="sm" onClick={() => void loadMore()} disabled={loading || !hasMore}>
+          {loading ? "Loading…" : hasMore ? "Load more lines" : "End of log"}
+        </Button>
+      }
+    >
       {error && <p role="alert">Logs unavailable: {error}</p>}
       <pre data-testid="logs-lines" style={{ maxHeight: 420, overflow: "auto" }}>
         {lines.join("\n")}
       </pre>
-      <button onClick={() => void loadMore()} disabled={loading || !hasMore}>
-        {loading ? "Loading…" : hasMore ? "Load more lines" : "End of log"}
-      </button>
-    </section>
+    </Panel>
   );
 }

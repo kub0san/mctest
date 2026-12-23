@@ -25,6 +25,23 @@ export function portsOf(slot: Slot): InstancePorts {
   return { game: slot.Game, devMCP: slot.DevMCP, paperWS: slot.PaperWS };
 }
 
+/** lifecycleActions is the state gate for start/stop/restart controls. */
+export function lifecycleActions(state: string): {
+  start: boolean;
+  stop: boolean;
+  restart: boolean;
+} {
+  switch (state.toUpperCase()) {
+    case "READY":
+      return { start: false, stop: true, restart: true };
+    case "STOPPED":
+    case "FAILED":
+      return { start: true, stop: false, restart: false };
+    default:
+      return { start: false, stop: false, restart: false };
+  }
+}
+
 // shortcut: the API exposes no process start time, so uptime is approximated
 // from LastActivity; upgrade when instance state carries a StartedAt.
 export function formatUptime(lastActivity: string, now = Date.now()): string {
