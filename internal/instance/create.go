@@ -316,6 +316,11 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 
 	// Layout: instance root holds instance.json; everything the server sees
 	// lives under server\.
+	// shortcut: files are written before the dir column is CAS'd, so a destroy
+	// racing this provisioning can still leave orphan files; the durable row
+	// and mirror resurrection is closed by the CAS below. Upgrade to a
+	// per-instance lock (or a context tied to the instance) if orphan trees
+	// matter.
 	root := InstanceRoot(p.cfg.DataRoot, inst.ID, "")
 	serverDir := filepath.Join(root, "server")
 	for _, d := range []string{
@@ -389,9 +394,15 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 		}
 	}
 
-	if _, err := l.db.ExecContext(ctx, `UPDATE instances SET dir = ?, updated_at = ? WHERE id = ?`,
-		root, nowTS(), inst.ID); err != nil {
+	// CAS the durable write: a concurrent destroy that already moved the row on
+	// (CLEANUP/DELETED) must not get its directory recorded back.
+	res, err := l.db.ExecContext(ctx, `UPDATE instances SET dir = ?, updated_at = ? WHERE id = ? AND state = ?`,
+		root, nowTS(), inst.ID, string(inst.State))
+	if err != nil {
 		return run, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return run, ErrStateChanged
 	}
 	inst.Dir = root
 	l.writeMirror(ctx, inst.ID)
@@ -574,7 +585,19 @@ func (p *Provisioner) launch(ctx context.Context, inst Instance, op Operation, r
 		p.failProvision(ctx, inst, op, err)
 		return l.loadOp(ctx, op.ID)
 	}
+	// Track the process only if the row is still ours to drive: a destroy that
+	// ran during the launch must not get a live JVM attached after it finished.
 	l.mu.Lock()
+	cur, err := loadInstance(ctx, l.db, inst.ID)
+	if err != nil || cur.State != STARTING || l.stopping[inst.ID] {
+		l.mu.Unlock()
+		_ = proc.KillJob()
+		proc.Close()
+		if err != nil {
+			return Operation{}, err
+		}
+		return Operation{}, ErrStateChanged
+	}
 	l.procs[inst.ID] = proc
 	l.mu.Unlock()
 	if out, ok := proc.(processOutput); ok {
@@ -608,6 +631,18 @@ func (p *Provisioner) launch(ctx context.Context, inst Instance, op Operation, r
 		return l.loadOp(ctx, op.ID)
 	}
 	if err := l.transitionLocked(ctx, inst.ID, STARTING, EvReadinessOK); err != nil {
+		// Never leave a launched JVM untracked (or tracked by nobody) when the
+		// state moved on: release it unless another path already owns it.
+		l.mu.Lock()
+		owned := l.procs[inst.ID] == proc
+		if owned {
+			delete(l.procs, inst.ID)
+		}
+		l.mu.Unlock()
+		if owned {
+			_ = proc.KillJob()
+			proc.Close()
+		}
 		return Operation{}, err
 	}
 	// Watch the READY process from here: an early exit before this point is

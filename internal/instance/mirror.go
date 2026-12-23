@@ -110,8 +110,18 @@ func InstanceRoot(dataRoot, id, dir string) string {
 }
 
 // writeMirror refreshes instance.json after the DB commit: the DB always wins,
-// so a mirror failure is a lost convenience, never a rollback.
+// so a mirror failure is a lost convenience, never a rollback. It takes the
+// lifecycle lock so a mirror write can never recreate an instance directory
+// that a concurrent destroy just removed.
 func (l *Lifecycle) writeMirror(ctx context.Context, instanceID string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.writeMirrorLocked(ctx, instanceID)
+}
+
+// writeMirrorLocked is writeMirror for callers already holding l.mu (taking it
+// there would deadlock).
+func (l *Lifecycle) writeMirrorLocked(ctx context.Context, instanceID string) {
 	if l.cfg.DataRoot == "" {
 		return
 	}
