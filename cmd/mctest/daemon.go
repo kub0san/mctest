@@ -589,11 +589,14 @@ func readPIDFile(root string) (int, time.Time, error) {
 // every server within the configured per-server timeout, then exit) and waits
 // for the process to go. --force terminates immediately instead, skipping the
 // graceful wait and the documented risk that world data is not flushed.
+// --graceful-only fails instead of terminating when the graceful path cannot
+// complete, so callers such as the desktop restart never kill live servers.
 func daemonStop(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("daemon stop", flag.ContinueOnError)
 	e := &cliEnv{}
 	addGlobalFlags(fs, e)
 	force := fs.Bool("force", false, "terminate immediately instead of the graceful shutdown")
+	gracefulOnly := fs.Bool("graceful-only", false, "fail instead of terminating when a graceful shutdown is impossible")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -627,6 +630,9 @@ func daemonStop(args []string, stdout io.Writer) error {
 	// server and exits. The handler answers 202 immediately.
 	client := &apiClient{base: e.baseURL(root), token: e.resolveToken(root)}
 	if err := client.do(http.MethodPost, "/api/v1/shutdown", nil, nil); err != nil {
+		if *gracefulOnly {
+			return fmt.Errorf("daemon did not shut down gracefully (%w); it was left running so its servers are not killed", err)
+		}
 		// An older daemon without the endpoint: fall back to a hard stop with a
 		// warning instead of leaving it running.
 		fmt.Fprintf(stdout, "daemon shutdown request failed (%v); terminating\n", err)
@@ -640,6 +646,9 @@ func daemonStop(args []string, stdout io.Writer) error {
 	cfg, _ := config.Load(configPath(root)) // defaults when missing/invalid
 	budget := daemonStopBudget(cfg)
 	if err := waitExit(pid, budget); err != nil {
+		if *gracefulOnly {
+			return fmt.Errorf("daemon did not exit within %s (%w); it was left running so its servers are not killed", budget, err)
+		}
 		fmt.Fprintf(stdout, "daemon did not exit within %s; terminating\n", budget)
 		if err := terminate(pid, 10*time.Second); err != nil {
 			return err
