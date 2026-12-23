@@ -6,7 +6,9 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -467,5 +469,30 @@ func TestCaptureExternalStoppedHonorsContext(t *testing.T) {
 
 	if _, err := b.CaptureExternalStopped(ctx, root, CaptureProfile{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+
+// TestCaptureRefusesReparsePoint (#217): a junction inside the server tree is
+// not traversed by the walk, so capturing it would silently omit its content
+// while a restore would destroy the link. The capture must fail closed.
+func TestCaptureRefusesReparsePoint(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("junction test is windows-only")
+	}
+	b, db := newBaselineStore(t)
+	inst := captureFixture(t, b, db)
+	outside := t.TempDir()
+	writeFixtureFile(t, filepath.Join(outside, "content.dat"), "not reachable after restore")
+	link := filepath.Join(inst.ServerDir(), "world", "linked")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, outside).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J: %v\n%s", err, out)
+	}
+
+	_, err := b.CaptureStopped(context.Background(), inst.ID, KindSnapshot)
+	if err == nil || !strings.Contains(err.Error(), "linked") {
+		t.Fatalf("err = %v, want a refusal naming the reparse point", err)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM baselines`); n != 0 {
+		t.Fatalf("baselines=%d, a refused capture must not register", n)
 	}
 }

@@ -467,11 +467,14 @@ func (c *captureWriter) copyTree(rel string) error {
 		if err := c.ctx.Err(); err != nil {
 			return err
 		}
+		// A link or reparse point (symlink, Windows junction, special file) is
+		// never traversed nor copied, and a restore swaps the whole tree: it
+		// would destroy content that was never captured. Fail closed instead.
+		if d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+			return auth.Coded("INVALID_REQUEST", "capture refused: %s is a link or reparse point; its content cannot be captured", path)
+		}
 		if d.IsDir() {
 			return nil
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			return nil // a link is never traversed nor copied
 		}
 		if d.Name() == "session.lock" {
 			return nil
