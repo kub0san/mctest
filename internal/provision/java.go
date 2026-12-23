@@ -100,7 +100,13 @@ func (m *JavaMgr) Detect() ([]JavaRuntime, error) {
 	return out, nil
 }
 
-// Resolve picks the highest runtime whose major is >= minMajor.
+// Resolve picks the lowest runtime whose major is >= minMajor: the closest
+// runtime that satisfies the floor, so a server validated on Java 21 is not
+// silently moved to Java 25 just because a newer JDK is installed. Within one
+// major the copy mctest manages wins.
+//
+// shortcut: no per-instance Java pin - the choice is recomputed from what is
+// installed; persist one when an instance must run an exact JDK.
 func (m *JavaMgr) Resolve(minMajor int) (JavaRuntime, error) {
 	rts, err := m.Detect()
 	if err != nil {
@@ -108,7 +114,10 @@ func (m *JavaMgr) Resolve(minMajor int) (JavaRuntime, error) {
 	}
 	best := JavaRuntime{}
 	for _, r := range rts {
-		if r.Major >= minMajor && r.Major > best.Major {
+		if r.Major < minMajor {
+			continue
+		}
+		if best.Path == "" || r.Major < best.Major || (r.Major == best.Major && r.Managed && !best.Managed) {
 			best = r
 		}
 	}

@@ -71,14 +71,20 @@ func TestDetectToolsJavaNeverRedownloads(t *testing.T) {
 	}
 }
 
-func TestResolvePrefersHighestGE(t *testing.T) {
+func TestResolvePrefersLowestSatisfying(t *testing.T) {
 	tools := t.TempDir()
 	fakeJDK(t, tools, "zulu25", "25.0.5.1", "Azul Systems, Inc.")
 	fakeJDK(t, tools, "jdk-21", "21.0.13.1", "Eclipse Adoptium")
 	m := NewJavaMgr([]string{tools}, filepath.Join(t.TempDir(), "java"))
 
-	if r, err := m.Resolve(21); err != nil || r.Major != 25 {
-		t.Fatalf("Resolve(21) = %+v %v, want major 25", r, err)
+	// The nearest satisfying major wins: a 21 server stays on 21 even though 25
+	// is installed (the design note: the 1.21.11 lane uses Java 21). Previously
+	// Resolve took the highest, which silently ran it on 25.
+	if r, err := m.Resolve(21); err != nil || r.Major != 21 {
+		t.Fatalf("Resolve(21) = %+v %v, want major 21", r, err)
+	}
+	if r, err := m.Resolve(17); err != nil || r.Major != 21 {
+		t.Fatalf("Resolve(17) = %+v %v, want the lowest satisfying major 21", r, err)
 	}
 	if r, err := m.Resolve(25); err != nil || r.Major != 25 {
 		t.Fatalf("Resolve(25) = %+v %v", r, err)
