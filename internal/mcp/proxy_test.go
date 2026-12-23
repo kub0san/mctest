@@ -19,6 +19,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"mctest/internal/daemon"
 	"mctest/internal/daemon/api"
 	"mctest/internal/daemon/auth"
 	"mctest/internal/daemon/sessions"
@@ -119,15 +120,16 @@ func newTestDaemon(t *testing.T, opts ...daemonOption) *testDaemon {
 	})
 	ev := ws.NewEventBus(st.DB())
 	srv := &api.Server{
-		Auth:       a,
-		Sessions:   sm,
-		Lifecycle:  lc,
-		Tickets:    ws.NewTicketIssuer(),
-		Events:     ev,
-		ConfigPath: filepath.Join(dir, "config.toml"),
-		DataRoot:   dir,
-		Port:       24817,
-		StartedAt:  time.Now(),
+		Auth:        a,
+		Sessions:    sm,
+		Lifecycle:   lc,
+		Tickets:     ws.NewTicketIssuer(),
+		Events:      ev,
+		Diagnostics: &daemon.Diagnostics{Store: st, DataRoot: dir},
+		ConfigPath:  filepath.Join(dir, "config.toml"),
+		DataRoot:    dir,
+		Port:        24817,
+		StartedAt:   time.Now(),
 	}
 	for _, opt := range opts {
 		opt(srv, st, dir)

@@ -69,11 +69,21 @@ func (m *SessionManager) Register(cred auth.Credential, externalID string) (Sess
 	return s, nil
 }
 
-// Touch renews the lease after authenticated activity.
+// Touch renews the lease after authenticated activity. A closed or already
+// expired session is never revived: the sweeper may not have run yet, but the
+// lease is authoritative.
 func (m *SessionManager) Touch(id string) error {
-	_, err := m.db.Exec(`UPDATE sessions SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), lease_expires_at = ?
-		WHERE id = ? AND closed_at IS NULL`, time.Now().Add(m.lease).UTC().Format(tsFormat), id)
-	return err
+	now := time.Now()
+	res, err := m.db.Exec(`UPDATE sessions SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), lease_expires_at = ?
+		WHERE id = ? AND closed_at IS NULL AND lease_expires_at >= ?`,
+		now.Add(m.lease).UTC().Format(tsFormat), id, now.UTC().Format(tsFormat))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return auth.Coded("UNAUTHORIZED", "session is closed or expired")
+	}
+	return nil
 }
 
 // Close marks the session closed (graceful proxy exit).

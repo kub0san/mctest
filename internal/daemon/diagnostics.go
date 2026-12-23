@@ -57,8 +57,11 @@ type LogChunk struct {
 }
 
 const (
-	// logSearchMaxLines bounds one search page (the endpoint has no limit knob).
-	logSearchMaxLines = 200
+	// logSearchDefaultLines bounds one search page when the caller gives no
+	// limit (design §16.3: default 200, max 2000).
+	logSearchDefaultLines = 200
+	// logSearchMaxLines is the hard cap for one page.
+	logSearchMaxLines = 2000
 	// hubCheckTimeout bounds the hub handshake so a stuck listener cannot hang
 	// the doctor.
 	hubCheckTimeout = 3 * time.Second
@@ -294,12 +297,18 @@ func defaultDiskFree(dir string) (uint64, error) {
 }
 
 // SearchLogs scans latest.log from cursor for a case-insensitive substring,
-// returning at most 200 matching lines per call. It streams the file and keeps
-// every line bounded to 16 KiB, so a huge log is never loaded whole.
-func (d *Diagnostics) SearchLogs(ctx context.Context, instanceID, query string, cursor int64) (LogChunk, error) {
+// returning at most limit matching lines per call. It streams the file and
+// keeps every line bounded to 16 KiB, so a huge log is never loaded whole.
+func (d *Diagnostics) SearchLogs(ctx context.Context, instanceID, query string, cursor int64, limit int) (LogChunk, error) {
 	out := LogChunk{Lines: []string{}, NextCursor: cursor}
 	if cursor < 0 {
 		return out, auth.Coded("INVALID_REQUEST", "cursor must be non-negative")
+	}
+	if limit <= 0 {
+		limit = logSearchDefaultLines
+	}
+	if limit > logSearchMaxLines {
+		limit = logSearchMaxLines
 	}
 	if d.Store == nil {
 		return out, errors.New("diagnostics: store not configured")
@@ -331,7 +340,7 @@ func (d *Diagnostics) SearchLogs(ctx context.Context, instanceID, query string, 
 
 	needle := strings.ToLower(query)
 	br := bufio.NewReaderSize(f, 64*1024)
-	for len(out.Lines) < logSearchMaxLines {
+	for len(out.Lines) < limit {
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}

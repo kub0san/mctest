@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 
 	"mctest/internal/daemon/auth"
 	"mctest/internal/daemon/ws"
@@ -70,10 +71,12 @@ func (s *Server) routes() http.Handler {
 	return limitBody(auth.Protect(s.Port)(handler))
 }
 
-// withSession resolves X-Mctest-Session when a principal presents one: the
-// session row is authoritative, must be open and must belong to the presented
-// credential. It is optional here because POST /sessions runs before the agent
-// has one; ownership checks later require the resulting Principal.SessionID.
+// withSession resolves X-Mctest-Session: the session row is authoritative,
+// must be open and must belong to the presented credential. Agent principals
+// must present one outside the session endpoints themselves (which are scoped
+// by path id plus credential ownership), so an instance can never be created
+// with an empty session id and become an owner that session cleanup cannot
+// reach.
 func (s *Server) withSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, ok := auth.PrincipalFrom(r.Context())
@@ -90,6 +93,9 @@ func (s *Server) withSession(next http.Handler) http.Handler {
 			p.SessionID = sid
 			r = r.WithContext(auth.WithPrincipal(r.Context(), p))
 			_ = s.Sessions.Touch(sid)
+		} else if p.Class == "agent" && !strings.HasPrefix(r.URL.Path, "/api/v1/sessions") {
+			fail(w, "FORBIDDEN_SCOPE: agent requests require X-Mctest-Session")
+			return
 		}
 		next.ServeHTTP(w, r)
 	})

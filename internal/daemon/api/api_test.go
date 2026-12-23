@@ -168,6 +168,44 @@ func TestSessionHeaderOwnership(t *testing.T) {
 	}
 }
 
+// TestAgentRequiresSessionHeader: outside the session endpoints an agent must
+// present its session, so no instance can be created under an empty-session
+// owner; and a touch never revives an expired lease.
+func TestAgentRequiresSessionHeader(t *testing.T) {
+	d := newAPIDaemon(t)
+	tok := d.mintAgent(t, "hdr", false)
+	sess := d.openSession(t, tok)
+
+	if rr := d.request(t, http.MethodGet, "/api/v1/instances", tok, "", nil); rr.Code != http.StatusForbidden ||
+		!strings.Contains(rr.Body.String(), "FORBIDDEN_SCOPE") {
+		t.Fatalf("agent without session: %d %s, want 403 FORBIDDEN_SCOPE", rr.Code, rr.Body)
+	}
+	// The session endpoints stay reachable: they are scoped by path id and
+	// credential ownership.
+	if rr := d.request(t, http.MethodGet, "/api/v1/sessions", tok, "", nil); rr.Code != http.StatusOK {
+		t.Fatalf("agent GET /sessions without header: %d %s, want 200", rr.Code, rr.Body)
+	}
+	if rr := d.request(t, http.MethodGet, "/api/v1/instances", tok, sess, nil); rr.Code != http.StatusOK {
+		t.Fatalf("agent with session: %d %s, want 200", rr.Code, rr.Body)
+	}
+
+	// An expired lease is not renewed by touch (the sweeper may not have run).
+	expired := time.Now().Add(-time.Minute).UTC().Format("2006-01-02T15:04:05.000Z07:00")
+	if _, err := d.Store.DB().Exec(`UPDATE sessions SET lease_expires_at=? WHERE id=?`, expired, sess); err != nil {
+		t.Fatal(err)
+	}
+	if rr := d.request(t, http.MethodPost, "/api/v1/sessions/"+sess+"/touch", tok, "", nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("touch expired session: %d %s, want 401", rr.Code, rr.Body)
+	}
+	var lease string
+	if err := d.Store.DB().QueryRow(`SELECT lease_expires_at FROM sessions WHERE id=?`, sess).Scan(&lease); err != nil {
+		t.Fatal(err)
+	}
+	if lease != expired {
+		t.Fatalf("lease = %s after touch, want the expired %s unchanged", lease, expired)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Full daemon harness: real store, auth, sessions, lifecycle, WS transport and
 // the v1 server behind an httptest listener.
@@ -633,8 +671,9 @@ func TestActivityOwnerFilterIsLiteral(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// No session header: the filter is the credential prefix alone.
-			rr := d.request(t, http.MethodGet, "/api/v1/activity", mine, "", nil)
+			// The session header is required of agents now; the credential
+			// name still feeds the filter and must stay literal.
+			rr := d.request(t, http.MethodGet, "/api/v1/activity", mine, sessMine, nil)
 			if rr.Code != http.StatusOK {
 				t.Fatalf("activity: %d %s", rr.Code, rr.Body)
 			}

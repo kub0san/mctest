@@ -181,7 +181,7 @@ func TestSearchLogs(t *testing.T) {
 		writeLatestLog(t, h, id, content)
 		d := searchDiag(h)
 
-		first, err := d.SearchLogs(ctx, id, "match", 0)
+		first, err := d.SearchLogs(ctx, id, "match", 0, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -202,7 +202,7 @@ func TestSearchLogs(t *testing.T) {
 			t.Fatalf("first page = %q .. %q", first.Lines[0], first.Lines[199])
 		}
 
-		second, err := d.SearchLogs(ctx, id, "match", first.NextCursor)
+		second, err := d.SearchLogs(ctx, id, "match", first.NextCursor, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -230,7 +230,7 @@ func TestSearchLogs(t *testing.T) {
 		writeLatestLog(t, h, id, content)
 		d := searchDiag(h)
 
-		chunk, err := d.SearchLogs(ctx, id, "x", 0)
+		chunk, err := d.SearchLogs(ctx, id, "x", 0, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -246,7 +246,7 @@ func TestSearchLogs(t *testing.T) {
 		if chunk.NextCursor != int64(len(content)) {
 			t.Fatalf("NextCursor = %d, want %d (the whole line was consumed)", chunk.NextCursor, len(content))
 		}
-		next, err := d.SearchLogs(ctx, id, "x", chunk.NextCursor)
+		next, err := d.SearchLogs(ctx, id, "x", chunk.NextCursor, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -262,7 +262,7 @@ func TestSearchLogs(t *testing.T) {
 		writeLatestLog(t, h, id, content)
 		d := searchDiag(h)
 
-		chunk, err := d.SearchLogs(ctx, id, "line", 0)
+		chunk, err := d.SearchLogs(ctx, id, "line", 0, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -274,6 +274,32 @@ func TestSearchLogs(t *testing.T) {
 		}
 	})
 
+	t.Run("limit bounds one page and the cursor continues after it", func(t *testing.T) {
+		h := newHarness(t)
+		id := h.create(instance.CreateRequest{Category: instance.Temporary})
+		var b strings.Builder
+		for i := 0; i < 25; i++ {
+			fmt.Fprintf(&b, "match %02d\n", i)
+		}
+		writeLatestLog(t, h, id, b.String())
+		d := searchDiag(h)
+
+		first, err := d.SearchLogs(ctx, id, "match", 0, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(first.Lines) != 10 || first.Lines[9] != "match 09" || first.Done {
+			t.Fatalf("first page = %d lines ending %q done=%t, want 10 ending match 09", len(first.Lines), first.Lines[len(first.Lines)-1], first.Done)
+		}
+		second, err := d.SearchLogs(ctx, id, "match", first.NextCursor, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(second.Lines) != 10 || second.Lines[0] != "match 10" {
+			t.Fatalf("second page = %d lines starting %q, want match 10 (no skip)", len(second.Lines), second.Lines[0])
+		}
+	})
+
 	t.Run("no match is an empty done page at EOF", func(t *testing.T) {
 		h := newHarness(t)
 		id := h.create(instance.CreateRequest{Category: instance.Temporary})
@@ -281,7 +307,7 @@ func TestSearchLogs(t *testing.T) {
 		writeLatestLog(t, h, id, content)
 		d := searchDiag(h)
 
-		chunk, err := d.SearchLogs(ctx, id, "absent", 0)
+		chunk, err := d.SearchLogs(ctx, id, "absent", 0, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -51,11 +51,10 @@ func (h *LogsAPI) read(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out := LogChunk{Lines: []string{}, Cursor: cursor}
 	path := filepath.Join(inst.WorkingDir(h.S.DataRoot), "logs", "latest.log")
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
-		writeJSON(w, http.StatusOK, out)
+		writeJSON(w, http.StatusOK, LogChunk{Lines: []string{}, Cursor: cursor})
 		return
 	}
 	if err != nil {
@@ -63,12 +62,21 @@ func (h *LogsAPI) read(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	if cursor > 0 {
-		if _, err := f.Seek(cursor, io.SeekStart); err != nil {
+	// cursor 0 is the tail: start at the last limit lines instead of byte 0,
+	// so a default read returns recent output and the cursor continues from it.
+	start := cursor
+	if start == 0 {
+		start, err = tailStart(f, limit)
+		if err != nil {
 			writeServiceError(w, err)
 			return
 		}
 	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	out := LogChunk{Lines: []string{}, Cursor: start}
 
 	br := bufio.NewReaderSize(f, 64*1024)
 	for len(out.Lines) < limit {
@@ -83,6 +91,46 @@ func (h *LogsAPI) read(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// tailStart returns the byte offset where the last limit lines of f begin, so
+// a cursor-0 read starts at the tail. It scans backwards in fixed blocks and
+// counts newlines, so neither memory nor a single long line is unbounded.
+func tailStart(f *os.File, limit int) (int64, error) {
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil || size == 0 {
+		return 0, err
+	}
+	const block = 64 * 1024
+	buf := make([]byte, block)
+	pos := size
+	need := limit
+	// The final newline terminates the last line; it does not start one.
+	atEnd := true
+	for pos > 0 && need > 0 {
+		n := int64(block)
+		if pos < n {
+			n = pos
+		}
+		pos -= n
+		if _, err := f.ReadAt(buf[:n], pos); err != nil && !errors.Is(err, io.EOF) {
+			return 0, err
+		}
+		for i := n - 1; i >= 0; i-- {
+			switch {
+			case buf[i] != '\n':
+				atEnd = false
+			case atEnd:
+				atEnd = false
+			default:
+				need--
+				if need == 0 {
+					return pos + i + 1, nil
+				}
+			}
+		}
+	}
+	return 0, nil
 }
 
 // queryInt reads an optional query parameter, clamping to max.

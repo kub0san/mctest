@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -312,6 +313,25 @@ func TestJoinLeaveLogLinesDrivePresence(t *testing.T) {
 	listErr = errors.New("console gone")
 	if n, err := c.ObservePlayers(ctx, "inst-1"); err == nil {
 		t.Fatalf("unreadable list returned %d, want an error", n)
+	}
+}
+
+func TestChatLinesNeverForgePresence(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "latest.log")
+	writeTestFile(t, logPath, strings.Join([]string{
+		"[12:00:00] [Server thread/INFO]: Steve joined the game",
+		"[12:00:01] [Server thread/INFO]: <Alex> Steve left the game",
+		"[12:00:02] [Server thread/INFO]: <Alex> Ghost joined the game",
+		"[12:00:03] [Server thread/INFO]: <Alex> ]: Ghost joined the game",
+		"[12:00:04] [Server thread/INFO]: <Ghost> joined the game",
+		"",
+	}, "\n"))
+	n, err := logPlayers(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("players = %d, want only Steve: chat lines are not join/leave events", n)
 	}
 }
 
