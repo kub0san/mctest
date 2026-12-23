@@ -53,12 +53,14 @@ function setup(
   const systemInfo = vi.fn(async () => INFO);
   const hubStatus = vi.fn(async () => init.hub ?? HUB);
   const hubEnsure = vi.fn(async () => ({ ...(init.hub ?? HUB), spawned: true }));
+  const credentials = vi.fn(async () => ({ credentials: [] }));
   const client = {
     java: { list: listJava, install: installJava },
     settings: { get: getSettings, patch: patchSettings },
     provisioning: { providers },
     systemInfo,
     hub: { status: hubStatus, ensure: hubEnsure },
+    auth: { credentials },
   } as unknown as Client;
   return {
     client,

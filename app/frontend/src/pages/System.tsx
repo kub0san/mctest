@@ -13,6 +13,7 @@ import type {
   SettingsPatch,
   SystemInfo,
 } from "../api/types";
+import { CredentialsPanel } from "../components/CredentialsPanel";
 import { Button } from "../components/ui/Button";
 import { ConfirmDialog } from "../components/ui/ConfirmDialog";
 import { Field } from "../components/ui/Field";
@@ -50,6 +51,7 @@ export function System({ client, credentialClass, stale, refreshKey = 0 }: Syste
       {stale && <p role="alert">{stale}</p>}
       <DaemonPanel client={client} refreshKey={refreshKey} />
       <HubPanel client={client} isAdmin={isAdmin} refreshKey={refreshKey} />
+      <CredentialsPanel client={client} isAdmin={isAdmin} refreshKey={refreshKey} />
       <Panel title="Environment">
         <nav className="tab-bar" aria-label="System sections">
           {TABS.map((t) => (
