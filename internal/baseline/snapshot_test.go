@@ -341,6 +341,41 @@ func freePort(t *testing.T) int {
 	return port
 }
 
+// TestListDoesNotLoadManifests (#171): List is one summary query. A row whose
+// stored manifest is unreadable still lists with its summary columns, and Get
+// stays the only reader that validates the manifest.
+func TestListDoesNotLoadManifests(t *testing.T) {
+	b, db := newBaselineStore(t)
+	inst := captureFixture(t, b, db)
+	bl, err := b.CaptureStopped(context.Background(), inst.ID, KindSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE baselines SET manifest_json = '{not json' WHERE id = ?`, bl.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := b.List(context.Background(), "")
+	if err != nil {
+		t.Fatalf("List loaded a manifest: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("List = %d rows, want 1", len(got))
+	}
+	if g := got[0]; g.ID != bl.ID || g.Kind != bl.Kind || g.State != BaselineReady ||
+		g.Owner != "user" || g.InstanceID != inst.ID || g.CreatedAt.IsZero() || g.Dir == "" {
+		t.Fatalf("summary row = %+v", got[0])
+	}
+	// Owner scoping is unchanged.
+	if rows, err := b.List(context.Background(), "someone-else"); err != nil || len(rows) != 0 {
+		t.Fatalf("foreign owner: %d rows, err %v", len(rows), err)
+	}
+	// Get still parses (and here rejects) the manifest.
+	if _, err := b.Get(context.Background(), bl.ID); err == nil {
+		t.Fatal("Get must still parse the manifest")
+	}
+}
+
 func TestCaptureExternalStoppedNeverUsesInstanceID(t *testing.T) {
 	b, db := newBaselineStore(t)
 	root := t.TempDir()
