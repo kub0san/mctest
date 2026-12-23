@@ -21,22 +21,25 @@ export function EulaDialog({ client, isAdmin, onAccepted }: EulaDialogProps) {
   const [accepted, setAccepted] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const notified = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
+    setError("");
     client.eula
       .status()
       .then((st) => {
         if (!cancelled) setStatus(st);
       })
       .catch((err: unknown) => {
+        // Keep the gate closed on a failed fetch: only a retry may reopen it.
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
       });
     return () => {
       cancelled = true;
     };
-  }, [client]);
+  }, [client, attempt]);
 
   const open = !accepted && !(status?.Accepted ?? false);
 
@@ -93,6 +96,11 @@ export function EulaDialog({ client, isAdmin, onAccepted }: EulaDialogProps) {
           </p>
         )}
         {error && <p role="alert">{error}</p>}
+        {!status && (
+          <button onClick={() => setAttempt((n) => n + 1)} disabled={busy}>
+            Retry status
+          </button>
+        )}
       </div>
     </div>
   );

@@ -95,6 +95,39 @@ describe("EulaDialog", () => {
     expect(screen.getByTestId("eula-reason").textContent).toContain("EULA_NOT_ACCEPTED");
   });
 
+  it("retries after a failed status fetch instead of staying blocked forever", async () => {
+    const status = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("daemon hiccup"))
+      .mockResolvedValueOnce({
+        Accepted: false,
+        Reason: "EULA_NOT_ACCEPTED",
+        Acceptance: null,
+      } satisfies EulaStatus);
+    const accept = vi.fn(async () => ACCEPTANCE);
+    const client = { eula: { status, accept } } as unknown as Client;
+    render(
+      <StartGate
+        dialog={(unlock) => <EulaDialog client={client} isAdmin onAccepted={unlock} />}
+      />,
+    );
+
+    expect(startButton().disabled).toBe(true);
+    expect((await screen.findByRole("alert")).textContent).toContain("daemon hiccup");
+    // A failed status fetch never fakes acceptance or unlocks start.
+    expect(startButton().disabled).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: /accept eula/i }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: /retry status/i }));
+
+    expect(await screen.findByText(/EULA_NOT_ACCEPTED/)).toBeTruthy();
+    await waitFor(() => expect(status).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole("button", { name: /accept eula/i }));
+    await waitFor(() => expect(startButton().disabled).toBe(false));
+  });
+
   it("renders nothing once the EULA is already accepted", async () => {
     const client = eulaClient({ Accepted: true, Reason: "", Acceptance: ACCEPTANCE });
     render(<EulaDialog client={client} isAdmin={false} />);
@@ -228,6 +261,24 @@ describe("RecoveredDialog", () => {
       async () => recoveryReport(),
     );
     render(<RecoveredDialog client={client} isAdmin onConfirmed={onConfirmed} />);
+
+    await waitFor(() => expect(onConfirmed).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId("recovery-dialog")).toBeNull();
+  });
+
+  it("retries after a failed status fetch and reopens the gate when clean", async () => {
+    const onConfirmed = vi.fn();
+    const get = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("daemon hiccup"))
+      .mockResolvedValueOnce(recoveryReport({ mode: "NORMAL" }));
+    const client = recoveryClient(get, async () => recoveryReport());
+    render(<RecoveredDialog client={client} isAdmin onConfirmed={onConfirmed} />);
+
+    expect((await screen.findByRole("alert")).textContent).toContain("daemon hiccup");
+    expect(onConfirmed).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /retry status/i }));
 
     await waitFor(() => expect(onConfirmed).toHaveBeenCalledTimes(1));
     expect(screen.queryByTestId("recovery-dialog")).toBeNull();
