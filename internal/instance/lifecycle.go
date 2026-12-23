@@ -1201,6 +1201,13 @@ func (l *Lifecycle) watchProcessStart(instanceID string, proc Process, op Operat
 	if err != nil {
 		return
 	}
+	switch inst.State {
+	case STARTING, READY:
+	default:
+		// STOPPING is left to the stop path, which owns the handle: reaping it
+		// here would turn a failed stop into a false success.
+		return
+	}
 	delete(l.procs, instanceID)
 	proc.Close()
 	switch inst.State {
