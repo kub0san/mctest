@@ -2,6 +2,8 @@ package fsutil
 
 import (
 	"archive/zip"
+	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,6 +78,45 @@ func TestExtractZipRejectsUnsafeEntries(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestExtractOneEnforcesActualBytes: the budget is enforced on the bytes the
+// reader actually yields, so a stream that expands past the declared size is
+// still stopped and leaves nothing on disk. A full archive cannot exercise
+// this: archive/zip itself rejects reads past the declared size.
+func TestExtractOneEnforcesActualBytes(t *testing.T) {
+	dir := t.TempDir()
+	read := func(n int) io.Reader { return bytes.NewReader(make([]byte, n)) }
+
+	t.Run("per-entry cap", func(t *testing.T) {
+		target := filepath.Join(dir, "entry.bin")
+		n, err := extractOne("entry.bin", read(2048), target, 1024, 1<<20)
+		if n != 0 || err == nil || !strings.Contains(err.Error(), "ENTRY_TOO_LARGE") {
+			t.Fatalf("n=%d err=%v, want ENTRY_TOO_LARGE", n, err)
+		}
+		if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+			t.Fatalf("oversized entry left on disk: %v", statErr)
+		}
+	})
+
+	t.Run("running expanded budget", func(t *testing.T) {
+		target := filepath.Join(dir, "expanded.bin")
+		n, err := extractOne("expanded.bin", read(900), target, 1024, 500)
+		if n != 0 || err == nil || !strings.Contains(err.Error(), "EXPANDED_TOO_LARGE") {
+			t.Fatalf("n=%d err=%v, want EXPANDED_TOO_LARGE", n, err)
+		}
+		if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+			t.Fatalf("over-budget entry left on disk: %v", statErr)
+		}
+	})
+
+	t.Run("within budget", func(t *testing.T) {
+		target := filepath.Join(dir, "ok.bin")
+		n, err := extractOne("ok.bin", read(300), target, 1024, 500)
+		if err != nil || n != 300 {
+			t.Fatalf("n=%d err=%v, want 300 bytes written", n, err)
+		}
+	})
 }
 
 func TestExtractZipNestedJarIsPlainFile(t *testing.T) {
