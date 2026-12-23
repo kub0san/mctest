@@ -172,10 +172,17 @@ func (m *SessionManager) ExpireSweep() ([]Session, error) {
 	return out, nil
 }
 
-// List returns every session row, open and closed, ordered by id.
-func (m *SessionManager) List() ([]Session, error) {
-	rows, err := m.db.Query(`SELECT id, credential_id, COALESCE(external_id,''), owner, lease_expires_at, closed_at
-		FROM sessions ORDER BY id`)
+// List returns session rows, open and closed, ordered by id. A non-empty
+// credentialID restricts the result to that credential's sessions.
+func (m *SessionManager) List(credentialID string) ([]Session, error) {
+	query := `SELECT id, credential_id, COALESCE(external_id,''), owner, lease_expires_at, closed_at
+		FROM sessions`
+	args := []any{}
+	if credentialID != "" {
+		query += ` WHERE credential_id = ?`
+		args = append(args, credentialID)
+	}
+	rows, err := m.db.Query(query+` ORDER BY id`, args...)
 	if err != nil {
 		return nil, err
 	}

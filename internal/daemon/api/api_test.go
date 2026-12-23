@@ -110,6 +110,41 @@ func TestAgentCredentialAndSessionFlow(t *testing.T) {
 	}
 }
 
+// TestSessionListScopedToCredential: GET /sessions is "agent: own" in the
+// route matrix - an agent sees only its credential's rows, admins see all.
+func TestSessionListScopedToCredential(t *testing.T) {
+	d := newAPIDaemon(t)
+	tokA := d.mintAgent(t, "la", false)
+	sessA := d.openSession(t, tokA)
+	tokB := d.mintAgent(t, "lb", false)
+	sessB := d.openSession(t, tokB)
+
+	list := func(token string) []sessions.Session {
+		t.Helper()
+		rr := d.request(t, http.MethodGet, "/api/v1/sessions", token, "", nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET /sessions: %d %s", rr.Code, rr.Body)
+		}
+		var out []sessions.Session
+		if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	if own := list(tokA); len(own) != 1 || own[0].ID != sessA {
+		t.Fatalf("agent A sessions = %+v, want only %s", own, sessA)
+	}
+	all := list(d.Admin)
+	seen := map[string]bool{}
+	for _, s := range all {
+		seen[s.ID] = true
+	}
+	if !seen[sessA] || !seen[sessB] {
+		t.Fatalf("admin sessions = %+v, want %s and %s", all, sessA, sessB)
+	}
+}
+
 // TestMCPRejectsAdminCredential: the MCP proxy path (POST /api/v1/sessions)
 // refuses an admin-class credential; only agent credentials may register a
 // session (#18).

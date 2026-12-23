@@ -22,7 +22,18 @@ func (h *SessionsAPI) RegisterRoutes(mux *http.ServeMux) {
 }
 
 func (h *SessionsAPI) list(w http.ResponseWriter, r *http.Request) {
-	out, err := h.Sessions.List()
+	p, ok := auth.PrincipalFrom(r.Context())
+	if !ok {
+		fail(w, "UNAUTHORIZED")
+		return
+	}
+	// Agents see only their own sessions; admins and internal principals see
+	// every row (same rule as touch/close ownership).
+	credentialID := p.CredentialID
+	if p.Internal || p.Class == "admin" {
+		credentialID = ""
+	}
+	out, err := h.Sessions.List(credentialID)
 	if err != nil {
 		writeServiceError(w, err)
 		return
