@@ -276,13 +276,84 @@ export type Settings = JsonObject;
 /** SettingsPatch is a partial Settings keyed by the same field names. */
 export type SettingsPatch = JsonObject;
 
-/** Provider/Version/Baseline/Project/HubStatus rows are owned by their
- * publishing tasks (P2.5, P5.x, P4.3) and have no Go shape yet. */
+/** Provider/Version rows are owned by their publishing tasks (P2.5, P5.x)
+ * and have no Go shape yet. */
 export type Provider = JsonObject;
 export type Version = JsonObject;
-export type Baseline = JsonObject;
-export type Project = JsonObject;
-export type HubStatus = JsonObject;
+
+/** Project is one registered buildable repository (project/registry.go). */
+export interface Project {
+  dir: string;
+  task: string;
+  jar_glob: string;
+  timeout_ns: number;
+}
+
+/** ProjectsPage is GET /projects' body (api/projects.go). */
+export interface ProjectsPage {
+  projects: Project[];
+}
+
+/** BuildArtifact is POST /projects/{id}/build's body (project/artifact.go). */
+export interface BuildArtifact {
+  id: string;
+  project_id: string;
+  sha256: string;
+  path: string;
+  size: number;
+  log?: string;
+  created_at: string;
+}
+
+/** BaselineManifest is a baseline's stored manifest (baseline/manifest.go).
+ * Only the fields the UI reads are typed; unknown ones are ignored. */
+export interface BaselineManifest {
+  id?: string;
+  kind?: string;
+  created_at?: string;
+  owner?: string;
+  instance_id?: string;
+  files?: unknown[];
+  jars?: unknown[];
+  world_dirs?: string[];
+  plugin_data_dirs?: string[];
+  sanitized?: boolean;
+  partially_sanitized?: boolean;
+  allowed_identities?: { name: string; uuid?: string }[];
+  sanitized_categories?: string[];
+  unsanitized_categories?: string[];
+}
+
+/** Baseline is one captured baseline (baseline/manifest.go). */
+export interface Baseline {
+  id: string;
+  kind: string;
+  state: string;
+  instance_id?: string;
+  owner: string;
+  dir: string;
+  manifest: BaselineManifest;
+  created_at: string;
+}
+
+/** RestoreReply is POST /baselines/{id}/restore's body (api/baselines.go). */
+export interface RestoreReply {
+  ok: boolean;
+}
+
+/** HubStatus is GET /hub and POST /hub/ensure's body (api/hub.go). */
+export interface HubStatus {
+  port: number;
+  endpoint: string;
+  listening: boolean;
+  healthy: boolean;
+  compatible: boolean;
+  owned: boolean;
+  spawned: boolean;
+  version: string;
+  instances: number;
+  detail: string;
+}
 
 /** SnapshotRequest is POST /instances/{id}/snapshot's body. */
 export interface SnapshotRequest {

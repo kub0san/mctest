@@ -1,12 +1,28 @@
-// System: the daemon's runtime environment - the JDK registry (install is
-// admin-only), the configured provisioning providers, and config.toml
-// settings (admin-only; secrets are write-only and never echoed).
+// System: the daemon's runtime environment - daemon identity, the Craftwire
+// hub, the JDK registry (install is admin-only), the configured provisioning
+// providers, and config.toml settings (admin-only; secrets are write-only and
+// never echoed).
 
 import { useEffect, useState } from "react";
 import { ApiError, type Client } from "../api/client";
-import type { JavaRuntime, Provider, Settings, SettingsPatch } from "../api/types";
+import type {
+  HubStatus,
+  JavaRuntime,
+  Provider,
+  Settings,
+  SettingsPatch,
+  SystemInfo,
+} from "../api/types";
+import { Button } from "../components/ui/Button";
+import { ConfirmDialog } from "../components/ui/ConfirmDialog";
+import { Field } from "../components/ui/Field";
+import { MetricCard } from "../components/ui/MetricCard";
+import { Panel } from "../components/ui/Panel";
+import { StatusBadge, type BadgeTone } from "../components/ui/StatusBadge";
+import { Table, TBody, TD, TH, THead, TR } from "../components/ui/Table";
 import { StateView } from "../ui/StateView";
 import { classifyError, fromData, loading, type ViewState } from "../ui/state";
+import { formatSeconds } from "./Overview";
 
 type Tab = "java" | "downloads" | "settings";
 
@@ -18,11 +34,11 @@ const TABS: { id: Tab; label: string }[] = [
 
 export interface SystemProps {
   client: Client;
-  /** APIConfig Class: "admin" or "agent"; gates install and settings writes. */
+  /** APIConfig Class: "admin" or "agent"; gates install, hub and settings writes. */
   credentialClass: string;
   /** Events-stream problem shown above the tabs. */
   stale?: string | null;
-  /** Bumped on resync: refetch the open tab. */
+  /** Bumped on resync: refetch the open tab and the daemon/hub panels. */
   refreshKey?: number;
 }
 
@@ -30,22 +46,219 @@ export function System({ client, credentialClass, stale, refreshKey = 0 }: Syste
   const [tab, setTab] = useState<Tab>("java");
   const isAdmin = credentialClass === "admin";
   return (
-    <section>
-      <h2>System</h2>
+    <section className="page-stack">
       {stale && <p role="alert">{stale}</p>}
-      <nav style={{ display: "flex", gap: "0.5rem", margin: "0.5rem 0 1rem" }}>
-        {TABS.map((t) => (
-          <button key={t.id} onClick={() => setTab(t.id)} aria-pressed={tab === t.id}>
-            {t.label}
-          </button>
-        ))}
-      </nav>
-      {tab === "java" && <JavaTab client={client} isAdmin={isAdmin} refreshKey={refreshKey} />}
-      {tab === "downloads" && <DownloadsTab client={client} refreshKey={refreshKey} />}
-      {tab === "settings" && (
-        <SettingsTab client={client} isAdmin={isAdmin} refreshKey={refreshKey} />
-      )}
+      <DaemonPanel client={client} refreshKey={refreshKey} />
+      <HubPanel client={client} isAdmin={isAdmin} refreshKey={refreshKey} />
+      <Panel title="Environment">
+        <nav className="tab-bar" aria-label="System sections">
+          {TABS.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              className={`tab${tab === t.id ? " is-active" : ""}`}
+              onClick={() => setTab(t.id)}
+              aria-pressed={tab === t.id}
+            >
+              {t.label}
+            </button>
+          ))}
+        </nav>
+        {tab === "java" && <JavaTab client={client} isAdmin={isAdmin} refreshKey={refreshKey} />}
+        {tab === "downloads" && <DownloadsTab client={client} refreshKey={refreshKey} />}
+        {tab === "settings" && (
+          <SettingsTab client={client} isAdmin={isAdmin} refreshKey={refreshKey} />
+        )}
+      </Panel>
     </section>
+  );
+}
+
+function DaemonPanel({ client, refreshKey }: { client: Client; refreshKey: number }) {
+  const [state, setState] = useState<ViewState<SystemInfo>>(loading());
+
+  useEffect(() => {
+    let cancelled = false;
+    setState(loading());
+    client.systemInfo()
+      .then((info) => {
+        if (!cancelled) setState({ kind: "ready", data: info });
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setState(classifyError(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, refreshKey]);
+
+  return (
+    <Panel title="Daemon">
+      <StateView state={state} label="daemon info">
+        {(info) => (
+          <div className="metric-row">
+            <MetricCard label="Version" value={info.version} hint={info.commit || undefined} />
+            <MetricCard label="Platform" value={info.platform} />
+            <MetricCard label="Go" value={info.go_version} />
+            <MetricCard label="Uptime" value={formatSeconds(info.uptime_seconds)} />
+            <MetricCard label="Daemon port" value={info.daemon_port} />
+            <MetricCard label="Started" value={info.started_at} />
+          </div>
+        )}
+      </StateView>
+    </Panel>
+  );
+}
+
+interface HubRow {
+  port: number;
+  endpoint: string;
+  listening: boolean;
+  healthy: boolean;
+  compatible: boolean;
+  owned: boolean;
+  spawned: boolean;
+  version: string;
+  instances: number;
+  detail: string;
+}
+
+/** hubRow narrows the hub status object; unknown fields are ignored. */
+function hubRow(raw: HubStatus): HubRow {
+  const record = raw as unknown as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  const num = (v: unknown) => (typeof v === "number" ? v : 0);
+  const flag = (v: unknown) => v === true;
+  return {
+    port: num(record.port),
+    endpoint: str(record.endpoint),
+    listening: flag(record.listening),
+    healthy: flag(record.healthy),
+    compatible: flag(record.compatible),
+    owned: flag(record.owned),
+    spawned: flag(record.spawned),
+    version: str(record.version),
+    instances: num(record.instances),
+    detail: str(record.detail),
+  };
+}
+
+function hubBadge(row: HubRow): { tone: BadgeTone; label: string } {
+  if (!row.listening) return { tone: "neutral", label: "Hub not running" };
+  if (!row.compatible) return { tone: "warning", label: "Hub incompatible" };
+  if (!row.healthy) return { tone: "warning", label: "Hub unhealthy" };
+  if (!row.owned) return { tone: "info", label: "Hub external" };
+  return { tone: "success", label: "Hub healthy" };
+}
+
+function HubPanel({
+  client,
+  isAdmin,
+  refreshKey,
+}: {
+  client: Client;
+  isAdmin: boolean;
+  refreshKey: number;
+}) {
+  const [state, setState] = useState<ViewState<HubRow>>(loading());
+  const [confirming, setConfirming] = useState(false);
+  const [ensuring, setEnsuring] = useState(false);
+  const [ensureError, setEnsureError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setState(loading());
+    client.hub
+      .status()
+      .then((raw) => {
+        if (!cancelled) setState({ kind: "ready", data: hubRow(raw) });
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setState(classifyError(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, refreshKey]);
+
+  const ensure = async () => {
+    setConfirming(false);
+    setEnsuring(true);
+    setEnsureError(null);
+    try {
+      setState({ kind: "ready", data: hubRow(await client.hub.ensure()) });
+    } catch (err: unknown) {
+      setEnsureError(
+        err instanceof ApiError
+          ? `${err.code}: ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : String(err),
+      );
+    } finally {
+      setEnsuring(false);
+    }
+  };
+
+  const badge = state.kind === "ready" ? hubBadge(state.data) : null;
+
+  return (
+    <Panel
+      title="Craftwire hub"
+      actions={
+        <Button
+          onClick={() => setConfirming(true)}
+          disabled={!isAdmin || ensuring}
+          loading={ensuring}
+        >
+          Ensure hub
+        </Button>
+      }
+    >
+      <StateView state={state} label="hub status">
+        {(row) => (
+          <>
+            <div className="metric-row">
+              <MetricCard
+                label="Status"
+                value={
+                  <StatusBadge
+                    state={row.listening ? "ready" : "stopped"}
+                    tone={hubBadge(row).tone}
+                    label={hubBadge(row).label}
+                  />
+                }
+              />
+              <MetricCard
+                label="Endpoint"
+                value={row.endpoint || "-"}
+                hint={`port ${row.port}`}
+              />
+              <MetricCard label="Version" value={row.version || "-"} />
+              <MetricCard label="Instances" value={row.instances} />
+              <MetricCard
+                label="Owned"
+                value={row.owned ? "yes" : "no"}
+                hint={row.spawned ? "spawned by this daemon" : undefined}
+              />
+            </div>
+            {row.detail && <p>{row.detail}</p>}
+          </>
+        )}
+      </StateView>
+      {badge && !isAdmin && (
+        <p role="status">Only an admin can start the hub; status above is read-only.</p>
+      )}
+      {ensureError && <p role="alert">{ensureError}</p>}
+      <ConfirmDialog
+        open={confirming}
+        title="Start the Craftwire hub?"
+        description="The daemon starts a hub on the configured port when it is free. A hub already listening is reported, never replaced."
+        confirmLabel="Start hub"
+        onConfirm={() => void ensure()}
+        onCancel={() => setConfirming(false)}
+      />
+    </Panel>
   );
 }
 
@@ -97,33 +310,39 @@ function JavaTab({
     <div>
       <StateView state={state} label="Java runtimes">
         {(runtimes) => (
-          <table>
-            <thead>
-              <tr>
-                <th>Major</th>
-                <th>Version</th>
-                <th>Implementor</th>
-                <th>Path</th>
-                <th>Managed</th>
-              </tr>
-            </thead>
-            <tbody>
+          <Table>
+            <THead>
+              <TR>
+                <TH>Major</TH>
+                <TH>Version</TH>
+                <TH>Implementor</TH>
+                <TH>Path</TH>
+                <TH>Managed</TH>
+              </TR>
+            </THead>
+            <TBody>
               {runtimes.map((rt) => (
-                <tr key={rt.Path} data-testid={`java-runtime-${rt.Major}`}>
-                  <td>{rt.Major}</td>
-                  <td>{rt.Version}</td>
-                  <td>{rt.Implementor}</td>
-                  <td>{rt.Path}</td>
-                  <td>{rt.Managed ? "managed" : "external"}</td>
-                </tr>
+                <TR key={rt.Path} data-testid={`java-runtime-${rt.Major}`}>
+                  <TD>{rt.Major}</TD>
+                  <TD>{rt.Version}</TD>
+                  <TD>{rt.Implementor}</TD>
+                  <TD>{rt.Path}</TD>
+                  <TD>{rt.Managed ? "managed" : "external"}</TD>
+                </TR>
               ))}
-            </tbody>
-          </table>
+            </TBody>
+          </Table>
         )}
       </StateView>
-      <fieldset style={{ marginTop: "1rem" }}>
-        <legend>Install a JDK</legend>
-        <label htmlFor="java-major">Java major version</label>{" "}
+      <Field
+        label="Java major version"
+        htmlFor="java-major"
+        hint={
+          !isAdmin
+            ? "Admin credential required to install Java runtimes; the list above is read-only."
+            : undefined
+        }
+      >
         <input
           id="java-major"
           type="number"
@@ -131,17 +350,16 @@ function JavaTab({
           value={major}
           onChange={(e) => setMajor(e.target.value)}
           disabled={!isAdmin}
-        />{" "}
-        <button onClick={() => void install()} disabled={!isAdmin || installing}>
-          Install Java
-        </button>
-        {!isAdmin && (
-          <p role="status">
-            Admin credential required to install Java runtimes; the list above is read-only.
-          </p>
-        )}
-        {installError && <p role="alert">{installError}</p>}
-      </fieldset>
+        />
+      </Field>
+      <Button
+        onClick={() => void install()}
+        disabled={!isAdmin || installing}
+        loading={installing}
+      >
+        Install Java
+      </Button>
+      {installError && <p role="alert">{installError}</p>}
     </div>
   );
 }
@@ -353,47 +571,44 @@ function SettingsTab({
                 const secret = isSecret(key, value);
                 const id = `setting-${key}`;
                 return (
-                  <div key={key} data-testid={`setting-field-${key}`} style={{ margin: "0.5rem 0" }}>
-                    <label htmlFor={id} style={{ display: "inline-block", minWidth: 220 }}>
+                  <div key={key} data-testid={`setting-field-${key}`} className="field">
+                    <label htmlFor={id} className="field-label">
                       {key}
                     </label>
-                    {typeof value === "boolean" ? (
-                      <input
-                        id={id}
-                        type="checkbox"
-                        checked={draft[key] === "true"}
-                        onChange={(e) =>
-                          setDraft((d) => ({ ...d, [key]: String(e.target.checked) }))
-                        }
-                        disabled={!isAdmin}
-                      />
-                    ) : (
-                      <input
-                        id={id}
-                        type={typeof value === "number" ? "number" : "text"}
-                        value={draft[key] ?? ""}
-                        placeholder={secret ? "•••• (write-only; type to replace)" : undefined}
-                        onChange={(e) => setDraft((d) => ({ ...d, [key]: e.target.value }))}
-                        disabled={!isAdmin}
-                        style={{ minWidth: 320 }}
-                      />
-                    )}
-                    {secret && <span style={{ color: "#7f8bb5" }}> write-only; never shown.</span>}
+                    <div className="field-control">
+                      {typeof value === "boolean" ? (
+                        <input
+                          id={id}
+                          type="checkbox"
+                          checked={draft[key] === "true"}
+                          onChange={(e) =>
+                            setDraft((d) => ({ ...d, [key]: String(e.target.checked) }))
+                          }
+                          disabled={!isAdmin}
+                        />
+                      ) : (
+                        <input
+                          id={id}
+                          type={typeof value === "number" ? "number" : "text"}
+                          value={draft[key] ?? ""}
+                          placeholder={secret ? "•••• (write-only; type to replace)" : undefined}
+                          onChange={(e) => setDraft((d) => ({ ...d, [key]: e.target.value }))}
+                          disabled={!isAdmin}
+                        />
+                      )}
+                    </div>
+                    {secret && <p className="field-hint">write-only; never shown.</p>}
                     {fieldErrors[key] && (
-                      <p
-                        role="alert"
-                        data-testid={`field-error-${key}`}
-                        style={{ color: "#ff8a8a", margin: "0.2rem 0 0" }}
-                      >
+                      <p role="alert" data-testid={`field-error-${key}`} className="field-error">
                         {fieldErrors[key]}
                       </p>
                     )}
                   </div>
                 );
               })}
-              <button type="submit" disabled={!isAdmin || saving}>
+              <Button type="submit" variant="primary" disabled={!isAdmin || saving} loading={saving}>
                 Save settings
-              </button>
+              </Button>
               {patchError && <p role="alert">{patchError}</p>}
             </form>
           );

@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { Layers } from "lucide-react";
 import { DaemonService } from "../bindings/mctest/app";
 import { createClient, type Client } from "./api/client";
 import { OverviewPage } from "./pages/Overview";
 import { Instances } from "./pages/Instances";
 import { AgentActivity } from "./pages/AgentActivity";
+import { Baselines } from "./pages/Baselines";
 import { Projects } from "./pages/Projects";
 import { System } from "./pages/System";
 import { CreateWizard } from "./pages/CreateWizard";
@@ -21,7 +21,6 @@ import { Sidebar } from "./components/layout/Sidebar";
 import { Topbar } from "./components/layout/Topbar";
 import { ShellGates } from "./components/ShellGates";
 import { ConfirmDialog } from "./components/ui/ConfirmDialog";
-import { EmptyState } from "./components/ui/EmptyState";
 import { StatusBadge, type BadgeTone } from "./components/ui/StatusBadge";
 
 type Status = "starting" | "ready" | "stale" | "error";
@@ -205,13 +204,7 @@ function App() {
           />
         );
       case "baselines":
-        return (
-          <EmptyState
-            icon={Layers}
-            title="Baselines"
-            description="Baseline management arrives in a later phase."
-          />
-        );
+        return <Baselines client={readyClient} stale={stale} refreshKey={resyncCount} />;
       case "activity":
         return <AgentActivity client={readyClient} stale={stale} refreshKey={resyncCount} />;
       case "system":

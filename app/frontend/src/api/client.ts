@@ -60,9 +60,15 @@ async function apiErrorFrom(resp: Response): Promise<ApiError> {
     const [code, ...rest] = text.split(":");
     payload = { code: code.trim(), message: rest.join(":").trim() };
   }
+  // Some handlers (hub ensure) write {"error": "..."} instead of the envelope.
+  const errorField = (payload as { error?: unknown }).error;
   return new ApiError({
     code: payload.code || CODE_BY_STATUS[resp.status] || `HTTP_${resp.status}`,
-    message: payload.message || text.trim() || `HTTP ${resp.status}`,
+    message:
+      payload.message ||
+      (typeof errorField === "string" ? errorField : "") ||
+      text.trim() ||
+      `HTTP ${resp.status}`,
     status: resp.status,
     retryable: payload.retryable,
     diagnostics: payload.diagnostics,
@@ -242,19 +248,21 @@ export function createClient(baseURL: string, token: string) {
     },
 
     baselines: {
+      /** The daemon currently ignores the instance query; pages filter rows. */
       list: (instanceId?: string) =>
         request<T.Baseline[]>("GET", "/baselines", { query: { instance: instanceId } }),
-      create: (req: T.BaselineRequest) => request<T.Operation>("POST", "/baselines", { body: req }),
+      create: (req: T.BaselineRequest) => request<T.Baseline>("POST", "/baselines", { body: req }),
       get: (id: string) => request<T.Baseline>("GET", `/baselines/${enc(id)}`),
       restore: (id: string, req: T.RestoreRequest) =>
-        request<T.Operation>("POST", `/baselines/${enc(id)}/restore`, { body: req }),
+        request<T.RestoreReply>("POST", `/baselines/${enc(id)}/restore`, { body: req }),
     },
 
     projects: {
-      list: () => request<T.Project[]>("GET", "/projects"),
-      build: (id: string) => request<T.Operation>("POST", `/projects/${enc(id)}/build`),
+      list: () => request<T.ProjectsPage>("GET", "/projects"),
+      build: (id: string) => request<T.BuildArtifact>("POST", `/projects/${enc(id)}/build`),
+      // Deploy is synchronous on the daemon and answers 204: nothing to poll.
       deploy: (instanceId: string, jarPath: string) =>
-        request<T.Operation>("POST", `/instances/${enc(instanceId)}/deploy`, {
+        request<void>("POST", `/instances/${enc(instanceId)}/deploy`, {
           body: { jar_path: jarPath },
         }),
     },
