@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"mctest/internal/fsutil"
@@ -33,6 +34,22 @@ type JavaMgr struct {
 	Client      *http.Client
 	UA          string
 	DiskFree    func(dir string) (uint64, error)
+	// Rename is the directory swap primitive; nil means os.Rename. Tests
+	// inject a failure to prove the old runtime survives.
+	Rename func(oldpath, newpath string) error
+}
+
+// installMu serializes installs that share a managed cache directory, so two
+// concurrent installs of the same major cannot swap the same directory. It is
+// in-process on purpose: the daemon is the only writer of its cache, and a
+// mutex cannot go stale after a crash the way a lock file can.
+var installMu sync.Mutex
+
+func (m *JavaMgr) rename(oldpath, newpath string) error {
+	if m.Rename != nil {
+		return m.Rename(oldpath, newpath)
+	}
+	return os.Rename(oldpath, newpath)
 }
 
 // NewJavaMgr builds a manager over the configured JDK roots and a managed
@@ -150,6 +167,12 @@ type adoptiumAsset struct {
 // InstallAdoptium downloads, verifies and extracts a Temurin JDK for major
 // into cache\java.
 func (m *JavaMgr) InstallAdoptium(ctx context.Context, major int) (JavaRuntime, error) {
+	if err := os.MkdirAll(m.cacheDir, 0o755); err != nil {
+		return JavaRuntime{}, err
+	}
+	installMu.Lock()
+	defer installMu.Unlock()
+
 	apiURL := fmt.Sprintf("%s/v3/assets/latest/%d/hotspot?architecture=x64&image_type=jdk&os=windows&vendor=eclipse", m.apiBase, major)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
@@ -178,9 +201,6 @@ func (m *JavaMgr) InstallAdoptium(ctx context.Context, major int) (JavaRuntime, 
 		return JavaRuntime{}, err
 	}
 
-	if err := os.MkdirAll(m.cacheDir, 0o755); err != nil {
-		return JavaRuntime{}, err
-	}
 	tmpRoot, err := os.MkdirTemp(m.cacheDir, "install-*")
 	if err != nil {
 		return JavaRuntime{}, err
@@ -222,16 +242,39 @@ func (m *JavaMgr) InstallAdoptium(ctx context.Context, major int) (JavaRuntime, 
 		return JavaRuntime{}, fmt.Errorf("unexpected JDK archive layout in %s", extractDir)
 	}
 	final := filepath.Join(m.cacheDir, entries[0].Name())
-	if err := os.RemoveAll(final); err != nil {
-		return JavaRuntime{}, fmt.Errorf("remove old JDK %s: %w", final, err)
+	staged := filepath.Join(extractDir, entries[0].Name())
+	// Validate before touching the installed runtime: a bad archive must
+	// never cost the working JDK.
+	rt, ok := readJDK(staged)
+	if !ok {
+		return JavaRuntime{}, fmt.Errorf("extracted JDK unreadable at %s", staged)
 	}
-	if err := os.Rename(filepath.Join(extractDir, entries[0].Name()), final); err != nil {
+
+	// Swap: the old runtime aside, the staged one in, the old one deleted only
+	// after the swap committed. A failed rename restores the old runtime.
+	aside := final + ".old-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	hadFinal := false
+	if _, err := os.Lstat(final); err == nil {
+		if err := m.rename(final, aside); err != nil {
+			return JavaRuntime{}, fmt.Errorf("move old JDK %s aside: %w", final, err)
+		}
+		hadFinal = true
+	} else if !os.IsNotExist(err) {
 		return JavaRuntime{}, err
 	}
-	rt, ok := readJDK(final)
-	if !ok {
-		return JavaRuntime{}, fmt.Errorf("extracted JDK unreadable at %s", final)
+	if err := m.rename(staged, final); err != nil {
+		if hadFinal {
+			if rerr := m.rename(aside, final); rerr != nil {
+				return JavaRuntime{}, fmt.Errorf("install new JDK %s: %v (restoring the old JDK failed: %v; it is at %s)", final, err, rerr, aside)
+			}
+		}
+		return JavaRuntime{}, err
 	}
+	if hadFinal {
+		// Best effort: the new runtime is already in place.
+		_ = os.RemoveAll(aside)
+	}
+	rt.Path = final
 	rt.Managed = true
 	return rt, nil
 }

@@ -276,6 +276,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		DataRoot:            dataRoot,
 		Registry:            project.NewRegistry(cfg.ProjectRegistry).WithOverrides(projectOverrides(cfg.ProjectOverrides)),
 		MaxConcurrentBuilds: cfg.MaxConcurrentBuilds,
+		MaxBuildsPerProject: cfg.RetentionMaxProjectBuilds,
 		Java:                javaMgr,
 		ApprovedRoots:       cfg.ApprovedRoots,
 		CacheDir:            filepath.Join(jarCacheDir, "custom"),
