@@ -150,3 +150,43 @@ func TestBaselineRestoreOwnerScoped(t *testing.T) {
 		t.Fatalf("anonymous restore: %d, want 401", code)
 	}
 }
+
+// TestBaselinesListInstanceScoped (#219): ?instance= filters the list and the
+// owner scope still applies to the returned rows.
+func TestBaselinesListInstanceScoped(t *testing.T) {
+	d := newAPIDaemon(t)
+	tokA := d.mintAgent(t, "a", false)
+	sessA := d.openSession(t, tokA)
+	instA1 := d.createInstance(t, tokA, sessA)
+	instA2 := d.createInstance(t, tokA, sessA)
+	instanceServerDir(t, d.DataRoot, instA1)
+	instanceServerDir(t, d.DataRoot, instA2)
+	snapshotInstance(t, d, tokA, sessA, instA1)
+	snapshotInstance(t, d, tokA, sessA, instA2)
+	tokB := d.mintAgent(t, "b", false)
+	sessB := d.openSession(t, tokB)
+
+	list := func(token, session, query string) []baseline.Baseline {
+		rr := d.request(t, http.MethodGet, "/api/v1/baselines"+query, token, session, nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("list%s: %d %s", query, rr.Code, rr.Body)
+		}
+		return decodeBaselines(t, rr.Body.Bytes())
+	}
+
+	if got := list(tokA, sessA, ""); len(got) != 2 {
+		t.Fatalf("A all: %d, want 2", len(got))
+	}
+	got := list(tokA, sessA, "?instance="+instA1)
+	if len(got) != 1 || got[0].InstanceID != instA1 {
+		t.Fatalf("A ?instance=%s: %+v", instA1, got)
+	}
+	// Another owner's filter never leaks rows.
+	if got := list(tokB, sessB, "?instance="+instA1); len(got) != 0 {
+		t.Fatalf("B ?instance=%s: %d rows, want 0", instA1, len(got))
+	}
+	// The admin sees the instance's rows regardless of owner.
+	if got := list(d.Admin, "", "?instance="+instA1); len(got) != 1 {
+		t.Fatalf("admin ?instance=%s: %d rows, want 1", instA1, len(got))
+	}
+}

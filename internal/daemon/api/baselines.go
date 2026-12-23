@@ -89,7 +89,9 @@ func (h *BaselinesAPI) list(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	out, err := h.Baselines.List(r.Context(), owner)
+	// ?instance= narrows the listing to one instance; the owner scope above
+	// still decides which rows the caller may see.
+	out, err := h.Baselines.ListByInstance(r.Context(), owner, r.URL.Query().Get("instance"))
 	if err != nil {
 		writeServiceError(w, err)
 		return
