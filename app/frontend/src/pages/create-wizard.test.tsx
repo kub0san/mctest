@@ -10,6 +10,19 @@ const BUILDS: Build[] = [
   { id: 11, channel: "ALPHA", Name: "paper-11", URL: "https://example/11", SHA256: "b", Size: 2 },
 ];
 
+function operation(over: Partial<Operation> = {}): Operation {
+  return {
+    ID: "op-1",
+    Kind: "create",
+    InstanceID: "i-1",
+    State: "queued",
+    Progress: 0,
+    Error: null,
+    TerminalIntent: "",
+    ...over,
+  };
+}
+
 function createClient(): Client {
   return {
     provisioning: {
@@ -26,17 +39,10 @@ function createClient(): Client {
       })),
     },
     instances: {
-      create: vi.fn(
-        async (): Promise<Operation> => ({
-          ID: "op-1",
-          Kind: "create",
-          InstanceID: "i-1",
-          State: "queued",
-          Progress: 0,
-          Error: null,
-          TerminalIntent: "",
-        }),
-      ),
+      create: vi.fn(async (): Promise<Operation> => operation()),
+    },
+    operations: {
+      poll: vi.fn(async (): Promise<Operation> => operation({ State: "succeeded" })),
     },
   } as unknown as Client;
 }
@@ -166,6 +172,42 @@ describe("CreateWizard", () => {
     fireEvent.click(screen.getByRole("button", { name: /create instance/i }));
     await waitFor(() => expect(client.instances.create).toHaveBeenCalledWith(payload));
     await waitFor(() => expect(onCreate).toHaveBeenCalled());
+  });
+
+  it("keeps the accepted operation, shows progress and blocks duplicate creates", async () => {
+    const client = createClient();
+    let finish!: (op: Operation) => void;
+    (client.operations.poll as ReturnType<typeof vi.fn>).mockImplementation(
+      async (_id: string, opts?: { onProgress?: (op: Operation) => void }) => {
+        opts?.onProgress?.(operation({ State: "running", Progress: 40 }));
+        return new Promise<Operation>((resolve) => {
+          finish = resolve;
+        });
+      },
+    );
+    const onCreate = vi.fn();
+    render(<CreateWizard client={client} isAdmin onCreate={onCreate} />);
+
+    await pick(/software/i, "Paper");
+    next();
+    await pick(/minecraft version/i, "26.3");
+    next();
+    await pick(/build channel/i, "STABLE");
+    next(7); // java, memory, port, plugins, world, lifetime, review
+
+    fireEvent.click(screen.getByRole("button", { name: /create instance/i }));
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("create-operation").textContent).toContain("40%"),
+    );
+
+    const create = screen.getByRole("button", { name: /create instance/i }) as HTMLButtonElement;
+    expect(create.disabled).toBe(true);
+    fireEvent.click(create);
+    expect(client.instances.create).toHaveBeenCalledTimes(1);
+
+    finish(operation({ State: "succeeded" }));
+    expect(await screen.findByRole("button", { name: /start over/i })).toBeTruthy();
   });
 
   it("offers only the world source the daemon accepts (#82)", async () => {

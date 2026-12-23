@@ -4,8 +4,8 @@
 // SessionID, Migration) are never part of the payload: the wizard builds it
 // from an allowlist and the daemon sets them from the authenticated principal.
 
-import { useEffect, useMemo, useState } from "react";
-import type { Client } from "../api/client";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { isTerminalOperation, type Client } from "../api/client";
 import type {
   Build,
   CreateRequest,
@@ -186,6 +186,14 @@ export function CreateWizard({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  // The accepted create operation is kept until the user deliberately resets,
+  // so a second click can never create a duplicate instance.
+  const [operation, setOperation] = useState<Operation | null>(null);
+  const [pollError, setPollError] = useState<string | null>(null);
+  const pollAbort = useRef<AbortController | null>(null);
+  const submitting = useRef(false);
+
+  useEffect(() => () => pollAbort.current?.abort(), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -307,15 +315,39 @@ export function CreateWizard({
             ? worldSourceReady
             : true;
 
+  async function trackOperation(id: string) {
+    const controller = new AbortController();
+    pollAbort.current?.abort();
+    pollAbort.current = controller;
+    setPollError(null);
+    try {
+      const final = await client.operations.poll(id, {
+        signal: controller.signal,
+        onProgress: (op) => setOperation(op),
+      });
+      setOperation(final);
+    } catch (err) {
+      if (!controller.signal.aborted) setPollError(errorMessage(err));
+    } finally {
+      if (pollAbort.current === controller) pollAbort.current = null;
+    }
+  }
+
   async function submit() {
+    if (submitting.current || operation) return;
+    submitting.current = true;
     setCreating(true);
     setCreateError(null);
+    setPollError(null);
     try {
       const op = await client.instances.create(payload);
+      setOperation(op);
       onCreate?.(op);
+      await trackOperation(op.ID);
     } catch (err) {
       setCreateError(errorMessage(err));
     } finally {
+      submitting.current = false;
       setCreating(false);
     }
   }
@@ -558,9 +590,44 @@ export function CreateWizard({
             <p>POST /instances will receive:</p>
             <pre data-testid="review-json">{JSON.stringify(payload, null, 2)}</pre>
             {createError && <p role="alert">{createError}</p>}
-            <Button variant="primary" onClick={() => void submit()} loading={creating}>
+            {operation && (
+              <div data-testid="create-operation">
+                <p>
+                  Operation {operation.ID}: {operation.State} ({operation.Progress}%)
+                </p>
+                {operation.Error && (
+                  <p role="alert">
+                    {operation.Error.Code}: {operation.Error.Message}
+                  </p>
+                )}
+              </div>
+            )}
+            {pollError && <p role="alert">{pollError}</p>}
+            <Button
+              variant="primary"
+              onClick={() => void submit()}
+              loading={creating}
+              disabled={operation !== null}
+            >
               Create instance
             </Button>
+            {operation && !isTerminalOperation(operation) && pollError && (
+              <Button variant="ghost" onClick={() => void trackOperation(operation.ID)}>
+                Retry status
+              </Button>
+            )}
+            {operation && isTerminalOperation(operation) && (
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  setOperation(null);
+                  setPollError(null);
+                  setCreateError(null);
+                }}
+              >
+                Start over
+              </Button>
+            )}
           </div>
         );
     }
