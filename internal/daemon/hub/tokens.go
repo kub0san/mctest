@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"mctest/internal/daemon/auth"
@@ -69,6 +70,11 @@ type AgentHubTokens struct {
 	// Invalidate removes a token at the hub. Nil skips the hub-side removal
 	// (tests only).
 	Invalidate func(ctx context.Context, name string) error
+
+	// mu serializes the mint/persist/invalidate sequences so two operations on
+	// the same token cannot interleave their hub and file writes.
+	// shortcut: one lock for every name; per-name locking when token ops become frequent.
+	mu sync.Mutex
 }
 
 // NewAgentHubTokens builds the production instance: tokens are minted through
@@ -109,6 +115,29 @@ func (a *AgentHubTokens) mint(ctx context.Context, name, role string, tools []st
 	return token, nil
 }
 
+// invalidate removes the token at the hub. An already-absent token is success:
+// after a partial operation the retry must not wedge on "not found".
+func (a *AgentHubTokens) invalidate(ctx context.Context, name string) error {
+	if a.Invalidate == nil {
+		return nil
+	}
+	err := a.Invalidate(ctx, name)
+	// The craftwire CLI reports an unknown token only as an error string.
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "not found") {
+		return nil
+	}
+	return err
+}
+
+// discard removes a token minted by a failed Issue/Rotate so no orphan stays
+// at the hub, keeping the original cause as the reported error.
+func (a *AgentHubTokens) discard(ctx context.Context, name string, cause error) error {
+	if err := a.invalidate(ctx, name); err != nil {
+		return errors.Join(cause, fmt.Errorf("HUB_TOKEN_CLEANUP: removing the minted token for %s: %w", name, err))
+	}
+	return cause
+}
+
 // Issue mints one agent token, writes its file and records the metadata.
 func (a *AgentHubTokens) Issue(ctx context.Context, cred auth.Credential, role string, tools []string) (Issued, error) {
 	if cred.Class != "agent" || cred.Name == "" {
@@ -125,6 +154,8 @@ func (a *AgentHubTokens) Issue(ctx context.Context, cred auth.Credential, role s
 			return Issued{}, auth.Coded("INVALID_REQUEST", "unknown hub tool group %q", g)
 		}
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	name := cred.Name
 	var exists int
 	if err := a.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM hub_agent_tokens WHERE name=?`, name).Scan(&exists); err != nil {
@@ -140,21 +171,24 @@ func (a *AgentHubTokens) Issue(ctx context.Context, cred auth.Credential, role s
 	}
 	path := a.TokenFile(name)
 	if err := writeTokenFile(path, token); err != nil {
-		return Issued{}, err
+		return Issued{}, a.discard(ctx, name, err)
 	}
 	if _, err := a.DB.ExecContext(ctx, `INSERT INTO hub_agent_tokens(name, credential_id, role, tools, token_sha256, file_path, created_at)
 		VALUES (?,?,?,?,?,?,?)`,
 		name, cred.ID, role, marshalTools(tools), auth.HashToken(token), path,
 		time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		os.Remove(path)
-		return Issued{}, err
+		return Issued{}, a.discard(ctx, name, err)
 	}
 	return Issued{Name: name, Token: token, Path: path, Role: role, Tools: tools}, nil
 }
 
-// Rotate replaces the agent's token: the old one is removed at the hub and no
-// longer verifies locally; the new one is written to the same file.
+// Rotate replaces the agent's token. The replacement is minted and persisted
+// first; only then is the old token removed at the hub, so a failure never
+// leaves the agent without a working token.
 func (a *AgentHubTokens) Rotate(ctx context.Context, name string) (Issued, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	var role, toolsJSON, path string
 	err := a.DB.QueryRowContext(ctx, `SELECT role, tools, file_path FROM hub_agent_tokens WHERE name=?`, name).
 		Scan(&role, &toolsJSON, &path)
@@ -165,21 +199,28 @@ func (a *AgentHubTokens) Rotate(ctx context.Context, name string) (Issued, error
 		return Issued{}, err
 	}
 	tools := unmarshalTools(toolsJSON)
-	if a.Invalidate != nil {
-		if err := a.Invalidate(ctx, name); err != nil {
-			return Issued{}, fmt.Errorf("HUB_TOKEN_ROTATE: %w", err)
-		}
-	}
 	token, err := a.mint(ctx, name, role, tools)
 	if err != nil {
 		return Issued{}, err
 	}
-	if err := writeTokenFile(path, token); err != nil {
-		return Issued{}, err
+	// Write beside the old file and swap it in only after the row commits, so
+	// a failed write or update leaves the file and the hash in agreement.
+	tmp := path + ".tmp"
+	if err := writeTokenFile(tmp, token); err != nil {
+		os.Remove(tmp)
+		return Issued{}, a.discard(ctx, name, err)
 	}
 	if _, err := a.DB.ExecContext(ctx, `UPDATE hub_agent_tokens SET token_sha256=?, rotated_at=? WHERE name=?`,
 		auth.HashToken(token), time.Now().UTC().Format(time.RFC3339Nano), name); err != nil {
+		os.Remove(tmp)
+		return Issued{}, a.discard(ctx, name, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		// The row already names the new token; a retry rewrites the file.
 		return Issued{}, err
+	}
+	if err := a.invalidate(ctx, name); err != nil {
+		return Issued{}, fmt.Errorf("HUB_TOKEN_ROTATE: the new token is active but the old hub token could not be removed: %w", err)
 	}
 	return Issued{Name: name, Token: token, Path: path, Role: role, Tools: tools}, nil
 }
@@ -187,6 +228,8 @@ func (a *AgentHubTokens) Rotate(ctx context.Context, name string) (Issued, error
 // Revoke removes the agent's hub token. It is idempotent: an unknown name is
 // not an error (it may already have been revoked with its credential).
 func (a *AgentHubTokens) Revoke(ctx context.Context, name string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	var path string
 	err := a.DB.QueryRowContext(ctx, `SELECT file_path FROM hub_agent_tokens WHERE name=?`, name).Scan(&path)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -195,11 +238,9 @@ func (a *AgentHubTokens) Revoke(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if a.Invalidate != nil {
-		if err := a.Invalidate(ctx, name); err != nil {
-			// Keep the row so a retry can still invalidate the hub copy.
-			return fmt.Errorf("HUB_TOKEN_REVOKE: %w", err)
-		}
+	if err := a.invalidate(ctx, name); err != nil {
+		// Keep the row so a retry can still invalidate the hub copy.
+		return fmt.Errorf("HUB_TOKEN_REVOKE: %w", err)
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
