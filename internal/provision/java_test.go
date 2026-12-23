@@ -4,7 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -99,6 +101,55 @@ func jdkZip(t *testing.T, version, implementor string) []byte {
 	}
 	zw.Close()
 	return buf.Bytes()
+}
+
+// TestInstallAdoptiumFollowsGitHubAssetRedirect (#166): the Adoptium asset link
+// is on github.com and answers 302 to the release-asset CDN. The download must
+// follow that redirect, while any other host stays denied.
+func TestInstallAdoptiumFollowsGitHubAssetRedirect(t *testing.T) {
+	jdk := jdkZip(t, "25.0.5.1", "Eclipse Adoptium")
+	checksum := sha256Hex(jdk)
+	const assetHost = "release-assets.githubusercontent.com"
+	const assetPath = "/adoptium/temurin25-binaries/releases/download/jdk.zip"
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v3/assets/latest/25/hotspot"):
+			json.NewEncoder(w).Encode([]map[string]any{{
+				"binary": map[string]any{"package": map[string]any{
+					"link":     "https://github.com" + assetPath,
+					"checksum": checksum,
+					"name":     "OpenJDK25U-jdk_x64_windows_hotspot.zip",
+					"size":     len(jdk),
+				}},
+				"release_name": "jdk-25.0.5.1+2",
+			}})
+		case r.Host == "github.com" && r.URL.Path == assetPath:
+			http.Redirect(w, r, "https://"+assetHost+"/real/jdk.zip", http.StatusFound)
+		case r.Host == assetHost && r.URL.Path == "/real/jdk.zip":
+			w.Write(jdk)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	// Every host name in the fake chain resolves to the test server: only the
+	// redirect policy sees the real host names.
+	tr := ts.Client().Transport.(*http.Transport).Clone()
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, ts.Listener.Addr().String())
+	}
+	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+
+	cache := filepath.Join(t.TempDir(), "java")
+	m := NewJavaMgr(nil, cache)
+	m.apiBase = ts.URL
+	m.Client = &http.Client{Transport: tr}
+	m.DiskFree = func(string) (uint64, error) { return 1 << 40, nil }
+
+	if _, err := m.InstallAdoptium(context.Background(), 25); err != nil {
+		t.Fatalf("InstallAdoptium over the GitHub asset redirect: %v", err)
+	}
 }
 
 func TestInstallUsesVerifiedArchive(t *testing.T) {

@@ -187,11 +187,19 @@ func (m *JavaMgr) InstallAdoptium(ctx context.Context, major int) (JavaRuntime, 
 	}
 	defer os.RemoveAll(tmpRoot)
 
+	// A GitHub-hosted asset answers 302 to its release CDN: allow exactly those
+	// redirect hosts, and none for any other asset host.
+	var redirectHosts []string
+	if strings.EqualFold(link.Hostname(), "github.com") {
+		redirectHosts = GitHubAssetHosts
+	}
+
 	downloadDir := filepath.Join(m.cacheDir, "downloads")
 	archive, err := DownloadFile(ctx, DownloadOpts{
 		URL:            pkg.Link,
 		DestDir:        downloadDir,
 		AllowedHosts:   []string{link.Hostname()},
+		RedirectHosts:  redirectHosts,
 		Headers:        map[string]string{"User-Agent": m.UA},
 		MaxBytes:       1 << 30,
 		Timeout:        10 * time.Minute,
