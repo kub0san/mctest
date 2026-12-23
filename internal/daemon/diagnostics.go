@@ -85,15 +85,20 @@ type Diagnostics struct {
 }
 
 // Doctor runs every check and returns them in a fixed order. It never fails:
-// a broken dependency is a FAIL check, not an error.
+// a broken dependency is a FAIL check, not an error. When instanceID is set,
+// the global checks are followed by the checks scoped to that instance.
 func (d *Diagnostics) Doctor(ctx context.Context, instanceID string) (DoctorReport, error) {
-	rep := DoctorReport{InstanceID: instanceID, Checks: []Check{
+	checks := []Check{
 		d.checkDBIntegrity(),
 		d.checkPorts(ctx),
 		d.checkJava(),
 		d.checkHub(ctx),
 		d.checkDisk(),
-	}}
+	}
+	if instanceID != "" {
+		checks = append(checks, d.checkInstance(ctx, instanceID)...)
+	}
+	rep := DoctorReport{InstanceID: instanceID, Checks: checks}
 	rep.Status = CheckOK
 	for _, c := range rep.Checks {
 		switch c.Status {
@@ -294,6 +299,144 @@ func defaultDiskFree(dir string) (uint64, error) {
 		return 0, err
 	}
 	return avail, nil
+}
+
+// logTailBytes bounds the instance log scan: only the end of latest.log
+// matters for recent failures, so a huge log is never loaded whole.
+const logTailBytes = 256 << 10
+
+// checkInstance runs the checks scoped to one instance: its row and mirror
+// agree, its world and EULA files are in place, and its log has no recent
+// SEVERE/ERROR lines. A missing row is a FAIL; the rest are WARNs because they
+// block or degrade a start without breaking the daemon.
+func (d *Diagnostics) checkInstance(ctx context.Context, instanceID string) []Check {
+	if d.Store == nil {
+		return []Check{{Name: "instance_state", Status: CheckWARN, Detail: "store not configured"}}
+	}
+	var state, dir string
+	err := d.Store.DB().QueryRowContext(ctx,
+		`SELECT state, COALESCE(dir,'') FROM instances WHERE id = ?`, instanceID).Scan(&state, &dir)
+	if errors.Is(err, sql.ErrNoRows) {
+		return []Check{{Name: "instance_state", Status: CheckFAIL, Detail: "instance not found"}}
+	}
+	if err != nil {
+		return []Check{{Name: "instance_state", Status: CheckFAIL, Detail: "read instance: " + err.Error()}}
+	}
+	inst := instance.Instance{ID: instanceID, State: instance.State(state), Dir: dir}
+	serverDir := inst.WorkingDir(d.DataRoot)
+	return []Check{
+		d.checkInstanceState(inst),
+		checkInstanceWorld(serverDir),
+		checkInstanceEULA(serverDir),
+		checkInstanceLog(serverDir),
+	}
+}
+
+// checkInstanceState compares the authoritative row with the recovery mirror:
+// a stale mirror is what a DB rebuild would resurrect.
+func (d *Diagnostics) checkInstanceState(inst instance.Instance) Check {
+	c := Check{Name: "instance_state"}
+	m, err := instance.ReadMirror(instance.InstanceRoot(d.DataRoot, inst.ID, inst.Dir))
+	if errors.Is(err, os.ErrNotExist) {
+		c.Status, c.Detail = CheckOK, fmt.Sprintf("state %s; no mirror yet", inst.State)
+		return c
+	}
+	if err != nil {
+		c.Status, c.Detail = CheckWARN, "mirror unreadable: "+err.Error()
+		return c
+	}
+	if m.ID != inst.ID || m.State != inst.State {
+		c.Status = CheckWARN
+		c.Detail = fmt.Sprintf("mirror says id %s state %s, database says id %s state %s",
+			m.ID, m.State, inst.ID, inst.State)
+		return c
+	}
+	c.Status, c.Detail = CheckOK, fmt.Sprintf("state %s agrees with the mirror", inst.State)
+	return c
+}
+
+// checkInstanceWorld reports a missing world directory: the server regenerates
+// it, but an instance that lost its world silently is worth an admin's look.
+func checkInstanceWorld(serverDir string) Check {
+	c := Check{Name: "instance_world"}
+	world := filepath.Join(serverDir, "world")
+	st, err := os.Stat(world)
+	if err != nil {
+		c.Status, c.Detail = CheckWARN, "world directory missing at "+world+": "+err.Error()
+		return c
+	}
+	if !st.IsDir() {
+		c.Status, c.Detail = CheckWARN, "world path is not a directory: "+world
+		return c
+	}
+	c.Status, c.Detail = CheckOK, "world directory present"
+	return c
+}
+
+// checkInstanceEULA reads the generated server/eula.txt: without eula=true the
+// server refuses to start.
+func checkInstanceEULA(serverDir string) Check {
+	c := Check{Name: "instance_eula"}
+	b, err := os.ReadFile(filepath.Join(serverDir, "eula.txt"))
+	if err != nil {
+		c.Status, c.Detail = CheckWARN, "eula.txt unreadable: "+err.Error()
+		return c
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.TrimSpace(line) == "eula=true" {
+			c.Status, c.Detail = CheckOK, "EULA accepted"
+			return c
+		}
+	}
+	c.Status, c.Detail = CheckWARN, "EULA not accepted: the server will not start (mctest eula accept)"
+	return c
+}
+
+// checkInstanceLog scans the tail of latest.log for SEVERE/ERROR lines.
+func checkInstanceLog(serverDir string) Check {
+	c := Check{Name: "instance_log"}
+	path := filepath.Join(serverDir, "logs", "latest.log")
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		c.Status, c.Detail = CheckOK, "no log yet"
+		return c
+	}
+	if err != nil {
+		c.Status, c.Detail = CheckWARN, "open log: "+err.Error()
+		return c
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err == nil && st.Size() > logTailBytes {
+		if _, err := f.Seek(-logTailBytes, io.SeekEnd); err != nil {
+			c.Status, c.Detail = CheckWARN, "seek log: "+err.Error()
+			return c
+		}
+	}
+	var count int
+	var last string
+	br := bufio.NewReaderSize(f, 64*1024)
+	for {
+		line, n, err := ws.ReadBoundedLine(br, ws.MaxLogLineBytes)
+		if n == 0 && err != nil {
+			break
+		}
+		if strings.Contains(line, "[SEVERE]") || strings.Contains(line, "/ERROR]") {
+			count++
+			last = line
+		}
+		if err != nil {
+			break
+		}
+	}
+	if count > 0 {
+		if len(last) > 300 {
+			last = last[:300] + "..."
+		}
+		c.Status, c.Detail = CheckWARN, fmt.Sprintf("%d SEVERE/ERROR line(s), last: %s", count, last)
+		return c
+	}
+	c.Status, c.Detail = CheckOK, "no SEVERE/ERROR lines"
+	return c
 }
 
 // SearchLogs scans latest.log from cursor for a case-insensitive substring,
