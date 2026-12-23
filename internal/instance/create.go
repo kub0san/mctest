@@ -188,17 +188,22 @@ func (p *Provisioner) failProvision(ctx context.Context, inst Instance, op Opera
 	if code == "" {
 		code = "PROVISIONING_FAILED"
 	}
+	oe := &OpError{Code: code, Message: cause.Error(), Diagnostics: cause.Error()}
 	switch inst.State {
 	case PROVISIONING:
 		_ = l.transitionLocked(ctx, inst.ID, PROVISIONING, EvExit)
 	case STARTING:
 		_ = l.transitionLocked(ctx, inst.ID, STARTING, EvExit)
 	case STOPPED:
-		// The reservation-only create had already completed its operation; a
-		// provisioning failure still leaves the instance FAILED for inspection.
-		_ = setStateFrom(ctx, l.db, inst.ID, PROVISIONING, FAILED)
+		// A reservation-only create already completed its operation, so the
+		// row is STOPPED: leaving it there would look startable with a failed
+		// operation and no slot. Record the failure on the row too. The write
+		// is a CAS because a concurrent destroy may already own the row; a
+		// lost transition is reported on the operation, never dropped.
+		if err := setStateFrom(ctx, l.db, inst.ID, STOPPED, FAILED); err != nil {
+			oe.Diagnostics += "; instance state not marked FAILED: " + err.Error()
+		}
 	}
-	oe := &OpError{Code: code, Message: cause.Error(), Diagnostics: cause.Error()}
 	_ = setOpState(ctx, l.db, op.ID, OpFailed, oe)
 	l.writeMirror(ctx, inst.ID)
 }

@@ -543,6 +543,34 @@ func TestCreateUsesReservationAndAutostartFalse(t *testing.T) {
 	}
 }
 
+// TestCreateStoppedProvisionFailureMarksFailed: a reservation-only create
+// whose file provisioning fails must not stay STOPPED. STOPPED looks
+// startable, but the failed operation released the slot and reservation, so
+// the row must be FAILED instead (#163).
+func TestCreateStoppedProvisionFailureMarksFailed(t *testing.T) {
+	env := newProvisionEnv(t, nil)
+	env.prov.cfg.Eula = func() (eula.Status, error) { return eula.Status{}, nil }
+	op, err := env.prov.Create(internalCtx(), CreateRequest{
+		Software: "paper", Version: "26.3", HeapMB: 1024, Autostart: false, Category: Temporary,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if op.State != OpFailed {
+		t.Fatalf("operation state = %s, want failed", op.State)
+	}
+	if op.Error == nil || op.Error.Code != "EULA_NOT_ACCEPTED" {
+		t.Fatalf("operation error = %+v, want EULA_NOT_ACCEPTED", op.Error)
+	}
+	inst := env.instance(t, op.InstanceID)
+	if inst.State != FAILED {
+		t.Fatalf("instance state = %s, want FAILED: a failed provisioning must not look startable", inst.State)
+	}
+	if n := countRows(t, env.db, `SELECT COUNT(*) FROM reservations WHERE instance_id = ? AND released_at IS NULL`, inst.ID); n != 0 {
+		t.Fatalf("held reservations after failed provisioning = %d, want 0", n)
+	}
+}
+
 func TestCreateFailureKillsProcessAndReleasesSlot(t *testing.T) {
 	env := newProvisionEnv(t, nil)
 	ctx := internalCtx()
