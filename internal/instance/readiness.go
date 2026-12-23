@@ -483,7 +483,13 @@ func (r *Readiness) evaluate(run *readinessState, exited bool, code int, codeKno
 	} else if r.Console == nil {
 		resp.Detail = "console not attached: no list query possible"
 	} else if !run.responsive {
-		resp.Status, resp.Detail = StatusFail, "no console list response after Done ("
+		// The list round-trip proves the console channel, not that the server is
+		// healthy: a server whose log reached Done ( is booted and alive even if
+		// its console never answers (piped stdin is not always consumed on
+		// Windows). Report the missing proof honestly as a warning instead of
+		// turning a booted instance FAILED.
+		resp.Category = Optional
+		resp.Status, resp.Detail = StatusWarn, "no console list response after Done (; console liveness unproven"
 	}
 	out = append(out, resp)
 
@@ -515,8 +521,9 @@ func (r *Readiness) evaluate(run *readinessState, exited bool, code int, codeKno
 }
 
 // hardFailure reports Required failures that waiting cannot fix: a plugin
-// that explicitly errored/disabled, a bridge that does not speak its
-// protocol, or a booted server that never answered the console.
+// that explicitly errored/disabled, or a bridge that does not speak its
+// protocol. A booted server whose console never answered is a warning, not a
+// hard failure (see evaluate).
 func (r *Readiness) hardFailure(out []Outcome) bool {
 	for _, o := range out {
 		if o.Category != Required || o.Status != StatusFail {
@@ -529,7 +536,7 @@ func (r *Readiness) hardFailure(out []Outcome) bool {
 			}
 			continue
 		}
-		if o.Check == "responsive" || strings.HasPrefix(o.Check, "bridge:") {
+		if strings.HasPrefix(o.Check, "bridge:") {
 			return true
 		}
 	}
