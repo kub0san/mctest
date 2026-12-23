@@ -18,6 +18,7 @@ import (
 
 	"mctest/internal/baseline"
 	"mctest/internal/daemon/auth"
+	"mctest/internal/daemon/hub"
 	"mctest/internal/daemon/sessions"
 	"mctest/internal/daemon/ws"
 	"mctest/internal/instance"
@@ -42,6 +43,7 @@ func newTestAPI(t *testing.T) (http.Handler, *auth.Authenticator, *sessions.Sess
 	mux := http.NewServeMux()
 	(&AuthAPI{Auth: a}).RegisterRoutes(mux)
 	(&SessionsAPI{Sessions: sm}).RegisterRoutes(mux)
+	(&HubAPI{Hub: hub.New(hub.DefaultPort)}).RegisterRoutes(mux)
 	h := auth.Middleware(a, 24817)(mux)
 
 	tok, err := os.ReadFile(filepath.Join(dir, "credentials", "ui.token"))
@@ -288,6 +290,7 @@ func newAPIDaemon(t *testing.T) *testDaemon {
 	})
 	d.Tickets = ws.NewTicketIssuer()
 	d.Tickets.Clock = clock
+	a.OnStreamCancel = d.Tickets.CancelStreams
 	d.Events = ws.NewEventBus(st.DB())
 	d.Events.Clock = clock
 	d.S = &Server{
@@ -567,7 +570,7 @@ func TestAdminOnlyRoutes(t *testing.T) {
 		body   any
 	}{
 		{http.MethodGet, "/api/v1/settings", nil},
-		{http.MethodPatch, "/api/v1/settings", map[string]any{"DaemonPort": 24817}},
+		{http.MethodPatch, "/api/v1/settings", map[string]any{"max_concurrent_instances": 4}},
 	} {
 		if rr := d.request(t, tc.method, tc.path, d.Admin, "", tc.body); rr.Code != http.StatusOK {
 			t.Fatalf("%s %s admin: %d %s", tc.method, tc.path, rr.Code, rr.Body)
@@ -581,6 +584,30 @@ func TestAdminOnlyRoutes(t *testing.T) {
 		if rr := d.request(t, tc.method, tc.path, "", "", tc.body); rr.Code != http.StatusUnauthorized {
 			t.Fatalf("%s %s missing: %d, want 401", tc.method, tc.path, rr.Code)
 		}
+	}
+}
+
+// TestHubEnsureAdminOnly: POST /hub/ensure is admin-only (§7 matrix); an
+// agent is denied with the standard error envelope before the hub is touched.
+func TestHubEnsureAdminOnly(t *testing.T) {
+	h, a, _, _ := newTestAPI(t)
+	agent, err := a.MintAgent("a", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := do(t, h, http.MethodPost, "/api/v1/hub/ensure", agent, nil)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("agent hub ensure = %d %s, want 403", rr.Code, rr.Body)
+	}
+	var env auth.Envelope
+	if err := json.Unmarshal(rr.Body.Bytes(), &env); err != nil {
+		t.Fatalf("error body is not the envelope: %q: %v", rr.Body, err)
+	}
+	if env.Code != "FORBIDDEN_SCOPE" {
+		t.Fatalf("envelope code = %q, want FORBIDDEN_SCOPE", env.Code)
+	}
+	if rr := do(t, h, http.MethodPost, "/api/v1/hub/ensure", "", nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous hub ensure = %d, want 401", rr.Code)
 	}
 }
 

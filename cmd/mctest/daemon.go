@@ -288,6 +288,11 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		},
 	})
 
+	// WS tickets share one issuer with the daemon so revoke/rotate can also
+	// terminate the credential's live streams (not just block new tickets).
+	tickets := ws.NewTicketIssuer().WithCheck(a.CredentialStillExists)
+	a.OnStreamCancel = tickets.CancelStreams
+
 	srv := &api.Server{
 		Auth:        a,
 		Sessions:    rec.Sessions(),
@@ -307,7 +312,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		Recovery:    rec,
 		Diagnostics: diagnostics,
 		Baselines:   baselines,
-		Tickets:     ws.NewTicketIssuer().WithCheck(a.CredentialStillExists),
+		Tickets:     tickets,
 		Events:      events,
 		ConfigPath:  cfgPath,
 		DataRoot:    dataRoot,
