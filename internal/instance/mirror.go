@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -70,7 +71,12 @@ func MirrorFrom(inst Instance, slot Slot) Mirror {
 	}
 }
 
-// WriteMirror atomically writes instance.json under instanceRoot.
+// mirrorMu serializes mirror writes. Callers run on unlocked goroutines (the
+// create flow, recovery), so two writes to the same root must not interleave.
+var mirrorMu sync.Mutex
+
+// WriteMirror atomically writes instance.json under instanceRoot. Each writer
+// gets its own temp file, so a concurrent write can never truncate another's.
 func WriteMirror(instanceRoot string, m Mirror) error {
 	if err := os.MkdirAll(instanceRoot, 0o755); err != nil {
 		return err
@@ -79,12 +85,27 @@ func WriteMirror(instanceRoot string, m Mirror) error {
 	if err != nil {
 		return err
 	}
-	final := filepath.Join(instanceRoot, MirrorName)
-	tmp := final + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	mirrorMu.Lock()
+	defer mirrorMu.Unlock()
+	f, err := os.CreateTemp(instanceRoot, MirrorName+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, final)
+	tmp := f.Name()
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(instanceRoot, MirrorName)); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // ReadMirror reads instance.json from an instance root.

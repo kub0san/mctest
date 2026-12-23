@@ -736,8 +736,11 @@ func waitExit(pid int, budget time.Duration) error {
 // the evidence could not be read (e.g. access denied). Both are reported for
 // an admin decision: CheckOrphan never auto-kills or auto-adopts. After a
 // daemon restart the in-memory proc table is empty, so there is nothing to
-// audit until processes are (re)launched; cross-restart detection requires the
-// creation time to be persisted (follow-up).
+// audit until processes are (re)launched.
+// shortcut: cross-restart orphan detection needs the spawn evidence (pid,
+// exe, creation time, command line) persisted in the store; until a persisted
+// ProcRecord lands this audit only sees processes this daemon launched.
+// Upgrade when process records survive a daemon restart.
 func reportStartupOrphans(ctx context.Context, lc *instance.Lifecycle, stdout io.Writer) {
 	insts, err := lc.List(ctx)
 	if err != nil {
@@ -766,7 +769,7 @@ func reportStartupOrphans(ctx context.Context, lc *instance.Lifecycle, stdout io
 			PID:     src.PID(),
 			Exe:     src.Exe(),
 			Created: src.Created(),
-			Cmdline: "server.jar",
+			Cmdline: src.Cmdline(),
 		})
 		switch {
 		case err != nil:

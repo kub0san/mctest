@@ -3,6 +3,7 @@
 package instance
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -55,6 +56,33 @@ func TestOrphanCheckRunningProcess(t *testing.T) {
 	defer p.Close()
 
 	verdict, err := CheckOrphan(liveRecord(t, p.PID()))
+	if err != nil {
+		t.Fatalf("CheckOrphan: %v", err)
+	}
+	if verdict != OrphanYes {
+		t.Fatalf("verdict = %s, want OrphanYes", verdict)
+	}
+}
+
+// TestOrphanCheckLongCommandLine proves the command-line read is not capped at
+// a small fixed buffer: a real server command line is hundreds of bytes, and a
+// truncated read would make the orphan check silently "unknown" forever.
+func TestOrphanCheckLongCommandLine(t *testing.T) {
+	padding := strings.Repeat("x", 512)
+	p, err := winproc.Launch(winproc.LaunchOpts{
+		Exe:  "cmd",
+		Args: []string{"/c", "rem " + padding + " & ping -n 31 127.0.0.1 >nul"},
+	})
+	if err != nil {
+		t.Skipf("cannot launch test process: %v", err)
+	}
+	defer p.Close()
+
+	rec := liveRecord(t, p.PID())
+	if !strings.Contains(rec.Cmdline, padding) {
+		t.Fatalf("command line truncated to %d bytes: padding missing", len(rec.Cmdline))
+	}
+	verdict, err := CheckOrphan(rec)
 	if err != nil {
 		t.Fatalf("CheckOrphan: %v", err)
 	}

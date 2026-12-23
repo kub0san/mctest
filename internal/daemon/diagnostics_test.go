@@ -60,7 +60,8 @@ func TestDoctorReportsEachCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"db_integrity", "ports", "java", "hub", "disk_budget"}
+	want := []string{"db_integrity", "ports", "java", "hub", "disk_budget",
+		"instance_state", "instance_world", "instance_eula", "instance_log"}
 	got := map[string]daemon.Check{}
 	for _, c := range rep.Checks {
 		got[c.Name] = c
@@ -82,6 +83,85 @@ func TestDoctorReportsEachCheck(t *testing.T) {
 			t.Fatalf("check %q has no detail", name)
 		}
 	}
+}
+
+// TestDoctorInstanceScopedChecks proves the doctor reads the instance itself,
+// not just the daemon: state/mirror agreement, the world dir, the EULA gate and
+// SEVERE/ERROR lines in its log.
+func TestDoctorInstanceScopedChecks(t *testing.T) {
+	h := newHarness(t)
+	id := h.create(instance.CreateRequest{Category: instance.Temporary})
+	d := searchDiag(h)
+
+	var dir string
+	if err := h.st.DB().QueryRow(`SELECT COALESCE(dir,'') FROM instances WHERE id = ?`, id).Scan(&dir); err != nil {
+		t.Fatal(err)
+	}
+	root := instance.InstanceRoot(h.dir, id, dir)
+	server := filepath.Join(root, "server")
+	for _, sub := range []string{"world", "logs"} {
+		if err := os.MkdirAll(filepath.Join(server, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(server, "eula.txt"), []byte("eula=true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(server, "logs", "latest.log"),
+		[]byte("[00:00:00] [Server thread/INFO]: started\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	statuses := func() map[string]daemon.Check {
+		t.Helper()
+		rep, err := d.Doctor(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]daemon.Check{}
+		for _, c := range rep.Checks {
+			out[c.Name] = c
+		}
+		return out
+	}
+
+	for _, name := range []string{"instance_state", "instance_world", "instance_eula", "instance_log"} {
+		if got := statuses()[name].Status; got != daemon.CheckOK {
+			t.Fatalf("%s = %s, want OK for a healthy instance", name, got)
+		}
+	}
+
+	// Break each instance-scoped input: the doctor must notice.
+	if err := os.RemoveAll(filepath.Join(server, "world")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(server, "eula.txt"), []byte("eula=false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(server, "logs", "latest.log"),
+		[]byte("[00:00:00] [Server thread/ERROR]: boom\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.WriteMirror(root, instance.Mirror{ID: id, State: instance.READY}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"instance_state", "instance_world", "instance_eula", "instance_log"} {
+		if got := statuses()[name].Status; got != daemon.CheckWARN {
+			t.Fatalf("%s = %s, want WARN after breaking it", name, got)
+		}
+	}
+
+	// An unknown id is a FAIL, not a silent global report.
+	rep, err := d.Doctor(context.Background(), "does-not-exist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range rep.Checks {
+		if c.Name == "instance_state" && c.Status == daemon.CheckFAIL {
+			return
+		}
+	}
+	t.Fatal("unknown instance did not produce a FAIL instance_state check")
 }
 
 func TestDoctorHubUnavailableIsWarn(t *testing.T) {
