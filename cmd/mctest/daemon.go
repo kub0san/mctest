@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -88,13 +87,12 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 	}
 	// Bind the singleton BEFORE any recovery: a second daemon must fail here,
 	// before Reconcile can mark a live daemon's operations failed or destroy
-	// its instances, never after.
-	ln, lerr := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.DaemonPort))
-	if lerr != nil {
-		if addrInUse(lerr) {
-			return fmt.Errorf("mctest daemon already running on 127.0.0.1:%d: check GET http://127.0.0.1:%d/api/v1/health", cfg.DaemonPort, cfg.DaemonPort)
-		}
-		return lerr
+	// its instances, never after. This goes through api.Server.Listen, the
+	// same path the tests exercise, so the two cannot drift.
+	bind := &api.Server{Port: cfg.DaemonPort}
+	ln, err := bind.Listen(ctx)
+	if err != nil {
+		return err
 	}
 	defer ln.Close()
 	eu := eula.New(filepath.Join(dataRoot, "eula-acceptance.json"), eula.Text)
@@ -365,15 +363,6 @@ func daemonStopBudget(cfg config.Config) time.Duration {
 		per = 120
 	}
 	return time.Duration(per)*time.Second + 60*time.Second
-}
-
-func addrInUse(err error) bool {
-	if errors.Is(err, syscall.EADDRINUSE) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "only one usage of each socket address") ||
-		strings.Contains(msg, "address already in use")
 }
 
 func pidFilePath(root string) string { return filepath.Join(root, "daemon.pid") }
