@@ -144,6 +144,9 @@ func (s *Store) Restore(backupPath string) error {
 	if s.db != nil {
 		return errors.New("store must be closed before restore")
 	}
+	if err := verifyBackupSidecar(backupPath); err != nil {
+		return fmt.Errorf("backup not usable: %w", err)
+	}
 	if err := verifySQLiteFile(backupPath); err != nil {
 		return fmt.Errorf("backup not usable: %w", err)
 	}
@@ -212,6 +215,11 @@ func (s *Store) Recover() (RecoveryReport, error) {
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].mod.Before(entries[j].mod) }) // oldest first
 	for i := len(entries) - 1; i >= 0; i-- {
+		if err := verifyBackupSidecar(entries[i].path); err != nil {
+			// A mismatched sidecar means the file is not the backup that was
+			// hashed: fail loudly instead of quietly falling back.
+			return RecoveryReport{}, fmt.Errorf("backup %s failed sidecar verification: %w", entries[i].path, err)
+		}
 		if verifySQLiteFile(entries[i].path) != nil {
 			continue // an invalid backup never gets restored
 		}
@@ -252,6 +260,29 @@ func (s *Store) pruneBackups(destDir string) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// verifyBackupSidecar compares a backup with its .sha256 sidecar when one
+// exists. Backups written before the sidecar existed (or copied without it)
+// have none, so a missing sidecar is tolerated; a present one that does not
+// match means the file is not the backup that was hashed.
+func verifyBackupSidecar(path string) error {
+	raw, err := os.ReadFile(path + ".sha256")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	want := strings.TrimSpace(string(raw))
+	got, err := fileSHA256(path)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(want, got) {
+		return fmt.Errorf("backup %s does not match its .sha256 sidecar: want %s, got %s", path, want, got)
+	}
+	return nil
 }
 
 func verifySQLiteFile(path string) error {

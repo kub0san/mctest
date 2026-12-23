@@ -176,6 +176,59 @@ func TestRestoreKeepsCurrentDBOnFailure(t *testing.T) {
 	}
 }
 
+// The .sha256 sidecar is only useful if restore checks it: a backup that
+// passes integrity_check but is not the file that was hashed must be refused.
+func TestRestoreVerifiesSidecar(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "db.sqlite")
+	s, err := Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := s.Backup(s.backupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	bad := strings.Repeat("0", 64) + "\n"
+	if err := os.WriteFile(info.Path+".sha256", []byte(bad), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restore(info.Path); err == nil || !strings.Contains(err.Error(), "sha256") {
+		t.Fatalf("restore accepted a backup with a mismatched sidecar: %v", err)
+	}
+
+	// A missing sidecar is tolerated: older backups predate it.
+	if err := os.Remove(info.Path + ".sha256"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restore(info.Path); err != nil {
+		t.Fatalf("restore without a sidecar: %v", err)
+	}
+}
+
+// Recovery must not silently skip a backup whose sidecar does not match.
+func TestRecoverRejectsMismatchedSidecar(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := s.Backup(s.backupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	if err := os.WriteFile(info.Path+".sha256", []byte(strings.Repeat("0", 64)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Recover(); err == nil || !strings.Contains(err.Error(), "sidecar") {
+		t.Fatalf("Recover ignored a mismatched sidecar: %v", err)
+	}
+}
+
 func TestRestoreDropsSidecarsAndReopens(t *testing.T) {
 	dir := t.TempDir()
 	db := filepath.Join(dir, "db.sqlite")
