@@ -25,6 +25,11 @@ func (h *BaselinesAPI) RegisterRoutes(mux *http.ServeMux) {
 
 func (h *BaselinesAPI) restore(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	owner, all, err := baselineScope(r)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
 	var req struct {
 		InstanceID string `json:"instance_id"`
 	}
@@ -39,6 +44,17 @@ func (h *BaselinesAPI) restore(w http.ResponseWriter, r *http.Request) {
 	inst, err := h.Lifecycle.Get(r.Context(), req.InstanceID)
 	if err != nil {
 		writeServiceError(w, err)
+		return
+	}
+	// The baseline owner is checked exactly like get: an agent never learns
+	// whether another owner's baseline exists (blended 404).
+	bl, err := h.Baselines.Get(r.Context(), id)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	if !all && bl.Owner != owner {
+		writeServiceError(w, auth.Coded("NOT_FOUND", "baseline not found"))
 		return
 	}
 	if inst.State != instance.STOPPED {
@@ -73,7 +89,9 @@ func (h *BaselinesAPI) list(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	out, err := h.Baselines.List(r.Context(), owner)
+	// ?instance= narrows the listing to one instance; the owner scope above
+	// still decides which rows the caller may see.
+	out, err := h.Baselines.ListByInstance(r.Context(), owner, r.URL.Query().Get("instance"))
 	if err != nil {
 		writeServiceError(w, err)
 		return

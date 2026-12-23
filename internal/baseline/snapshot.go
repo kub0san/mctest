@@ -360,11 +360,29 @@ func (b *Baselines) Get(ctx context.Context, id string) (Baseline, error) {
 // List returns baselines, newest first. owner "" lists every owner (admin);
 // otherwise only that owner's rows (agent scoping).
 func (b *Baselines) List(ctx context.Context, owner string) ([]Baseline, error) {
+	return b.list(ctx, owner, "")
+}
+
+// ListByInstance is List filtered to one instance's baselines. The owner rule
+// is unchanged: an agent only ever sees its own rows.
+func (b *Baselines) ListByInstance(ctx context.Context, owner, instanceID string) ([]Baseline, error) {
+	return b.list(ctx, owner, instanceID)
+}
+
+func (b *Baselines) list(ctx context.Context, owner, instanceID string) ([]Baseline, error) {
 	query := `SELECT id FROM baselines`
+	var where []string
 	var args []any
 	if owner != "" {
-		query += ` WHERE owner = ?`
+		where = append(where, `owner = ?`)
 		args = append(args, owner)
+	}
+	if instanceID != "" {
+		where = append(where, `instance_id = ?`)
+		args = append(args, instanceID)
+	}
+	if len(where) > 0 {
+		query += ` WHERE ` + strings.Join(where, ` AND `)
 	}
 	query += ` ORDER BY created_at DESC, id DESC`
 	rows, err := b.DB.QueryContext(ctx, query, args...)

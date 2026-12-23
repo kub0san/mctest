@@ -37,6 +37,15 @@ func seedInstance(t *testing.T, db *sql.DB, id string, st instance.State, owner,
 	}
 }
 
+func seedPorts(t *testing.T, db *sql.DB, id string, slot, game, devmcp, paperws int) {
+	t.Helper()
+	_, err := db.Exec(`INSERT INTO ports(instance_id, slot, game, devmcp, paperws) VALUES (?,?,?,?,?)`,
+		id, slot, game, devmcp, paperws)
+	if err != nil {
+		t.Fatalf("seed ports: %v", err)
+	}
+}
+
 func countRows(t *testing.T, db *sql.DB, query string, args ...any) int {
 	t.Helper()
 	var n int
