@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"net"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -199,12 +198,16 @@ func TestForeignClaimPerPort(t *testing.T) {
 	}
 
 	for _, port := range []int{slot.Game, slot.DevMCP, slot.PaperWS} {
-		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-		if err != nil {
-			t.Fatalf("listen %d: %v", port, err)
+		// OccupyStart must consult the bind check per port and name the one that
+		// is taken. A fake check keeps the test off real host ports (a leftover
+		// server on a slot port would otherwise fail the listener, not the test).
+		pm.bind = func(p int) error {
+			if p == port {
+				return fmt.Errorf("address in use")
+			}
+			return nil
 		}
 		err = pm.OccupyStart(ctx, "temp-claim")
-		l.Close()
 		if err == nil || !strings.Contains(err.Error(), "PORT_UNAVAILABLE") || !strings.Contains(err.Error(), fmt.Sprint(port)) {
 			t.Fatalf("port %d: err = %v, want PORT_UNAVAILABLE naming it", port, err)
 		}

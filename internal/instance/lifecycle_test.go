@@ -54,6 +54,10 @@ func testLifecycle(t *testing.T, db *sql.DB, cfg LifecycleConfig) *Lifecycle {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Lifecycle tests drive fake processes: never let a real host port decide
+	// whether a start succeeds (a leftover server on 25567 turns the test into
+	// a hang). The real bind check is covered by ports_test.
+	pm.bind = func(int) error { return nil }
 	return NewLifecycle(db, pm, cfg)
 }
 
@@ -1028,8 +1032,8 @@ func TestConcurrentStopAndDestroyKeepOneProcessOwner(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Start(ctx, "inst-1"); err != nil {
-		t.Fatalf("start: %v", err)
+	if op, err := l.Start(ctx, "inst-1"); err != nil || op.State != OpSucceeded {
+		t.Fatalf("start: op=%+v err=%v", op, err)
 	}
 
 	stopDone := make(chan struct{})

@@ -30,6 +30,9 @@ const (
 // (default 8 = slot 0 global + slots 1-7 ephemeral).
 type PortManager struct {
 	size int
+	// bind is the advisory availability check; nil means BindTest. Tests
+	// inject a no-op so fake-process lifecycles never depend on host ports.
+	bind func(int) error
 
 	mu   sync.Mutex
 	byID map[string]Slot // reservations seen by this manager (OccupyStart uses it)
@@ -157,11 +160,15 @@ func (pm *PortManager) OccupyStart(ctx context.Context, instanceID string) error
 	if !ok {
 		return fmt.Errorf("INVALID_STATE: no reservation for %s in this manager", instanceID)
 	}
+	bind := pm.bind
+	if bind == nil {
+		bind = BindTest
+	}
 	for _, pp := range []struct {
 		port int
 		role string
 	}{{s.Game, "game"}, {s.DevMCP, "DeveloperMCP"}, {s.PaperWS, "PaperWS"}} {
-		if err := BindTest(pp.port); err != nil {
+		if err := bind(pp.port); err != nil {
 			return fmt.Errorf("PORT_UNAVAILABLE: %s port %d held by %s", pp.role, pp.port, describePortOwner(pp.port))
 		}
 	}
