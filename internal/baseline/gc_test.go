@@ -166,6 +166,34 @@ func TestCaptureStagingDuringGC(t *testing.T) {
 	}
 }
 
+// TestCaptureCachingDuringGC (#169): the refs are recorded before the jars are
+// cached, so a GC running in that window must not prune an artifact the capture
+// is about to depend on.
+func TestCaptureCachingDuringGC(t *testing.T) {
+	b, db := newBaselineStore(t)
+	inst := captureFixture(t, b, db)
+	cache := filepath.Join(t.TempDir(), "cache")
+	b.CacheDir = cache
+	refs := &ArtifactRefs{DB: db, CacheDir: cache, Now: pastGrace()}
+
+	afterCacheHook = func() {
+		if _, err := refs.GC(context.Background()); err != nil {
+			t.Errorf("GC during capture: %v", err)
+		}
+	}
+	defer func() { afterCacheHook = nil }()
+
+	bl, err := b.CaptureStopped(context.Background(), inst.ID, KindSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range bl.Manifest.Jars {
+		if !artifactExists(cache, j.SHA256) {
+			t.Errorf("GC pruned jar %s before capture recorded its reference", j.Path)
+		}
+	}
+}
+
 // TestGCGraceProtectsFreshlyParked: the grace starts when an artifact is
 // parked, not when it was cached. An artifact cached days ago must survive the
 // purge of the very GC call that parked it.

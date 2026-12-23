@@ -67,6 +67,22 @@ func normUUID(s string) string {
 	return strings.ToLower(strings.ReplaceAll(s, "-", ""))
 }
 
+// validUUID reports whether s is a 32-hex-digit UUID (dashes and case
+// tolerated). Usercache entries are untrusted input: an empty or malformed
+// uuid must never resolve an identity.
+func validUUID(s string) bool {
+	n := normUUID(s)
+	if len(n) != 32 {
+		return false
+	}
+	for i := 0; i < len(n); i++ {
+		if c := n[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // playerFileUUID extracts the UUID from a vanilla player file name, tolerating
 // the ".dat_old" style backups.
 func playerFileUUID(name string) string {
@@ -105,6 +121,12 @@ func resolveAllowed(allowed []Identity, uc UsercacheReader) ([]Identity, int, in
 				"identity %q is not in usercache.json; refusing to capture", id.Name)
 		}
 		cur := uuids[len(uuids)-1]
+		// A usercache entry is untrusted: an empty or malformed uuid must
+		// abort, never resolve to keep[""] and delete the real player data.
+		if !validUUID(cur) {
+			return nil, 0, 0, auth.Coded("UNRESOLVABLE_IDENTITY",
+				"identity %q has an empty or malformed UUID in usercache.json; refusing to capture", id.Name)
+		}
 		if len(uuids) > 1 {
 			changed++
 		}

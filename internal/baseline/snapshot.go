@@ -47,8 +47,9 @@ type CaptureProfile struct {
 
 // Test hooks: production never sets them.
 var (
-	copyFileHook  func(src, dst string) error
-	afterCopyHook func(staging string)
+	copyFileHook   func(src, dst string) error
+	afterCopyHook  func(staging string)
+	afterCacheHook func()
 )
 
 func newID() (string, error) {
@@ -166,11 +167,6 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 	if err != nil {
 		return Baseline{}, err
 	}
-	if b.CacheDir != "" {
-		if err := cacheArtifactJars(b.CacheDir, serverRoot, jars); err != nil {
-			return Baseline{}, err
-		}
-	}
 
 	id, err := newID()
 	if err != nil {
@@ -197,8 +193,9 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 		_, _ = b.DB.Exec(`DELETE FROM artifact_refs WHERE ref_type = 'staging' AND ref_id = ?`, id)
 	}()
 
-	// Refs exist before the copy starts: a GC running during a long capture
-	// must not delete an artifact the capture is already using.
+	// Refs exist before the jars are cached or the tree is copied: a GC
+	// running during a long capture must not delete an artifact the capture
+	// is already using or about to depend on.
 	refs := &ArtifactRefs{DB: b.DB}
 	stagingTx, err := b.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -212,6 +209,15 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 	}
 	if err := stagingTx.Commit(); err != nil {
 		return Baseline{}, err
+	}
+
+	if b.CacheDir != "" {
+		if err := cacheArtifactJars(b.CacheDir, serverRoot, jars); err != nil {
+			return Baseline{}, err
+		}
+		if afterCacheHook != nil {
+			afterCacheHook()
+		}
 	}
 
 	worlds, err := resolveWorldDirs(serverRoot)
@@ -369,8 +375,11 @@ func (b *Baselines) ListByInstance(ctx context.Context, owner, instanceID string
 	return b.list(ctx, owner, instanceID)
 }
 
+// list returns summary rows: the columns every caller of List uses. It never
+// loads manifest_json (that is Get's job), so listing a dozen baselines of a
+// big server does not deserialize tens of MB of JSON on the single connection.
 func (b *Baselines) list(ctx context.Context, owner, instanceID string) ([]Baseline, error) {
-	query := `SELECT id FROM baselines`
+	query := `SELECT id, kind, state, COALESCE(instance_id,''), owner, dir, created_at FROM baselines`
 	var where []string
 	var args []any
 	if owner != "" {
@@ -389,23 +398,19 @@ func (b *Baselines) list(ctx context.Context, owner, instanceID string) ([]Basel
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
+	defer rows.Close()
+	out := []Baseline{}
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+		var bl Baseline
+		var created string
+		if err := rows.Scan(&bl.ID, &bl.Kind, &bl.State, &bl.InstanceID, &bl.Owner, &bl.Dir, &created); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	out := make([]Baseline, 0, len(ids))
-	for _, id := range ids {
-		bl, err := b.Get(ctx, id)
-		if err != nil {
-			return nil, err
-		}
+		bl.CreatedAt = parseTS(created)
 		out = append(out, bl)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
