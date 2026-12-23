@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -67,6 +68,70 @@ func decodeAny(raw []byte) (any, error) {
 		return nil, err
 	}
 	return v, nil
+}
+
+// operationID pulls the id out of a 202 operation reply.
+func operationID(v any) string {
+	op, _ := v.(map[string]any)
+	id, _ := op["ID"].(string)
+	return id
+}
+
+// awaitOperation waits for a persisted operation to finish. The daemon's wait
+// endpoint answers TIMEOUT when its bounded wait expires, so that code keeps
+// waiting; a failed operation becomes a tool error with the daemon's own code.
+func awaitOperation(ctx context.Context, c DaemonClient, id string) error {
+	path := "/api/v1/operations/" + url.PathEscape(id) + "/wait"
+	for {
+		raw, err := c.Call(ctx, http.MethodPost, path, map[string]int{"timeout_ms": waitTimeoutMax})
+		if err != nil {
+			var de *DaemonError
+			if errors.As(err, &de) && de.Code == "TIMEOUT" {
+				continue
+			}
+			return err
+		}
+		v, err := decodeAny(raw)
+		if err != nil {
+			return err
+		}
+		op, _ := v.(map[string]any)
+		switch op["State"] {
+		case "succeeded":
+			return nil
+		case "failed":
+			if oe, ok := op["Error"].(map[string]any); ok {
+				return fmt.Errorf("%v: %v", oe["Code"], oe["Message"])
+			}
+			return fmt.Errorf("operation %s failed", id)
+		default:
+			return nil
+		}
+	}
+}
+
+// latestBaseline reads the baseline a just-finished capture registered. The
+// operation row carries no result id, so the newest row of the instance is it;
+// one mutating operation per instance makes that unambiguous.
+func latestBaseline(ctx context.Context, c DaemonClient, instanceID string) (any, error) {
+	raw, err := c.Call(ctx, http.MethodGet, "/api/v1/baselines?instance="+instanceID, nil)
+	if err != nil {
+		return nil, err
+	}
+	var rows []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("capture finished but no baseline was listed for %s", instanceID)
+	}
+	raw, err = c.Call(ctx, http.MethodGet, "/api/v1/baselines/"+url.PathEscape(rows[0].ID), nil)
+	if err != nil {
+		return nil, err
+	}
+	return decodeAny(raw)
 }
 
 func instanceID(id string) (string, error) {
@@ -385,7 +450,17 @@ func registerTools(s *sdk.Server, c DaemonClient) {
 		if err != nil {
 			return nil, err
 		}
-		return decodeAny(raw)
+		op, err := decodeAny(raw)
+		if err != nil {
+			return nil, err
+		}
+		if opID := operationID(op); opID != "" {
+			if err := awaitOperation(ctx, c, opID); err != nil {
+				return nil, err
+			}
+			return latestBaseline(ctx, c, id)
+		}
+		return op, nil
 	})
 	type restoreIn struct {
 		BaselineID string `json:"baseline_id"`
@@ -404,7 +479,17 @@ func registerTools(s *sdk.Server, c DaemonClient) {
 		if err != nil {
 			return nil, err
 		}
-		return decodeAny(raw)
+		op, err := decodeAny(raw)
+		if err != nil {
+			return nil, err
+		}
+		if opID := operationID(op); opID != "" {
+			if err := awaitOperation(ctx, c, opID); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true}, nil
+		}
+		return op, nil
 	})
 	addTool(s, "mctest_snapshot_create", "Capture a world snapshot of one stopped instance you own.", func(ctx context.Context, in instanceIn) (any, error) {
 		id, err := instanceID(in.InstanceID)
@@ -415,7 +500,17 @@ func registerTools(s *sdk.Server, c DaemonClient) {
 		if err != nil {
 			return nil, err
 		}
-		return decodeAny(raw)
+		op, err := decodeAny(raw)
+		if err != nil {
+			return nil, err
+		}
+		if opID := operationID(op); opID != "" {
+			if err := awaitOperation(ctx, c, opID); err != nil {
+				return nil, err
+			}
+			return latestBaseline(ctx, c, id)
+		}
+		return op, nil
 	})
 	type resetIn struct {
 		InstanceID      string `json:"instance_id"`

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 
 	"mctest/internal/baseline"
@@ -21,15 +22,19 @@ func (h *SnapshotsAPI) RegisterRoutes(mux *http.ServeMux) {
 func (h *SnapshotsAPI) create(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	// Get enforces the owner matrix (agents: own temporary instances only)
-	// before the capture reads any files.
+	// before any operation is recorded.
 	if _, err := h.Lifecycle.Get(r.Context(), id); err != nil {
 		writeServiceError(w, err)
 		return
 	}
-	bl, err := h.Baselines.CaptureStopped(r.Context(), id, baseline.KindSnapshot)
+	// The copy runs as a detached operation: a client timeout must not cancel it.
+	op, err := h.Lifecycle.RunDetached(r.Context(), id, "snapshot_capture", func(ctx context.Context) error {
+		_, err := h.Baselines.CaptureStopped(ctx, id, baseline.KindSnapshot)
+		return err
+	})
 	if err != nil {
 		writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, bl)
+	writeJSON(w, http.StatusAccepted, op)
 }
