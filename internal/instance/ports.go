@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"sync"
 )
 
 // Slot is one row of the port table: slot k maps to a fixed offset from each
@@ -33,9 +32,6 @@ type PortManager struct {
 	// bind is the advisory availability check; nil means BindTest. Tests
 	// inject a no-op so fake-process lifecycles never depend on host ports.
 	bind func(int) error
-
-	mu   sync.Mutex
-	byID map[string]Slot // reservations seen by this manager (OccupyStart uses it)
 }
 
 // NewPorts validates the pool size: the game range must never reach the
@@ -47,7 +43,7 @@ func NewPorts(size int) (*PortManager, error) {
 	if gameBase+size-1 >= paperWSBase {
 		return nil, fmt.Errorf("port pool size %d too large: game range would reach the Paper WS base %d", size, paperWSBase)
 	}
-	return &PortManager{size: size, byID: map[string]Slot{}}, nil
+	return &PortManager{size: size}, nil
 }
 
 // Size is the total slot count (including slot 0).
@@ -68,7 +64,6 @@ func (pm *PortManager) AllocateTx(ctx context.Context, tx *sql.Tx, instanceID st
 		Scan(&existing.Index, &existing.Game, &existing.DevMCP, &existing.PaperWS)
 	if err == nil {
 		existing.InstanceID = instanceID
-		pm.remember(existing)
 		return existing, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -114,19 +109,13 @@ func (pm *PortManager) AllocateTx(ctx context.Context, tx *sql.Tx, instanceID st
 		s.InstanceID, s.Index, s.Game, s.DevMCP, s.PaperWS); err != nil {
 		return Slot{}, err
 	}
-	pm.remember(s)
 	return s, nil
 }
 
 // ReleaseTx frees the reservation. Called only on confirmed instance deletion.
 func (pm *PortManager) ReleaseTx(ctx context.Context, tx *sql.Tx, instanceID string) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM ports WHERE instance_id = ?`, instanceID); err != nil {
-		return err
-	}
-	pm.mu.Lock()
-	delete(pm.byID, instanceID)
-	pm.mu.Unlock()
-	return nil
+	_, err := tx.ExecContext(ctx, `DELETE FROM ports WHERE instance_id = ?`, instanceID)
+	return err
 }
 
 // ReassignGlobalTx moves instanceID onto slot 0 in one transaction, freeing
@@ -151,20 +140,25 @@ func (pm *PortManager) ReassignGlobalTx(ctx context.Context, tx *sql.Tx, instanc
 		s.InstanceID, s.Index, s.Game, s.DevMCP, s.PaperWS); err != nil {
 		return Slot{}, err
 	}
-	pm.remember(s)
 	return s, nil
 }
 
 // OccupyStart re-bind-tests every port of the reservation right before the
-// server process starts. It consults this manager's reservations; the daemon
-// rehydrates them at startup by calling AllocateTx (idempotent) per instance.
-func (pm *PortManager) OccupyStart(ctx context.Context, instanceID string) error {
-	pm.mu.Lock()
-	s, ok := pm.byID[instanceID]
-	pm.mu.Unlock()
-	if !ok {
-		return fmt.Errorf("INVALID_STATE: no reservation for %s in this manager", instanceID)
+// server process starts. It reads the reservation from the DB, the only
+// authority: an in-memory copy would go stale whenever the caller's
+// transaction rolls back after AllocateTx/ReleaseTx.
+func (pm *PortManager) OccupyStart(ctx context.Context, db *sql.DB, instanceID string) error {
+	var s Slot
+	err := db.QueryRowContext(ctx,
+		`SELECT slot, game, devmcp, paperws FROM ports WHERE instance_id = ?`, instanceID).
+		Scan(&s.Index, &s.Game, &s.DevMCP, &s.PaperWS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("INVALID_STATE: no reservation for %s", instanceID)
 	}
+	if err != nil {
+		return err
+	}
+	s.InstanceID = instanceID
 	bind := pm.bind
 	if bind == nil {
 		bind = BindTest
@@ -178,10 +172,4 @@ func (pm *PortManager) OccupyStart(ctx context.Context, instanceID string) error
 		}
 	}
 	return nil
-}
-
-func (pm *PortManager) remember(s Slot) {
-	pm.mu.Lock()
-	pm.byID[s.InstanceID] = s
-	pm.mu.Unlock()
 }

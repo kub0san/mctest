@@ -813,9 +813,8 @@ func (r *Recovery) markInstance(ctx context.Context, id string, state instance.S
 	}
 }
 
-// rehydratePorts rebuilds the port manager's in-memory reservations from the DB
-// (AllocateTx is idempotent) and re-bind-tests every port. A held port becomes
-// a reported conflict for its exact instance.
+// rehydratePorts re-bind-tests every reserved port. A held port becomes a
+// reported conflict for its exact instance.
 func (r *Recovery) rehydratePorts(ctx context.Context) {
 	rows, err := r.store.DB().QueryContext(ctx, `SELECT instance_id, slot, game, devmcp, paperws FROM ports ORDER BY slot`)
 	if err != nil {
@@ -835,22 +834,6 @@ func (r *Recovery) rehydratePorts(ctx context.Context) {
 		}
 	}
 	rows.Close()
-
-	for _, p := range reservations {
-		tx, err := r.store.DB().BeginTx(ctx, nil)
-		if err != nil {
-			r.errf("rehydrate %s: %v", p.id, err)
-			continue
-		}
-		if _, err := r.ports.AllocateTx(ctx, tx, p.id); err != nil {
-			tx.Rollback()
-			r.errf("rehydrate %s: %v", p.id, err)
-			continue
-		}
-		if err := tx.Commit(); err != nil {
-			r.errf("rehydrate %s commit: %v", p.id, err)
-		}
-	}
 
 	r.conflicts = map[string][]PortConflict{}
 	for _, p := range reservations {

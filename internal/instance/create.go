@@ -570,7 +570,7 @@ func copyFile(src, dst string) error {
 // launch leaves the instance FAILED with the log tail as diagnostics.
 func (p *Provisioner) launch(ctx context.Context, inst Instance, op Operation, run provisionRun) (Operation, error) {
 	l := p.Lifecycle
-	if err := l.ports.OccupyStart(ctx, inst.ID); err != nil {
+	if err := l.ports.OccupyStart(ctx, l.db, inst.ID); err != nil {
 		p.failProvision(ctx, inst, op, auth.Coded("PORT_UNAVAILABLE", "%v", err))
 		return l.loadOp(ctx, op.ID)
 	}

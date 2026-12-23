@@ -1212,7 +1212,7 @@ func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Ope
 		return Operation{}, err
 	}
 
-	if err := l.ports.OccupyStart(ctx, inst.ID); err != nil {
+	if err := l.ports.OccupyStart(ctx, l.db, inst.ID); err != nil {
 		return l.failStarting(ctx, inst.ID, op, auth.Coded("PORT_UNAVAILABLE", "%v", err), startedAt)
 	}
 	if l.cfg.StartProcess == nil {
