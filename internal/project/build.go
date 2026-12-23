@@ -52,6 +52,9 @@ type Config struct {
 
 	// MaxConcurrentBuilds is the build semaphore size (config, default 1).
 	MaxConcurrentBuilds int
+	// MaxBuildsPerProject keeps the latest N build records per project
+	// (retention_max_project_builds); zero disables pruning.
+	MaxBuildsPerProject int
 	// Java resolves the runtime for the deploy bytecode floor.
 	Java *provision.JavaMgr
 	// ApprovedRoots and CacheDir enable the custom-JAR route on deploy.
@@ -67,6 +70,9 @@ type Projects struct {
 	DataRoot  string
 	Registry  Registry
 	Java      *provision.JavaMgr
+
+	// MaxBuildsPerProject bounds the project_builds history; zero keeps all.
+	MaxBuildsPerProject int
 
 	ApprovedRoots []string
 	CacheDir      string
@@ -93,15 +99,16 @@ func NewProjects(cfg Config) *Projects {
 		n = 1
 	}
 	return &Projects{
-		DB:            cfg.DB,
-		Refs:          cfg.Refs,
-		Lifecycle:     cfg.Lifecycle,
-		DataRoot:      cfg.DataRoot,
-		Registry:      cfg.Registry,
-		Java:          cfg.Java,
-		ApprovedRoots: cfg.ApprovedRoots,
-		CacheDir:      cfg.CacheDir,
-		sem:           make(chan struct{}, n),
+		DB:                  cfg.DB,
+		Refs:                cfg.Refs,
+		Lifecycle:           cfg.Lifecycle,
+		DataRoot:            cfg.DataRoot,
+		Registry:            cfg.Registry,
+		Java:                cfg.Java,
+		MaxBuildsPerProject: cfg.MaxBuildsPerProject,
+		ApprovedRoots:       cfg.ApprovedRoots,
+		CacheDir:            cfg.CacheDir,
+		sem:                 make(chan struct{}, n),
 	}
 }
 

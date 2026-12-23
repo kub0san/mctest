@@ -16,20 +16,23 @@ import (
 // The json tags are the settings API's wire vocabulary (GET/PATCH /settings):
 // they mirror the toml keys so one name identifies a setting everywhere.
 type Config struct {
-	DataRoot                string   `toml:"data_root" json:"data_root"`
-	DaemonPort              int      `toml:"daemon_port" json:"daemon_port"`
-	MaxConcurrentInstances  int      `toml:"max_concurrent_instances" json:"max_concurrent_instances"`
-	MaxConcurrentBuilds     int      `toml:"max_concurrent_builds" json:"max_concurrent_builds"`
-	PortPoolSize            int      `toml:"port_pool_size" json:"port_pool_size"` // TOTAL slots incl. slot 0 (7 ephemeral by default)
-	DiskBudgetGB            int      `toml:"disk_budget_gb" json:"disk_budget_gb"`
-	TempTTLHours            int      `toml:"temp_ttl_hours" json:"temp_ttl_hours"`
-	IdleTimeoutMinutes      int      `toml:"idle_timeout_minutes" json:"idle_timeout_minutes"`
-	DefaultHeapMB           int      `toml:"default_heap_mb" json:"default_heap_mb"`
-	MinHeapMB               int      `toml:"min_heap_mb" json:"min_heap_mb"`
-	RetentionMaxBaselines   int      `toml:"retention_max_baselines" json:"retention_max_baselines"`
-	AllowedPlayerIdentities []string `toml:"allowed_player_identities" json:"allowed_player_identities"`
-	ApprovedRoots           []string `toml:"approved_roots" json:"approved_roots"`
-	ProjectRegistry         []string `toml:"project_registry" json:"project_registry"`
+	DataRoot               string `toml:"data_root" json:"data_root"`
+	DaemonPort             int    `toml:"daemon_port" json:"daemon_port"`
+	MaxConcurrentInstances int    `toml:"max_concurrent_instances" json:"max_concurrent_instances"`
+	MaxConcurrentBuilds    int    `toml:"max_concurrent_builds" json:"max_concurrent_builds"`
+	PortPoolSize           int    `toml:"port_pool_size" json:"port_pool_size"` // TOTAL slots incl. slot 0 (7 ephemeral by default)
+	DiskBudgetGB           int    `toml:"disk_budget_gb" json:"disk_budget_gb"`
+	TempTTLHours           int    `toml:"temp_ttl_hours" json:"temp_ttl_hours"`
+	IdleTimeoutMinutes     int    `toml:"idle_timeout_minutes" json:"idle_timeout_minutes"`
+	DefaultHeapMB          int    `toml:"default_heap_mb" json:"default_heap_mb"`
+	MinHeapMB              int    `toml:"min_heap_mb" json:"min_heap_mb"`
+	RetentionMaxBaselines  int    `toml:"retention_max_baselines" json:"retention_max_baselines"`
+	// RetentionMaxProjectBuilds keeps the latest N build records per project;
+	// 0 disables pruning.
+	RetentionMaxProjectBuilds int      `toml:"retention_max_project_builds" json:"retention_max_project_builds"`
+	AllowedPlayerIdentities   []string `toml:"allowed_player_identities" json:"allowed_player_identities"`
+	ApprovedRoots             []string `toml:"approved_roots" json:"approved_roots"`
+	ProjectRegistry           []string `toml:"project_registry" json:"project_registry"`
 	// ProjectOverrides customizes individual project_registry entries, keyed
 	// by directory: task ("clean build" for stale-output projects), jar_glob
 	// and timeout_minutes override the registry defaults
@@ -91,27 +94,28 @@ type ProjectOverride struct {
 // Default returns the §17 defaults.
 func Default() Config {
 	return Config{
-		DataRoot:                "",
-		DaemonPort:              24817,
-		MaxConcurrentInstances:  3,
-		MaxConcurrentBuilds:     1,
-		PortPoolSize:            8,
-		DiskBudgetGB:            20,
-		TempTTLHours:            8,
-		IdleTimeoutMinutes:      30,
-		DefaultHeapMB:           1024,
-		MinHeapMB:               512,
-		RetentionMaxBaselines:   12,
-		AllowedPlayerIdentities: []string{"AgentView", "qcart"},
-		ApprovedRoots:           []string{`C:\Projects`},
-		ProjectRegistry:         []string{`C:\Projects\pvp-core`, `C:\Projects\login-core`, `C:\Projects\battlegrounds-core`},
-		FillPaperBaseURL:        "https://fill.papermc.io/v3",
-		FillLeafBaseURL:         "https://dl.leafmc.one/v3",
-		UserAgentContact:        "",
-		JavaSearchPaths:         []string{`C:\Tools\Java`},
-		DBBackupIntervalHours:   6,
-		DBBackupRetention:       10,
-		EventRetention:          1000,
+		DataRoot:                  "",
+		DaemonPort:                24817,
+		MaxConcurrentInstances:    3,
+		MaxConcurrentBuilds:       1,
+		PortPoolSize:              8,
+		DiskBudgetGB:              20,
+		TempTTLHours:              8,
+		IdleTimeoutMinutes:        30,
+		DefaultHeapMB:             1024,
+		MinHeapMB:                 512,
+		RetentionMaxBaselines:     12,
+		RetentionMaxProjectBuilds: 20,
+		AllowedPlayerIdentities:   []string{"AgentView", "qcart"},
+		ApprovedRoots:             []string{`C:\Projects`},
+		ProjectRegistry:           []string{`C:\Projects\pvp-core`, `C:\Projects\login-core`, `C:\Projects\battlegrounds-core`},
+		FillPaperBaseURL:          "https://fill.papermc.io/v3",
+		FillLeafBaseURL:           "https://dl.leafmc.one/v3",
+		UserAgentContact:          "",
+		JavaSearchPaths:           []string{`C:\Tools\Java`},
+		DBBackupIntervalHours:     6,
+		DBBackupRetention:         10,
+		EventRetention:            1000,
 
 		SessionLeaseMinutes:      10,
 		AgentCredentialTTLDays:   0,
@@ -154,6 +158,9 @@ func (c Config) Validate() error {
 	}
 	if c.EventRetention < 1 {
 		return fmt.Errorf("event_retention must be >= 1")
+	}
+	if c.RetentionMaxProjectBuilds < 0 {
+		return fmt.Errorf("retention_max_project_builds must be >= 0 (0 disables pruning)")
 	}
 	if c.SessionLeaseMinutes < 1 {
 		return fmt.Errorf("session_lease_minutes must be >= 1")

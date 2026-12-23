@@ -201,6 +201,71 @@ func TestExactlyOneNewArtifact(t *testing.T) {
 	}
 }
 
+// TestProjectBuildRetentionKeepsLatest (#204): the project_builds history is
+// pruned to the configured per-project count after every recorded build.
+func TestProjectBuildRetentionKeepsLatest(t *testing.T) {
+	dir := projectDir(t, "pvp-core")
+	db, _ := newTestDB(t)
+	p := NewProjects(Config{DB: db, Registry: NewRegistry([]string{dir}), MaxBuildsPerProject: 2})
+	jar := filepath.Join(dir, "build", "libs", "pvp-core.jar")
+
+	var shas []string
+	for i := 0; i < 3; i++ {
+		content := fmt.Sprintf("jar-%d", i)
+		p.Launch = fakeLaunch(func(string) []string {
+			os.WriteFile(jar, []byte(content), 0o644)
+			return nil
+		})
+		art, err := p.Build(adminCtx(), "pvp-core")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shas = append(shas, art.SHA256)
+	}
+
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM project_builds`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("kept %d build rows, want 2", n)
+	}
+	var kept string
+	if err := db.QueryRow(`SELECT sha256 FROM project_builds ORDER BY created_at DESC, rowid DESC LIMIT 1`).Scan(&kept); err != nil {
+		t.Fatal(err)
+	}
+	if kept != shas[2] {
+		t.Fatalf("kept newest %s, want %s", kept, shas[2])
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM project_builds WHERE sha256 = ?`, shas[0]).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatal("the oldest build was not pruned")
+	}
+}
+
+// TestRecordedBuildLogIsCapped (#204): the 1 MiB bound holds at the storage
+// boundary, not only in the build's ring buffer.
+func TestRecordedBuildLogIsCapped(t *testing.T) {
+	db, _ := newTestDB(t)
+	p := NewProjects(Config{DB: db})
+	err := p.recordArtifact(context.Background(), BuildArtifact{
+		ID: "b1", ProjectID: "pvp-core", SHA256: "sha", Path: "pvp-core.jar", Size: 1,
+		Log: strings.Repeat("x", maxBuildLogBytes+10), CreatedAt: time.Now(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got int
+	if err := db.QueryRow(`SELECT length(log) FROM project_builds WHERE id = 'b1'`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != maxBuildLogBytes {
+		t.Fatalf("stored log = %d bytes, want the %d cap", got, maxBuildLogBytes)
+	}
+}
+
 // TestDefaultGlobPrefersPlainArtifact (#201): Gradle's sources/javadoc/dev
 // classifier jars sit next to the main jar and must not make the build
 // ambiguous. An explicit glob is still honoured verbatim.

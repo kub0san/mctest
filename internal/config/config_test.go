@@ -28,6 +28,9 @@ func TestConfigDefaults(t *testing.T) {
 	if c.EventRetention != 1000 {
 		t.Errorf("EventRetention = %d, want 1000", c.EventRetention)
 	}
+	if c.RetentionMaxProjectBuilds != 20 {
+		t.Errorf("RetentionMaxProjectBuilds = %d, want 20", c.RetentionMaxProjectBuilds)
+	}
 	if c.PortPoolSize != 8 {
 		t.Errorf("PortPoolSize = %d, want 8 total slots (slot 0 + 7 ephemeral)", c.PortPoolSize)
 	}
