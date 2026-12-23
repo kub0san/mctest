@@ -86,21 +86,6 @@ func isFile(p string) bool {
 	return err == nil && !st.IsDir()
 }
 
-// LocateDaemon finds the daemon using the real environment.
-func LocateDaemon() (string, error) {
-	explicit := ""
-	if root, err := defaultDataRoot(); err == nil {
-		if cfg, err := config.Load(filepath.Join(root, "config.toml")); err == nil {
-			explicit = cfg.DaemonExe
-		}
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	return locateDaemon(daemonSearch{Explicit: explicit, ExeDir: filepath.Dir(exe), LookPath: exec.LookPath})
-}
-
 // defaultDataRoot is the CLI's resolution without a flag: MCTEST_DATA_ROOT,
 // then %LOCALAPPDATA%\mctest.
 func defaultDataRoot() (string, error) {
