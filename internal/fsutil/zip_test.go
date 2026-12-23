@@ -119,6 +119,32 @@ func TestExtractOneEnforcesActualBytes(t *testing.T) {
 	})
 }
 
+// TestExtractZipRejectsReservedDeviceNames: a segment that Windows resolves to
+// a device is refused, however it is cased or extended, so an archive can never
+// write to a device.
+func TestExtractZipRejectsReservedDeviceNames(t *testing.T) {
+	lim := ExtractLimits{MaxExpandedBytes: 1 << 20, MaxEntryBytes: 1 << 20}
+	for _, name := range []string{"CON", "con.txt", "aux/config.yml", "world/LPT1/level.dat", "NUL ", "com9.log"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			src := filepath.Join(dir, "in.zip")
+			writeZip(t, src, zipEntry{name: name, content: []byte("x")})
+			err := ExtractZip(src, filepath.Join(dir, "out"), lim)
+			if err == nil || !strings.Contains(err.Error(), "UNSAFE_ENTRY") {
+				t.Fatalf("err = %v, want UNSAFE_ENTRY", err)
+			}
+		})
+	}
+
+	// Look-alikes that are not devices still extract.
+	dir := t.TempDir()
+	src := filepath.Join(dir, "in.zip")
+	writeZip(t, src, zipEntry{name: "console/COM10.txt", content: []byte("ok")})
+	if err := ExtractZip(src, filepath.Join(dir, "out"), lim); err != nil {
+		t.Fatalf("non-device name rejected: %v", err)
+	}
+}
+
 func TestExtractZipNestedJarIsPlainFile(t *testing.T) {
 	dir := t.TempDir()
 	inner := filepath.Join(dir, "inner.zip")

@@ -17,8 +17,9 @@ type ExtractLimits struct {
 }
 
 // ExtractZip extracts src into dest, rejecting traversal, absolute paths,
-// symlink entries, encrypted entries and anything over the size limits.
-// Nested archives are written as plain files - never recursed into.
+// Windows device names, symlink entries, encrypted entries and anything over
+// the size limits. Nested archives are written as plain files - never recursed
+// into.
 func ExtractZip(src, dest string, lim ExtractLimits) error {
 	zr, err := zip.OpenReader(src)
 	if err != nil {
@@ -34,6 +35,9 @@ func ExtractZip(src, dest string, lim ExtractLimits) error {
 		}
 		if path.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../") || (len(clean) >= 2 && clean[1] == ':') {
 			return fmt.Errorf("UNSAFE_ENTRY: %q", f.Name)
+		}
+		if hasReservedWindowsName(clean) {
+			return fmt.Errorf("UNSAFE_ENTRY: reserved device name %q", f.Name)
 		}
 		if f.Flags&0x1 != 0 {
 			return fmt.Errorf("ENCRYPTED_ENTRY: %q", f.Name)
@@ -74,6 +78,35 @@ func ExtractZip(src, dest string, lim ExtractLimits) error {
 		written += n
 	}
 	return nil
+}
+
+// reservedWindowsNames are the DOS device names Windows resolves in any path
+// segment, with or without an extension.
+var reservedWindowsNames = func() map[string]bool {
+	m := map[string]bool{"CON": true, "PRN": true, "AUX": true, "NUL": true}
+	for _, dev := range []string{"COM", "LPT"} {
+		for i := '1'; i <= '9'; i++ {
+			m[dev+string(i)] = true
+		}
+	}
+	return m
+}()
+
+// hasReservedWindowsName reports whether any segment of a slash-separated path
+// names a Windows device. Windows ignores the extension and trailing dots or
+// spaces, so "CON", "con.txt" and "aux/" all resolve to devices.
+func hasReservedWindowsName(slashPath string) bool {
+	for _, seg := range strings.Split(slashPath, "/") {
+		name := seg
+		if i := strings.IndexByte(name, '.'); i >= 0 {
+			name = name[:i]
+		}
+		name = strings.TrimRight(name, " ")
+		if reservedWindowsNames[strings.ToUpper(name)] {
+			return true
+		}
+	}
+	return false
 }
 
 // extractOne writes rc to target, enforcing the per-entry cap and the remaining
