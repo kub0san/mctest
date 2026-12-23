@@ -600,4 +600,28 @@ func TestPatchYAML(t *testing.T) {
 	if got, err := readYAMLValue(missing, "websocket", "port"); err != nil || got != "25575" {
 		t.Fatalf("created file value = %q, %v", got, err)
 	}
+
+	// #157: a same-named key in a nested subsection belongs to that subsection,
+	// not to the section being patched or verified.
+	nested := filepath.Join(t.TempDir(), "nested.yml")
+	nestedBody := "server:\n  http:\n    port: 1\n  port: 25565\n"
+	if err := os.WriteFile(nested, []byte(nestedBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readYAMLValue(nested, "server", "port"); err != nil || got != "25565" {
+		t.Fatalf("server.port = %q, %v; want the direct child 25565, not the nested http.port", got, err)
+	}
+	if err := patchYAML(nested, "server", "port", "25566"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readYAMLValue(nested, "server", "port"); err != nil || got != "25566" {
+		t.Fatalf("server.port = %q, %v; want 25566", got, err)
+	}
+	raw, err := os.ReadFile(nested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "    port: 1") {
+		t.Fatalf("nested http.port was rewritten:\n%s", raw)
+	}
 }

@@ -596,9 +596,51 @@ func (c *instanceBridgeConfigs) Verify(ctx context.Context, cc migration.Cutover
 	return nil
 }
 
+// yamlFrame is one open container key ("section:") and its indentation.
+type yamlFrame struct {
+	indent int
+	key    string
+}
+
+// walkYAML visits every non-blank, non-comment line together with the stack of
+// container keys enclosing it (outermost first), so a caller can match only the
+// direct children of a section instead of every same-named key below it.
+func walkYAML(lines []string, visit func(i, indent int, container bool, parents []string)) {
+	var stack []yamlFrame
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		for len(stack) > 0 && stack[len(stack)-1].indent >= indent {
+			stack = stack[:len(stack)-1]
+		}
+		parents := make([]string, len(stack))
+		for j, f := range stack {
+			parents[j] = f.key
+		}
+		container := strings.HasSuffix(trimmed, ":")
+		visit(i, indent, container, parents)
+		if container {
+			stack = append(stack, yamlFrame{indent: indent, key: strings.TrimSuffix(trimmed, ":")})
+		}
+	}
+}
+
+// isDirectChild reports whether parents is exactly the requested section: the
+// top level for "", else that single top-level section.
+func isDirectChild(parents []string, section string) bool {
+	if section == "" {
+		return len(parents) == 0
+	}
+	return len(parents) == 1 && parents[0] == section
+}
+
 // patchYAML sets key under a top-level section, preserving every other line.
-// A missing file is created with just that value: the plugin merges its own
-// defaults on first boot.
+// Only the section's direct children are rewritten: a same-named key in a
+// nested subsection is left alone. A missing file is created with just that
+// value: the plugin merges its own defaults on first boot.
 func patchYAML(path, section, key, value string) error {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -615,27 +657,21 @@ func patchYAML(path, section, key, value string) error {
 		return err
 	}
 	lines := strings.Split(string(b), "\n")
-	cur := ""
 	found := false
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
+	walkYAML(lines, func(i, indent int, container bool, parents []string) {
+		if container || !isDirectChild(parents, section) {
+			return
 		}
-		indent := len(line) - len(strings.TrimLeft(line, " "))
-		if indent == 0 && strings.HasSuffix(trimmed, ":") {
-			cur = strings.TrimSuffix(trimmed, ":")
-			continue
+		if !strings.HasPrefix(strings.TrimSpace(lines[i]), key+":") {
+			return
 		}
-		if cur == section && strings.HasPrefix(trimmed, key+":") {
-			cr := ""
-			if strings.HasSuffix(line, "\r") {
-				cr = "\r"
-			}
-			lines[i] = strings.Repeat(" ", indent) + key + ": " + value + cr
-			found = true
+		cr := ""
+		if strings.HasSuffix(lines[i], "\r") {
+			cr = "\r"
 		}
-	}
+		lines[i] = strings.Repeat(" ", indent) + key + ": " + value + cr
+		found = true
+	})
 	if !found {
 		entry := key + ": " + value
 		if section != "" {
@@ -646,28 +682,33 @@ func patchYAML(path, section, key, value string) error {
 	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644)
 }
 
-// readYAMLValue reads key under a top-level section ("" = top level).
+// readYAMLValue reads key under a top-level section ("" = top level). It only
+// accepts the section's direct child, and exactly one of them: verifying a
+// nested same-named key would hide a real mismatch.
 func readYAMLValue(path, section, key string) (string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
-	cur := ""
-	for _, line := range strings.Split(string(b), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
+	lines := strings.Split(string(b), "\n")
+	var values []string
+	walkYAML(lines, func(i, indent int, container bool, parents []string) {
+		if container || !isDirectChild(parents, section) {
+			return
 		}
-		indent := len(line) - len(strings.TrimLeft(line, " "))
-		if indent == 0 && strings.HasSuffix(trimmed, ":") {
-			cur = strings.TrimSuffix(trimmed, ":")
-			continue
+		trimmed := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(trimmed, key+":") {
+			values = append(values, strings.TrimSpace(strings.TrimPrefix(trimmed, key+":")))
 		}
-		if cur == section && strings.HasPrefix(trimmed, key+":") {
-			return strings.TrimSpace(strings.TrimPrefix(trimmed, key+":")), nil
-		}
+	})
+	switch len(values) {
+	case 1:
+		return values[0], nil
+	case 0:
+		return "", fmt.Errorf("migration: %s has no %s.%s", path, section, key)
+	default:
+		return "", fmt.Errorf("migration: %s has %d %s.%s keys, want exactly one", path, len(values), section, key)
 	}
-	return "", fmt.Errorf("migration: %s has no %s.%s", path, section, key)
 }
 
 // ---------------------------------------------------------------------------
