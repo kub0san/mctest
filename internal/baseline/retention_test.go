@@ -144,6 +144,30 @@ func TestRetentionCapsCountAndDisk(t *testing.T) {
 	})
 }
 
+// TestRetentionDiskBudgetCountsTheWholeDataSet: disk_budget_gb is one budget
+// over the managed data set, so cache growth counts even when the baselines
+// alone fit.
+func TestRetentionDiskBudgetCountsTheWholeDataSet(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	b, db := newBaselineStore(t)
+	for i, id := range []string{"bl1", "bl2", "bl3", "bl4", "bl5"} {
+		seedRetentionBaseline(t, b, db, id, now.Add(time.Duration(i-5)*time.Hour), "", 100)
+	}
+	// 500 bytes of baselines plus 100 bytes of cache; a 550 byte budget fits
+	// the baselines but not the cache.
+	writeFixtureFile(t, filepath.Join(b.DataRoot, "cache", "server", "paper.jar"), strings.Repeat("c", 100))
+
+	r := &Retention{Baselines: b, MaxCount: 10, DiskBudgetBytes: 550, Now: fixedClock(now)}
+	pruned, err := r.Prune(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"bl1"}; !reflect.DeepEqual(pruned, want) {
+		t.Fatalf("pruned = %v, want %v (oldest first, to make room for the cache)", pruned, want)
+	}
+}
+
 // TestPreResetSafetySnapshotCountsAgainstCap: the pre-reset safety snapshot is
 // a normal baseline row, so it counts against the cap and may evict the oldest
 // baseline instead of being exempt.

@@ -4,9 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"sort"
 	"time"
 
@@ -90,6 +87,13 @@ func (r *Retention) readyBaselines(ctx context.Context) ([]retentionRow, error) 
 // Prune evicts baselines until both caps hold again, oldest first, and returns
 // the pruned IDs. It stops when no evictable baseline is left: the caps are a
 // target, never a licence to delete protected data.
+//
+// The disk cap is the whole managed data set (fsutil.DataRootUsage: instances,
+// baselines, artifact and download caches, staging, backups), not just
+// baselines: create admission measures the same set, so the two enforcers can
+// never each spend the full budget on a disjoint subset. Baselines are the only
+// evictable data, so when the caches or instances alone exceed the budget every
+// evictable baseline goes.
 func (r *Retention) Prune(ctx context.Context) ([]string, error) {
 	if r.Baselines == nil || r.Baselines.DB == nil {
 		return nil, errors.New("baselines are not configured")
@@ -99,13 +103,22 @@ func (r *Retention) Prune(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	var total int64
+	if r.Baselines.DataRoot != "" {
+		total, err = fsutil.DataRootUsage(r.Baselines.DataRoot)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for i := range rows {
-		size, err := dirSize(rows[i].dir)
+		size, err := fsutil.DirSize(rows[i].dir)
 		if err != nil {
 			return nil, err
 		}
 		rows[i].size = size
-		total += size
+		if r.Baselines.DataRoot == "" {
+			// No data root: baselines are all this retention can measure.
+			total += size
+		}
 	}
 	remaining := len(rows)
 	var pruned []string
@@ -330,31 +343,4 @@ func (b *Baselines) ReconcileDeleting(ctx context.Context) error {
 	return nil
 }
 
-// dirSize is the on-disk footprint of one baseline directory.
-func dirSize(dir string) (int64, error) {
-	if dir == "" {
-		return 0, nil
-	}
-	var total int64
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-		total += fi.Size()
-		return nil
-	})
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
-	}
-	return total, err
-}
+

@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"time"
 
 	"mctest/internal/daemon/auth"
+	"mctest/internal/fsutil"
 )
 
 // Reservation is one create's held quota: its slot, RAM and disk estimate.
@@ -70,7 +72,7 @@ func (l *Lifecycle) ReserveCreateTx(ctx context.Context, tx *sql.Tx, req CreateR
 			ramUsed, needRAM, l.cfg.RAMBudgetMB)
 	}
 
-	diskUsed, err := diskUsedTx(ctx, tx, "")
+	diskUsed, err := l.diskUsedTx(ctx, tx, "")
 	if err != nil {
 		return Reservation{}, err
 	}
@@ -245,13 +247,27 @@ func (l *Lifecycle) ramUsedTx(ctx context.Context, tx *sql.Tx, exclude string) (
 	return l.daemonReserveMB() + running + reserved, nil
 }
 
-// diskUsedTx is the disk already committed: held reservations plus estimated
-// footprint of instances without a held reservation.
-func diskUsedTx(ctx context.Context, tx *sql.Tx, exclude string) (int64, error) {
+// diskUsedTx is the disk already committed. With a data root it is the actual
+// footprint of the managed data set (fsutil.DataRootUsage, the same set
+// baseline retention prunes) plus estimates for reservations whose instance
+// directory is not on disk yet. Without one (unit tests, embedded use) it falls
+// back to estimates only: held reservations plus one estimate per instance.
+func (l *Lifecycle) diskUsedTx(ctx context.Context, tx *sql.Tx, exclude string) (int64, error) {
 	var reserved int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(disk_estimate_bytes), 0)
 		FROM reservations WHERE released_at IS NULL AND instance_id <> ?`, exclude).Scan(&reserved); err != nil {
 		return 0, err
+	}
+	if l.cfg.DataRoot != "" {
+		actual, err := fsutil.DataRootUsage(l.cfg.DataRoot)
+		if err != nil {
+			return 0, err
+		}
+		pending, err := pendingReservationBytesTx(ctx, tx, exclude)
+		if err != nil {
+			return 0, err
+		}
+		return actual + pending, nil
 	}
 	var instances int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM instances i
@@ -260,4 +276,33 @@ func diskUsedTx(ctx context.Context, tx *sql.Tx, exclude string) (int64, error) 
 		return 0, err
 	}
 	return reserved + int64(instances)*DiskEstimatePerInstanceBytes, nil
+}
+
+// pendingReservationBytesTx sums reservation estimates whose instance
+// directory does not exist yet, so an in-flight create is counted once: the
+// estimate while its files are absent, the real files afterwards.
+func pendingReservationBytesTx(ctx context.Context, tx *sql.Tx, exclude string) (int64, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT r.disk_estimate_bytes, COALESCE(i.dir, '')
+		FROM reservations r LEFT JOIN instances i ON i.id = r.instance_id
+		WHERE r.released_at IS NULL AND r.instance_id <> ?`, exclude)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var pending int64
+	for rows.Next() {
+		var estimate int64
+		var dir string
+		if err := rows.Scan(&estimate, &dir); err != nil {
+			return 0, err
+		}
+		if dir == "" {
+			pending += estimate
+			continue
+		}
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			pending += estimate
+		}
+	}
+	return pending, rows.Err()
 }
