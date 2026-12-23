@@ -183,10 +183,15 @@ func (b *ChatBridge) Switch(ctx context.Context) (BridgeSwitchResult, error) {
 			return b.verified(), nil
 		case bridgePhasePlanned, bridgePhaseOldStopped, bridgePhaseNewStarted:
 			// Resumable: continue below.
+		case bridgePhaseRolledBack:
+			// A rolled-back saga is over: the next cutover starts a fresh
+			// switch from the live process state instead of resuming a dead
+			// record (which would wedge every later cutover).
+			rec = nil
 		default:
-			// Never fall through as success: a rolled-back or unknown phase
-			// would let the saga delete the old folder while the legacy
-			// bridge still runs from it.
+			// Never fall through as success: an unknown phase would let the
+			// saga delete the old folder while the legacy bridge still runs
+			// from it.
 			return BridgeSwitchResult{}, fmt.Errorf("chat bridge: switch record phase %q is not resumable; only planned/old_stopped/new_started continue, and verified is already done", rec.Phase)
 		}
 	}

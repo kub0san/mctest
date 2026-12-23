@@ -412,29 +412,59 @@ func TestRollbackWithNothingToReverse(t *testing.T) {
 }
 
 // TestSwitchNeverVerifiesANonResumablePhase: only a verified record returns
-// verified. A rolled-back or unknown phase used to fall through as success,
-// which would let the saga delete the old folder with the legacy bridge still
-// running from it.
+// verified. An unknown phase must never fall through as success, which would
+// let the saga delete the old folder with the legacy bridge still running from
+// it. (A rolled_back record is reinitialized by #156, not treated as success.)
 func TestSwitchNeverVerifiesANonResumablePhase(t *testing.T) {
-	for _, phase := range []string{bridgePhaseRolledBack, "mystery"} {
-		t.Run(phase, func(t *testing.T) {
-			e := setupBridgeEnv(t)
-			old := e.addLegacy(100)
-			e.writeRecord(bridgeRecord{
-				OldIdentity: &BridgeIdentity{PID: old.PID, Exe: old.Exe, CreateTime: old.CreateTime},
-				Phase:       phase,
-				StartedAt:   e.clock.Now(),
-			})
-			e.echoProbeToInbox()
+	e := setupBridgeEnv(t)
+	old := e.addLegacy(100)
+	e.writeRecord(bridgeRecord{
+		OldIdentity: &BridgeIdentity{PID: old.PID, Exe: old.Exe, CreateTime: old.CreateTime},
+		Phase:       "mystery",
+		StartedAt:   e.clock.Now(),
+	})
+	e.echoProbeToInbox()
 
-			res, err := e.bridge().Switch(context.Background())
-			if err == nil {
-				t.Fatalf("Switch accepted phase %q and returned %+v", phase, res)
-			}
-			if res.Verified {
-				t.Fatalf("Switch returned Verified:true for phase %q", phase)
-			}
-		})
+	res, err := e.bridge().Switch(context.Background())
+	if err == nil {
+		t.Fatalf("Switch accepted an unknown phase and returned %+v", res)
+	}
+	if res.Verified {
+		t.Fatal("Switch returned Verified:true for an unknown phase")
+	}
+}
+
+// TestSwitchAfterRollback (#156): the switch record is per cutover. A rolled
+// back switch is finished, so the next cutover must be able to switch again
+// instead of wedging on the persisted rolled_back phase.
+func TestSwitchAfterRollback(t *testing.T) {
+	e := setupBridgeEnv(t)
+	e.addLegacy(100)
+	e.echoProbeToInbox()
+	b := e.bridge()
+
+	if _, err := b.Switch(context.Background()); err != nil {
+		t.Fatalf("first Switch: %v", err)
+	}
+	if err := b.Rollback(context.Background()); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if rec := e.readRecord(); rec.Phase != bridgePhaseRolledBack {
+		t.Fatalf("record phase after rollback = %q, want %q", rec.Phase, bridgePhaseRolledBack)
+	}
+
+	res, err := b.Switch(context.Background())
+	if err != nil {
+		t.Fatalf("second Switch after a rollback: %v", err)
+	}
+	if !res.Verified {
+		t.Fatal("second Switch result is not verified")
+	}
+	if rec := e.readRecord(); rec.Phase != bridgePhaseVerified {
+		t.Fatalf("record phase = %q, want %q", rec.Phase, bridgePhaseVerified)
+	}
+	if len(e.table.violations) != 0 {
+		t.Fatalf("both bridges ran at once: %v", e.table.violations)
 	}
 }
 
