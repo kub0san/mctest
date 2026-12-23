@@ -43,13 +43,21 @@ export function createXterm(host: HTMLElement): TerminalHandle {
   term.loadAddon(fit);
   term.open(host);
   fit.fit();
+  // FitAddon only measures at mount; refit when the host changes size
+  // (window resize, tray restore, sidebar toggle). fit() itself no-ops when
+  // the host is hidden or has no measurable size.
+  const observer = new ResizeObserver(() => fit.fit());
+  observer.observe(host);
   return {
     write: (line) => term.writeln(line),
     clear: () => term.clear(),
     onData: (handler) => term.onData(handler),
     onResize: (handler) => term.onResize(({ cols, rows }) => handler({ cols, rows })),
     size: () => ({ cols: term.cols, rows: term.rows }),
-    dispose: () => term.dispose(),
+    dispose: () => {
+      observer.disconnect();
+      term.dispose();
+    },
   };
 }
 
