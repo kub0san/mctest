@@ -105,6 +105,30 @@ func TestServerDeployBuildsThenDeploysJarPath(t *testing.T) {
 	}
 }
 
+// TestServerDeployJarPathSkipsBuild: when jar_path is given the tool deploys
+// directly, so a deploy-only credential needs no build (allow_build).
+func TestServerDeployJarPathSkipsBuild(t *testing.T) {
+	f := &fakeDaemon{}
+	cs := startToolClient(t, f)
+	if _, err := cs.CallTool(context.Background(), &sdk.CallToolParams{
+		Name:      "mctest_server_deploy",
+		Arguments: map[string]any{"instance_id": "inst1", "jar_path": `C:\builds\pvp-core.jar`},
+	}); err != nil {
+		t.Fatalf("tool call: %v", err)
+	}
+	calls := f.snapshot()
+	if len(calls) != 1 {
+		t.Fatalf("daemon calls = %+v, want only the deploy (no build)", calls)
+	}
+	if calls[0].Method != "POST" || calls[0].Path != "/api/v1/instances/inst1/deploy" {
+		t.Fatalf("call = %s %s, want the instance deploy", calls[0].Method, calls[0].Path)
+	}
+	body, ok := calls[0].Body.(map[string]string)
+	if !ok || body["jar_path"] != `C:\builds\pvp-core.jar` {
+		t.Fatalf("deploy body = %+v, want the given jar_path", calls[0].Body)
+	}
+}
+
 // TestMCPBaselineCreateCarriesName: the name passed to the tool must reach the
 // daemon and come back on the captured manifest instead of being dropped.
 func TestMCPBaselineCreateCarriesName(t *testing.T) {
