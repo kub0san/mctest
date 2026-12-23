@@ -1,7 +1,15 @@
 # Verifies docs/migration-preflight.md accounts for every old-path reference
 # (P6.1). Fails when a current hit has no row, or a keep-historical row has no
 # named document + reason.
-# Usage: powershell -File tools/check-preflight.ps1
+# Usage: powershell -File tools/check-preflight.ps1 [-ProjectsRoot <dir>] [-HomeDir <dir>] [-ToolsRoot <dir>] [-OldServerDir <dir>]
+# The defaults are the machine this migration was written on: pass the roots on
+# any other checkout so the scan covers the right tree.
+param(
+  [string]$ProjectsRoot = 'C:\Projects',
+  [string]$HomeDir = $env:USERPROFILE,
+  [string]$ToolsRoot = 'C:\Tools',
+  [string]$OldServerDir = 'C:\Tools\global-test-server-26.3'
+)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $doc = Join-Path $root 'docs/migration-preflight.md'
@@ -31,7 +39,7 @@ function Search-File([string]$file) {
 }
 
 function Search-Tree([string]$dir, [string[]]$exts) {
-  if (-not (Test-Path -LiteralPath $dir)) { return }
+  if (-not (Test-Path -LiteralPath $dir)) { Write-Warning "skipping missing directory: $dir"; return }
   Get-ChildItem -LiteralPath $dir -Recurse -File -ErrorAction SilentlyContinue |
     Where-Object { $exts -contains $_.Extension -and $_.FullName -notmatch $skipDirs } |
     ForEach-Object { Search-File $_.FullName }
@@ -50,31 +58,31 @@ foreach ($t in $tasks) {
 
 # 2. Fixed files named by the brief.
 $fixed = @(
-  'C:\Users\marcus panget\restart-opencode.ps1',
-  'C:\Projects\.opencode\opencode.json',
-  'C:\Users\marcus panget\.config\opencode\opencode.json',
-  'C:\Projects\GLOBAL_TEST_SERVER.md',
-  'C:\Projects\AGENTS.md',
-  'C:\Users\marcus panget\.config\opencode\AGENTS.md',
-  'C:\Projects\MINECRAFT_DEVELOPER_MCP.md'
+  (Join-Path $HomeDir 'restart-opencode.ps1'),
+  (Join-Path $ProjectsRoot '.opencode\opencode.json'),
+  (Join-Path $HomeDir '.config\opencode\opencode.json'),
+  (Join-Path $ProjectsRoot 'GLOBAL_TEST_SERVER.md'),
+  (Join-Path $ProjectsRoot 'AGENTS.md'),
+  (Join-Path $HomeDir '.config\opencode\AGENTS.md'),
+  (Join-Path $ProjectsRoot 'MINECRAFT_DEVELOPER_MCP.md')
 )
 foreach ($f in $fixed) { Search-File $f }
 
-# 3. Scripts/configs everywhere under C:\Projects (bounded), plus the chat-bridge project.
-Search-Tree 'C:\Projects' '.ps1', '.cmd', '.bat', '.json'
-Search-Tree 'C:\Projects\chat-bridge' '.ps1', '.cmd', '.bat', '.json', '.py', '.md'
-Get-ChildItem 'C:\Projects\.worktrees' -Recurse -File -Filter 'opencode.json' -ErrorAction SilentlyContinue |
+# 3. Scripts/configs everywhere under the projects root (bounded), plus the chat-bridge project.
+Search-Tree $ProjectsRoot '.ps1', '.cmd', '.bat', '.json'
+Search-Tree (Join-Path $ProjectsRoot 'chat-bridge') '.ps1', '.cmd', '.bat', '.json', '.py', '.md'
+Get-ChildItem (Join-Path $ProjectsRoot '.worktrees') -Recurse -File -Filter 'opencode.json' -ErrorAction SilentlyContinue |
   ForEach-Object { Search-File $_.FullName }
 
-# 4. Top-level launchers in the home dir and C:\Tools.
-foreach ($dir in @('C:\Users\marcus panget', 'C:\Tools')) {
+# 4. Top-level launchers in the home dir and the tools root.
+foreach ($dir in @($HomeDir, $ToolsRoot)) {
   Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue |
     Where-Object { $_.Extension -in '.ps1', '.cmd', '.bat', '.json', '.md' } |
     ForEach-Object { Search-File $_.FullName }
 }
 
 # 5. The old server folder itself (top level + the bridge tools; never world/logs/plugins).
-$old = 'C:\Tools\global-test-server-26.3'
+$old = $OldServerDir
 Get-ChildItem -LiteralPath $old -File -ErrorAction SilentlyContinue |
   Where-Object { $_.Extension -in '.ps1', '.cmd', '.bat', '.json', '.md', '.txt' } |
   ForEach-Object { Search-File $_.FullName }

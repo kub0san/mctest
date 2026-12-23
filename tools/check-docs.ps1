@@ -4,14 +4,20 @@
 # and every reference that still flips at cutover is printed explicitly.
 # -Cutover: requires ZERO active references to the retired folder; it passes
 # only after the real migration.
-# Usage: powershell -File tools/check-docs.ps1 [-Cutover]
-param([switch]$Cutover)
+# Usage: powershell -File tools/check-docs.ps1 [-Cutover] [-GlobalDoc <path>] [-AgentsDoc <path>]
+# The two canonical docs live outside this repo; the defaults are the machine
+# this migration was written on, so pass them on any other checkout.
+param(
+  [switch]$Cutover,
+  [string]$GlobalDoc = 'C:\Projects\GLOBAL_TEST_SERVER.md',
+  [string]$AgentsDoc = 'C:\Projects\AGENTS.md'
+)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $inventory = Join-Path $root 'docs/migration-preflight.md'
 $readme = Join-Path $root 'README.md'
-$globalDoc = 'C:\Projects\GLOBAL_TEST_SERVER.md'
-$agentsDoc = 'C:\Projects\AGENTS.md'
+$globalDoc = $GlobalDoc
+$agentsDoc = $AgentsDoc
 $ownedDocs = @($readme, $globalDoc, $agentsDoc)
 $pattern = 'global-test-server|TestServer\.ps1|start-server\.cmd|start-issue4-smoke\.cmd|TestServerWorktree\.ps1|qcart-chat-bridge|restart-opencode\.ps1'
 $marker = '(?i)historical'
@@ -38,7 +44,7 @@ foreach ($line in Get-Content -LiteralPath $inventory) {
 if ($rows.Count -eq 0) { throw "no rows parsed from $inventory" }
 
 function Get-Hits([string]$file) {
-  if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return @() }
+  if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { Write-Warning "skipping missing file: $file"; return @() }
   $leaf = Split-Path $file -Leaf
   @(Select-String -LiteralPath $file -Pattern $pattern -AllMatches -ErrorAction SilentlyContinue) |
     Where-Object {
