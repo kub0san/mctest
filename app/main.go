@@ -94,6 +94,7 @@ func main() {
 	}
 
 	var win *application.WebviewWindow
+	var launch secondLaunch
 	app := application.New(application.Options{
 		Name:        "mctest",
 		Description: "Minecraft test server manager",
@@ -107,9 +108,7 @@ func main() {
 			UniqueID: "com.mctest.desktop",
 			OnSecondInstanceLaunch: func(application.SecondInstanceData) {
 				// A second launch must focus the first window, never open another.
-				if secondLaunchAction(win != nil) == "focus" {
-					win.Show().Focus()
-				}
+				launch.request()
 			},
 		},
 		Mac: application.MacOptions{
@@ -124,6 +123,9 @@ func main() {
 		BackgroundColour: application.NewRGB(6, 7, 15),
 		URL:              "/",
 	})
+	// The single-instance callback runs on Wails' goroutine and may have fired
+	// before the window existed; setFocus replays such a request.
+	launch.setFocus(func() { win.Show().Focus() })
 
 	// Closing the window minimises to the tray; Quit is a tray action that
 	// closes the UI only.

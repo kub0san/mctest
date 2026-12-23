@@ -166,12 +166,20 @@ func TestLocateDaemonOrder(t *testing.T) {
 	}
 }
 
-func TestSingleInstanceFocusRequest(t *testing.T) {
-	if got := secondLaunchAction(true); got != "focus" {
-		t.Errorf("with a first window: want focus, got %s", got)
+func TestSecondLaunchBeforeWindow(t *testing.T) {
+	var s secondLaunch
+	var focused int
+	// A second launch can arrive before main has created the window; it must
+	// not be dropped.
+	s.request()
+	s.setFocus(func() { focused++ })
+	if focused != 1 {
+		t.Fatalf("early second launch: focused %d times, want 1", focused)
 	}
-	if got := secondLaunchAction(false); got != "open" {
-		t.Errorf("without a window: want open, got %s", got)
+	// Later launches focus immediately.
+	s.request()
+	if focused != 2 {
+		t.Fatalf("later second launch: focused %d times, want 2", focused)
 	}
 }
 
