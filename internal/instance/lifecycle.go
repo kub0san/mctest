@@ -744,6 +744,39 @@ func (l *Lifecycle) Poll(ctx context.Context, opID string) (Operation, error) {
 	return op, nil
 }
 
+// RunDetached persists an operation for instanceID and runs fn in the
+// background. fn's context keeps the caller's values (the principal) but not
+// its cancellation or deadline, so a client timeout or disconnect never kills
+// the work; the operation row records the outcome for Poll. The instance is
+// authorized before the operation is created, and the one-mutating-operation
+// index keeps a lifecycle action from running beside it.
+func (l *Lifecycle) RunDetached(ctx context.Context, instanceID, kind string, fn func(context.Context) error) (Operation, error) {
+	l.mu.Lock()
+	inst, _, err := l.authorizeInstance(ctx, instanceID)
+	if err != nil {
+		l.mu.Unlock()
+		return Operation{}, err
+	}
+	op, err := l.beginOperation(ctx, inst.ID, kind, "none")
+	l.mu.Unlock()
+	if err != nil {
+		return Operation{}, err
+	}
+	bg := context.WithoutCancel(ctx)
+	go func() {
+		if err := fn(bg); err != nil {
+			code := auth.CodeOf(err)
+			if code == "" {
+				code = "INTERNAL"
+			}
+			_ = setOpState(bg, l.db, op.ID, OpFailed, opError(code, err))
+			return
+		}
+		_ = setOpState(bg, l.db, op.ID, OpSucceeded, nil)
+	}()
+	return op, nil
+}
+
 // Get returns one instance the principal may see.
 func (l *Lifecycle) Get(ctx context.Context, id string) (Instance, error) {
 	inst, _, err := l.authorizeInstance(ctx, id)

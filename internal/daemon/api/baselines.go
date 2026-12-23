@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 
 	"mctest/internal/baseline"
@@ -61,11 +62,16 @@ func (h *BaselinesAPI) restore(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, auth.Coded("INVALID_STATE", "instance %s is %s; restore requires STOPPED", req.InstanceID, inst.State))
 		return
 	}
-	if err := h.Baselines.RestoreTo(r.Context(), id, req.InstanceID); err != nil {
+	// The restore runs as a detached operation: a client timeout must not
+	// cancel it mid-swap.
+	op, err := h.Lifecycle.RunDetached(r.Context(), req.InstanceID, "baseline_restore", func(ctx context.Context) error {
+		return h.Baselines.RestoreTo(ctx, id, req.InstanceID)
+	})
+	if err != nil {
 		writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusAccepted, op)
 }
 
 // baselineScope resolves the caller's visibility: owner "" means all rows.
@@ -126,12 +132,16 @@ func (h *BaselinesAPI) create(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	bl, err := h.Baselines.CaptureStoppedNamed(r.Context(), req.InstanceID, kind, req.Name)
+	// The copy runs as a detached operation: a client timeout must not cancel it.
+	op, err := h.Lifecycle.RunDetached(r.Context(), req.InstanceID, "baseline_capture", func(ctx context.Context) error {
+		_, err := h.Baselines.CaptureStoppedNamed(ctx, req.InstanceID, kind, req.Name)
+		return err
+	})
 	if err != nil {
 		writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, bl)
+	writeJSON(w, http.StatusAccepted, op)
 }
 
 func (h *BaselinesAPI) get(w http.ResponseWriter, r *http.Request) {

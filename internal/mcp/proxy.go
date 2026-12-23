@@ -87,11 +87,16 @@ func (c *HTTPClient) SessionID() string {
 	return c.sessionID
 }
 
+// defaultHTTPTimeout bounds one daemon request. It must stay comfortably above
+// the daemon's operation-wait cap (30 s): otherwise a maximum wait is aborted
+// by the transport before the daemon can answer (#175).
+const defaultHTTPTimeout = 45 * time.Second
+
 func (c *HTTPClient) httpClient() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return &http.Client{Timeout: 30 * time.Second}
+	return &http.Client{Timeout: defaultHTTPTimeout}
 }
 
 // RegisterSession posts /sessions and remembers the returned id: every later

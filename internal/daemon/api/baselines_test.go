@@ -6,9 +6,38 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"mctest/internal/baseline"
+	"mctest/internal/instance"
 )
+
+// waitOperation polls opID through the operations API until it is terminal and
+// fails the test when the operation did not succeed.
+func waitOperation(t *testing.T, d *testDaemon, token, session, opID string) instance.Operation {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		rr := d.request(t, http.MethodGet, "/api/v1/operations/"+opID, token, session, nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("operation %s: %d %s", opID, rr.Code, rr.Body)
+		}
+		var op instance.Operation
+		if err := json.Unmarshal(rr.Body.Bytes(), &op); err != nil {
+			t.Fatal(err)
+		}
+		if op.Terminal() {
+			if op.State != instance.OpSucceeded {
+				t.Fatalf("operation %s = %s (%+v)", opID, op.State, op.Error)
+			}
+			return op
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("operation %s did not finish", opID)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
 
 // instanceServerDir creates a minimal server tree for a reservation-only
 // instance (its Dir is empty, so the data-root layout applies).
@@ -41,18 +70,29 @@ func decodeBaselines(t *testing.T, body []byte) []baseline.Baseline {
 	return out
 }
 
-// snapshotInstance captures a baseline of instanceID through the API.
+// snapshotInstance captures a baseline of instanceID through the API and
+// returns the registered row after its operation finishes.
 func snapshotInstance(t *testing.T, d *testDaemon, token, session, instanceID string) baseline.Baseline {
 	t.Helper()
 	rr := d.request(t, http.MethodPost, "/api/v1/instances/"+instanceID+"/snapshot", token, session, nil)
-	if rr.Code != http.StatusCreated {
+	if rr.Code != http.StatusAccepted {
 		t.Fatalf("snapshot %s: %d %s", instanceID, rr.Code, rr.Body)
 	}
-	var bl baseline.Baseline
-	if err := json.Unmarshal(rr.Body.Bytes(), &bl); err != nil {
+	var op instance.Operation
+	if err := json.Unmarshal(rr.Body.Bytes(), &op); err != nil {
 		t.Fatal(err)
 	}
-	return bl
+	waitOperation(t, d, token, session, op.ID)
+
+	rr = d.request(t, http.MethodGet, "/api/v1/baselines?instance="+instanceID, token, session, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("list baselines: %d %s", rr.Code, rr.Body)
+	}
+	rows := decodeBaselines(t, rr.Body.Bytes())
+	if len(rows) == 0 {
+		t.Fatalf("capture finished but no baseline was listed for %s", instanceID)
+	}
+	return rows[0]
 }
 
 // TestBaselinesOwnerScoped: agents see and read only their own baselines;
@@ -68,14 +108,7 @@ func TestBaselinesOwnerScoped(t *testing.T) {
 	instanceServerDir(t, d.DataRoot, instA)
 	instanceServerDir(t, d.DataRoot, instB)
 
-	rr := d.request(t, http.MethodPost, "/api/v1/instances/"+instA+"/snapshot", tokA, sessA, nil)
-	if rr.Code != http.StatusCreated {
-		t.Fatalf("snapshot: %d %s", rr.Code, rr.Body)
-	}
-	var blA baseline.Baseline
-	if err := json.Unmarshal(rr.Body.Bytes(), &blA); err != nil {
-		t.Fatal(err)
-	}
+	blA := snapshotInstance(t, d, tokA, sessA, instA)
 	if blA.State != baseline.BaselineReady {
 		t.Fatalf("state = %s", blA.State)
 	}
@@ -85,7 +118,7 @@ func TestBaselinesOwnerScoped(t *testing.T) {
 		t.Fatalf("foreign snapshot: %d, want 404", rr.Code)
 	}
 	// ...nor see or read A's baseline.
-	rr = d.request(t, http.MethodGet, "/api/v1/baselines", tokB, sessB, nil)
+	rr := d.request(t, http.MethodGet, "/api/v1/baselines", tokB, sessB, nil)
 	if rr.Code != http.StatusOK || len(decodeBaselines(t, rr.Body.Bytes())) != 0 {
 		t.Fatalf("B list: %d %s", rr.Code, rr.Body)
 	}
@@ -126,6 +159,14 @@ func TestBaselineRestoreOwnerScoped(t *testing.T) {
 	restore := func(token, session, baselineID, target string) (int, string) {
 		rr := d.request(t, http.MethodPost, "/api/v1/baselines/"+baselineID+"/restore", token, session,
 			map[string]string{"instance_id": target})
+		if rr.Code != http.StatusAccepted {
+			return rr.Code, rr.Body.String()
+		}
+		var op instance.Operation
+		if err := json.Unmarshal(rr.Body.Bytes(), &op); err != nil {
+			t.Fatal(err)
+		}
+		waitOperation(t, d, token, session, op.ID)
 		return rr.Code, rr.Body.String()
 	}
 
@@ -134,15 +175,15 @@ func TestBaselineRestoreOwnerScoped(t *testing.T) {
 		t.Fatalf("B restore A: %d %s, want 404", code, body)
 	}
 	// B restores its own baseline.
-	if code, body := restore(tokB, sessB, blB.ID, instB); code != http.StatusOK {
+	if code, body := restore(tokB, sessB, blB.ID, instB); code != http.StatusAccepted {
 		t.Fatalf("B restore own: %d %s", code, body)
 	}
 	// The admin sees every baseline: A's may be restored into B's instance.
-	if code, body := restore(d.Admin, "", blA.ID, instB); code != http.StatusOK {
+	if code, body := restore(d.Admin, "", blA.ID, instB); code != http.StatusAccepted {
 		t.Fatalf("admin restore A into B: %d %s", code, body)
 	}
 	// A restores its own.
-	if code, body := restore(tokA, sessA, blA.ID, instA); code != http.StatusOK {
+	if code, body := restore(tokA, sessA, blA.ID, instA); code != http.StatusAccepted {
 		t.Fatalf("A restore own: %d %s", code, body)
 	}
 	// No principal: rejected before any lookup.
