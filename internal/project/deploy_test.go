@@ -14,6 +14,7 @@ import (
 	"mctest/internal/baseline"
 	"mctest/internal/daemon/auth"
 	"mctest/internal/instance"
+	"mctest/internal/provision"
 )
 
 // writeClassJar writes a minimal jar holding one class file with the given
@@ -352,6 +353,44 @@ func TestDeployBytecodeFloor(t *testing.T) {
 	p.RuntimeMajor = func(instance.Instance) (int, error) { return 25, nil }
 	if err := p.Deploy(adminCtx(), inst.ID, jar); err != nil {
 		t.Fatalf("Java 25 jar on a Java 25 runtime: %v", err)
+	}
+}
+
+// fakeJDK writes a JDK-like directory with a release file under root.
+func fakeJDK(t *testing.T, root, name, version string) {
+	t.Helper()
+	dir := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bin", "java.exe"), []byte("fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	release := "JAVA_VERSION=\"" + version + "\"\nIMPLEMENTOR=\"test\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "release"), []byte(release), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDeployBytecodeFloorUsesInstanceJavaNotHighestJDK: a Java 22 jar must be
+// rejected for a Java-21 instance even when a Java 25 JDK is installed. The
+// floor is the instance's Java, not the highest runtime Resolve would pick.
+func TestDeployBytecodeFloorUsesInstanceJavaNotHighestJDK(t *testing.T) {
+	p, _, inst, instDir := newDeployEnv(t)
+	p.RuntimeMajor = nil // exercise the production default
+	// The instance's server jar is Java 21 bytecode (class major 65).
+	writeClassJar(t, filepath.Join(instDir, "server", "server.jar"), 65, "")
+	jdkRoot := t.TempDir()
+	fakeJDK(t, jdkRoot, "jdk-21", "21.0.13.1")
+	fakeJDK(t, jdkRoot, "zulu25", "25.0.5.1")
+	p.Java = provision.NewJavaMgr([]string{jdkRoot}, "")
+
+	jar := filepath.Join(t.TempDir(), "myplugin-1.0.jar")
+	writeClassJar(t, jar, 66, "") // Java 22 bytecode
+	recordJar(t, p, jar)
+
+	if err := p.Deploy(adminCtx(), inst.ID, jar); auth.CodeOf(err) != "BYTECODE_INCOMPATIBLE" {
+		t.Fatalf("Java 22 jar on a Java 21 instance (Java 25 installed): code = %q, err = %v", auth.CodeOf(err), err)
 	}
 }
 

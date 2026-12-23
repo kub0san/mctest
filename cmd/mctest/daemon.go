@@ -376,10 +376,7 @@ func serverProcessSeams(dataRoot string, javaMgr *provision.JavaMgr, sup *instan
 	func(context.Context, instance.Process, time.Duration) error,
 ) {
 	start := func(ctx context.Context, inst instance.Instance) (instance.Process, error) {
-		major := 21
-		if max, err := provision.MaxClassMajor(filepath.Join(inst.WorkingDir(dataRoot), "server.jar")); err == nil && max-44 > major {
-			major = max - 44
-		}
+		major := provision.RequiredJavaMajor(filepath.Join(inst.WorkingDir(dataRoot), "server.jar"), 21)
 		rt, err := javaMgr.Resolve(major)
 		if err != nil {
 			return nil, err

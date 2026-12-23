@@ -199,20 +199,20 @@ func pluginTarget(pluginsDir, jarBase string) string {
 }
 
 // instanceRuntimeMajor is the instance's Java major for the bytecode floor.
-// shortcut: instances do not persist a Java major yet, so the default resolves
-// the highest installed runtime >= 21; per-instance selection replaces this.
+// It is the major the instance itself needs (its server jar's bytecode floor,
+// at least 21), never the highest installed JDK: a newer JDK in the cache must
+// not make a jar pass that the instance cannot run.
 func (p *Projects) instanceRuntimeMajor(inst instance.Instance) (int, error) {
 	if p.RuntimeMajor != nil {
 		return p.RuntimeMajor(inst)
 	}
-	if p.Java == nil {
-		return 0, auth.Coded("JAVA_MISSING", "no Java manager configured")
+	major := provision.RequiredJavaMajor(filepath.Join(inst.WorkingDir(p.DataRoot), "server.jar"), 21)
+	if p.Java != nil {
+		if _, err := p.Java.Resolve(major); err != nil {
+			return 0, err
+		}
 	}
-	rt, err := p.Java.Resolve(21)
-	if err != nil {
-		return 0, err
-	}
-	return rt.Major, nil
+	return major, nil
 }
 
 func (p *Projects) restartAndVerify(ctx context.Context, inst instance.Instance, pluginName string) error {

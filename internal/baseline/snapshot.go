@@ -87,6 +87,12 @@ func (b *Baselines) loadInstance(ctx context.Context, id string) (instance.Insta
 // STOPPED instance. The daemon never stops or restarts it: any other state is
 // INVALID_STATE.
 func (b *Baselines) CaptureStopped(ctx context.Context, instanceID, kind string) (Baseline, error) {
+	return b.CaptureStoppedNamed(ctx, instanceID, kind, "")
+}
+
+// CaptureStoppedNamed is CaptureStopped with a caller-supplied display name
+// carried into the manifest.
+func (b *Baselines) CaptureStoppedNamed(ctx context.Context, instanceID, kind, name string) (Baseline, error) {
 	if kind == "" {
 		kind = KindSnapshot
 	}
@@ -102,6 +108,7 @@ func (b *Baselines) CaptureStopped(ctx context.Context, instanceID, kind string)
 		instanceID: inst.ID,
 		owner:      inst.Owner,
 		kind:       kind,
+		name:       name,
 		serverRoot: inst.WorkingDir(b.DataRoot),
 		profile:    b.Profile,
 		// The copy takes a while: a concurrent start can flip the state
@@ -124,6 +131,7 @@ type captureRequest struct {
 	instanceID string // empty for a migration capture: no instance row
 	owner      string
 	kind       string
+	name       string
 	serverRoot string
 	profile    CaptureProfile
 	// verifyStillStopped runs after the copy, before the capture is
@@ -265,6 +273,7 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 		CreatedAt:             time.Now().UTC(),
 		Owner:                 req.owner,
 		InstanceID:            req.instanceID,
+		Name:                  req.name,
 		Files:                 files,
 		Jars:                  jars,
 		ConfigSnapshot:        configSubset(files),
