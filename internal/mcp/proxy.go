@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -47,10 +48,14 @@ type DaemonError struct {
 }
 
 func (e *DaemonError) Error() string {
+	msg := e.Message
 	if e.Code != "" {
-		return e.Code + ": " + e.Message
+		msg = e.Code + ": " + e.Message
 	}
-	return e.Message
+	if e.Diagnostics != "" {
+		msg += " (" + e.Diagnostics + ")"
+	}
+	return msg
 }
 
 // HTTPClient is the real DaemonClient over the loopback v1 API.
@@ -120,7 +125,30 @@ func (c *HTTPClient) Call(ctx context.Context, method, path string, body any) ([
 	return c.call(ctx, method, path, body)
 }
 
+// maxAttempts bounds the retries of a call the daemon marked retryable.
+const maxAttempts = 3
+
+// call runs callOnce and retries with bounded backoff while the daemon's error
+// envelope says the same request might succeed.
 func (c *HTTPClient) call(ctx context.Context, method, path string, body any) ([]byte, error) {
+	for attempt := 0; ; attempt++ {
+		data, err := c.callOnce(ctx, method, path, body)
+		if err == nil {
+			return data, nil
+		}
+		var de *DaemonError
+		if attempt == maxAttempts-1 || !errors.As(err, &de) || !de.Retryable {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(100<<attempt) * time.Millisecond):
+		}
+	}
+}
+
+func (c *HTTPClient) callOnce(ctx context.Context, method, path string, body any) ([]byte, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)

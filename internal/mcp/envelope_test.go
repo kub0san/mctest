@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -36,6 +37,69 @@ func TestHTTPClientParsesErrorEnvelope(t *testing.T) {
 	}
 	if de.Retryable {
 		t.Errorf("retryable = true, want false")
+	}
+}
+
+// TestDaemonErrorIncludesDiagnostics: the diagnostics the daemon sent must
+// reach the text a user (or the agent) sees, not just the struct field.
+func TestDaemonErrorIncludesDiagnostics(t *testing.T) {
+	de := &DaemonError{Code: "OP_FAILED", Message: "restore failed", Diagnostics: "artifact sha256 mismatch"}
+	got := de.Error()
+	if !strings.Contains(got, "OP_FAILED: restore failed") || !strings.Contains(got, "artifact sha256 mismatch") {
+		t.Fatalf("Error() = %q, want code, message and diagnostics", got)
+	}
+	plain := &DaemonError{Code: "OP_FAILED", Message: "restore failed"}
+	if got := plain.Error(); got != "OP_FAILED: restore failed" {
+		t.Fatalf("Error() without diagnostics = %q, want unchanged code+message", got)
+	}
+}
+
+// TestHTTPClientRetriesRetryableError: an envelope with retryable=true is
+// retried, and the successful second answer is returned.
+func TestHTTPClientRetriesRetryableError(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			io.WriteString(w, `{"code":"PORT_UNAVAILABLE","message":"port busy","retryable":true}`)
+			return
+		}
+		io.WriteString(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+	c := NewHTTPClient(srv.URL, nil)
+	data, err := c.Call(context.Background(), http.MethodGet, "/api/v1/instances/x", nil)
+	if err != nil {
+		t.Fatalf("Call after a retryable error: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("daemon calls = %d, want 2 (one retry)", calls)
+	}
+	if !strings.Contains(string(data), `"ok":true`) {
+		t.Fatalf("body = %s", data)
+	}
+}
+
+// TestHTTPClientDoesNotRetryPermanentError: retryable=false is returned as-is
+// after a single call.
+func TestHTTPClientDoesNotRetryPermanentError(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		io.WriteString(w, `{"code":"INVALID_STATE","message":"instance is running","retryable":false}`)
+	}))
+	defer srv.Close()
+	c := NewHTTPClient(srv.URL, nil)
+	_, err := c.Call(context.Background(), http.MethodGet, "/api/v1/instances/x", nil)
+	if err == nil {
+		t.Fatal("Call succeeded, want the daemon error")
+	}
+	if calls != 1 {
+		t.Fatalf("daemon calls = %d, want 1 (no retry)", calls)
 	}
 }
 
