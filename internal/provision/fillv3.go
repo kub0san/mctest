@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 )
@@ -63,12 +64,19 @@ func (f *FillV3) get(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFillMetadataBytes))
+	// Status first: an error page is not metadata, so never read (or truncate)
+	// its body before reporting the HTTP failure.
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("PROVISIONING_FAILED: %s %s returned HTTP %d", f.Project, path, resp.StatusCode)
+	}
+	// limit+1: a body at the limit is accepted, one byte over is rejected
+	// instead of being silently truncated into invalid JSON.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFillMetadataBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("PROVISIONING_FAILED: %s %s returned HTTP %d", f.Project, path, resp.StatusCode)
+	if len(body) > maxFillMetadataBytes {
+		return nil, fmt.Errorf("PROVISIONING_FAILED: %s %s metadata exceeds %d bytes", f.Project, path, maxFillMetadataBytes)
 	}
 	return body, nil
 }
@@ -87,6 +95,9 @@ func (f *FillV3) ListVersions(ctx context.Context) ([]string, error) {
 	for _, vs := range vl.Versions {
 		out = append(out, vs...)
 	}
+	// The wire format groups versions in a map, whose iteration order is
+	// random: sort so callers get a stable listing.
+	sort.Strings(out)
 	return out, nil
 }
 
@@ -103,7 +114,13 @@ func (f *FillV3) ListBuilds(ctx context.Context, version string) ([]Build, error
 	}
 	out := make([]Build, 0, len(raw))
 	for _, b := range raw {
-		d := b.Downloads["server:default"]
+		d, ok := b.Downloads["server:default"]
+		if !ok {
+			// A build with no server download is not deployable: skipping it
+			// keeps a zero Build out of SelectBuild (which would otherwise
+			// "succeed" and later fail on HOST_NOT_ALLOWED/HTTPS_ONLY).
+			continue
+		}
 		out = append(out, Build{
 			ID: b.ID, Channel: b.Channel, Name: d.Name, URL: d.URL,
 			SHA256: d.Checksums.SHA256, Size: d.Size,
