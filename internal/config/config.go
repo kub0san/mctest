@@ -140,6 +140,11 @@ func (c Config) Validate() error {
 	if c.MaxConcurrentInstances < 1 {
 		return fmt.Errorf("max_concurrent_instances must be >= 1")
 	}
+	if c.MaxConcurrentBuilds < 1 {
+		// The build semaphore silently clamps a smaller value to one, which
+		// hides a bad setting: reject it instead.
+		return fmt.Errorf("max_concurrent_builds must be >= 1")
+	}
 	if c.PortPoolSize < 1 || c.PortPoolSize > 9 {
 		// 25566 + size - 1 must stay below the Paper WS base 25575.
 		return fmt.Errorf("port_pool_size must be 1..9 (total slots incl. slot 0), got %d", c.PortPoolSize)
@@ -189,27 +194,38 @@ func (c Config) Validate() error {
 	if c.StabilizationSeconds < 0 {
 		return fmt.Errorf("stabilization_seconds must be >= 0")
 	}
-	// Project registry: absolute, existing, unique directories. An empty or
-	// relative entry would build in the daemon cwd, outside any approved root.
-	seen := map[string]bool{}
-	check := func(dir, what string) error {
-		if dir == "" {
-			return fmt.Errorf("%s contains an empty directory", what)
+	// Directory lists (project registry, approved roots): absolute, existing,
+	// unique directories. An empty or relative entry would resolve against the
+	// daemon cwd, and a missing one silently builds or reads nothing.
+	checkDirs := func(dirs []string, what string) error {
+		seen := map[string]bool{}
+		for _, dir := range dirs {
+			if dir == "" {
+				return fmt.Errorf("%s contains an empty directory", what)
+			}
+			if !filepath.IsAbs(dir) {
+				return fmt.Errorf("%s entry %q must be absolute", what, dir)
+			}
+			clean := filepath.Clean(dir)
+			if seen[clean] {
+				return fmt.Errorf("%s duplicates %q", what, clean)
+			}
+			seen[clean] = true
+			fi, err := os.Stat(clean)
+			if err != nil {
+				return fmt.Errorf("%s entry %q: %w", what, clean, err)
+			}
+			if !fi.IsDir() {
+				return fmt.Errorf("%s entry %q is not a directory", what, clean)
+			}
 		}
-		if !filepath.IsAbs(dir) {
-			return fmt.Errorf("%s entry %q must be absolute", what, dir)
-		}
-		clean := filepath.Clean(dir)
-		if seen[clean] {
-			return fmt.Errorf("%s duplicates %q", what, clean)
-		}
-		seen[clean] = true
 		return nil
 	}
-	for _, dir := range c.ProjectRegistry {
-		if err := check(dir, "project_registry"); err != nil {
-			return err
-		}
+	if err := checkDirs(c.ProjectRegistry, "project_registry"); err != nil {
+		return err
+	}
+	if err := checkDirs(c.ApprovedRoots, "approved_roots"); err != nil {
+		return err
 	}
 	overrideSeen := map[string]bool{}
 	for dir := range c.ProjectOverrides {

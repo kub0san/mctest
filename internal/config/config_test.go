@@ -55,9 +55,9 @@ func TestLoadRejectsUnknownKeys(t *testing.T) {
 
 func TestLoadProjectOverrides(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.toml")
-	body := `project_registry = ['C:\Projects\pvp-core']
-project_overrides = { 'C:\Projects\pvp-core' = { task = "clean build", jar_glob = "build/libs/*.jar", timeout_minutes = 15 } }
-`
+	dir := filepath.ToSlash(t.TempDir())
+	body := "project_registry = ['" + dir + "']\n" +
+		"project_overrides = { '" + dir + "' = { task = \"clean build\", jar_glob = \"build/libs/*.jar\", timeout_minutes = 15 } }\n"
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ project_overrides = { 'C:\Projects\pvp-core' = { task = "clean build", jar_glob 
 	if err != nil {
 		t.Fatal(err)
 	}
-	o, ok := c.ProjectOverrides[`C:\Projects\pvp-core`]
+	o, ok := c.ProjectOverrides[dir]
 	if !ok {
 		t.Fatalf("override not loaded: %+v", c.ProjectOverrides)
 	}
@@ -76,7 +76,10 @@ project_overrides = { 'C:\Projects\pvp-core' = { task = "clean build", jar_glob 
 
 func TestPatchIsAtomicUnderConcurrentWriters(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.toml")
-	if err := Save(path, Default()); err != nil {
+	c := Default()
+	c.ProjectRegistry = []string{t.TempDir()}
+	c.ApprovedRoots = []string{t.TempDir()}
+	if err := Save(path, c); err != nil {
 		t.Fatal(err)
 	}
 
@@ -104,37 +107,64 @@ func TestPatchIsAtomicUnderConcurrentWriters(t *testing.T) {
 	}
 }
 
-func TestValidateProjectRegistry(t *testing.T) {
+func TestValidateDirectories(t *testing.T) {
 	valid := t.TempDir()
-	other := valid + "-2"
-	if err := os.MkdirAll(other, 0o755); err != nil {
+	other := t.TempDir()
+	file := filepath.Join(valid, "not-a-dir")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ok := Default()
-	ok.ProjectRegistry = []string{valid, other}
-	if err := ok.Validate(); err != nil {
-		t.Fatalf("valid registry rejected: %v", err)
-	}
-	withRegistry := func(reg ...string) Config {
+	// base configures both directory lists with real directories, so each case
+	// varies only the list it tests.
+	base := func() Config {
 		c := Default()
-		c.ProjectRegistry = reg
+		c.ProjectRegistry = []string{valid}
+		c.ApprovedRoots = []string{valid}
 		return c
 	}
-	overrideCfg := Default()
+	ok := base()
+	ok.ProjectRegistry = []string{valid, other}
+	ok.ApprovedRoots = []string{valid, other}
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("valid directories rejected: %v", err)
+	}
+	withRegistry := func(reg ...string) Config { c := base(); c.ProjectRegistry = reg; return c }
+	withRoots := func(roots ...string) Config { c := base(); c.ApprovedRoots = roots; return c }
+	overrideCfg := base()
 	overrideCfg.ProjectOverrides = map[string]ProjectOverride{"relative": ProjectOverride{}}
 	for _, tc := range []struct {
 		name string
 		cfg  Config
 	}{
-		{"relative", withRegistry("relative/path")},
-		{"empty", withRegistry("")},
-		{"duplicate", withRegistry(valid, valid)},
+		{"registry relative", withRegistry("relative/path")},
+		{"registry empty", withRegistry("")},
+		{"registry duplicate", withRegistry(valid, valid)},
+		{"registry missing", withRegistry(filepath.Join(valid, "missing"))},
+		{"registry not a dir", withRegistry(file)},
+		{"approved relative", withRoots("relative/path")},
+		{"approved empty", withRoots("")},
+		{"approved duplicate", withRoots(valid, valid)},
+		{"approved missing", withRoots(filepath.Join(valid, "missing"))},
 		{"override relative", overrideCfg},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := tc.cfg.Validate(); err == nil {
-				t.Fatalf("Validate accepted invalid registry %+v", tc.cfg.ProjectRegistry)
+				t.Fatalf("Validate accepted an invalid directory list")
 			}
 		})
+	}
+}
+
+func TestValidateMaxConcurrentBuilds(t *testing.T) {
+	c := Default()
+	c.ProjectRegistry = []string{t.TempDir()}
+	c.ApprovedRoots = []string{t.TempDir()}
+	c.MaxConcurrentBuilds = 0
+	if err := c.Validate(); err == nil {
+		t.Fatal("Validate accepted max_concurrent_builds = 0")
+	}
+	c.MaxConcurrentBuilds = 2
+	if err := c.Validate(); err != nil {
+		t.Fatalf("valid max_concurrent_builds rejected: %v", err)
 	}
 }
