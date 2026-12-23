@@ -33,7 +33,19 @@ export function openWS(url: string, ticket: string, handlers: EventHandlers = {}
     handlers.onOpen?.();
   };
   socket.onmessage = (msg: MessageEvent) => {
-    const frame = JSON.parse(String(msg.data)) as Event | { type?: string };
+    // Binary frames are not part of the JSON protocol: ignore them.
+    if (typeof msg.data !== "string") return;
+    let frame: Event | { type?: string } | null;
+    try {
+      frame = JSON.parse(msg.data) as Event | { type?: string } | null;
+    } catch (err) {
+      handlers.onError?.(err);
+      return;
+    }
+    if (!frame || typeof frame !== "object") {
+      handlers.onError?.(new Error("ignored non-object WebSocket frame"));
+      return;
+    }
     handlers.onFrame?.(frame);
     if (typeof (frame as Event).seq !== "number") {
       // Control frames carry no seq: "ready" after auth, "resync" when the
