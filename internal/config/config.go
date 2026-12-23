@@ -13,77 +13,79 @@ import (
 )
 
 // Config mirrors the §17 settings table. Field order is the on-disk order.
+// The json tags are the settings API's wire vocabulary (GET/PATCH /settings):
+// they mirror the toml keys so one name identifies a setting everywhere.
 type Config struct {
-	DataRoot                string   `toml:"data_root"`
-	DaemonPort              int      `toml:"daemon_port"`
-	MaxConcurrentInstances  int      `toml:"max_concurrent_instances"`
-	MaxConcurrentBuilds     int      `toml:"max_concurrent_builds"`
-	PortPoolSize            int      `toml:"port_pool_size"` // TOTAL slots incl. slot 0 (7 ephemeral by default)
-	DiskBudgetGB            int      `toml:"disk_budget_gb"`
-	TempTTLHours            int      `toml:"temp_ttl_hours"`
-	IdleTimeoutMinutes      int      `toml:"idle_timeout_minutes"`
-	DefaultHeapMB           int      `toml:"default_heap_mb"`
-	MinHeapMB               int      `toml:"min_heap_mb"`
-	RetentionMaxBaselines   int      `toml:"retention_max_baselines"`
-	AllowedPlayerIdentities []string `toml:"allowed_player_identities"`
-	ApprovedRoots           []string `toml:"approved_roots"`
-	ProjectRegistry         []string `toml:"project_registry"`
+	DataRoot                string   `toml:"data_root" json:"data_root"`
+	DaemonPort              int      `toml:"daemon_port" json:"daemon_port"`
+	MaxConcurrentInstances  int      `toml:"max_concurrent_instances" json:"max_concurrent_instances"`
+	MaxConcurrentBuilds     int      `toml:"max_concurrent_builds" json:"max_concurrent_builds"`
+	PortPoolSize            int      `toml:"port_pool_size" json:"port_pool_size"` // TOTAL slots incl. slot 0 (7 ephemeral by default)
+	DiskBudgetGB            int      `toml:"disk_budget_gb" json:"disk_budget_gb"`
+	TempTTLHours            int      `toml:"temp_ttl_hours" json:"temp_ttl_hours"`
+	IdleTimeoutMinutes      int      `toml:"idle_timeout_minutes" json:"idle_timeout_minutes"`
+	DefaultHeapMB           int      `toml:"default_heap_mb" json:"default_heap_mb"`
+	MinHeapMB               int      `toml:"min_heap_mb" json:"min_heap_mb"`
+	RetentionMaxBaselines   int      `toml:"retention_max_baselines" json:"retention_max_baselines"`
+	AllowedPlayerIdentities []string `toml:"allowed_player_identities" json:"allowed_player_identities"`
+	ApprovedRoots           []string `toml:"approved_roots" json:"approved_roots"`
+	ProjectRegistry         []string `toml:"project_registry" json:"project_registry"`
 	// ProjectOverrides customizes individual project_registry entries, keyed
 	// by directory: task ("clean build" for stale-output projects), jar_glob
 	// and timeout_minutes override the registry defaults
 	// (build / build/libs/*.jar / 10m).
-	ProjectOverrides      map[string]ProjectOverride `toml:"project_overrides"`
-	FillPaperBaseURL      string                     `toml:"fill_paper_base_url"`
-	FillLeafBaseURL       string                     `toml:"fill_leaf_base_url"`
-	UserAgentContact      string                     `toml:"user_agent_contact"`
-	JavaSearchPaths       []string                   `toml:"java_search_paths"`
-	DBBackupIntervalHours int                        `toml:"db_backup_interval_hours"`
-	DBBackupRetention     int                        `toml:"db_backup_retention"`
+	ProjectOverrides      map[string]ProjectOverride `toml:"project_overrides" json:"project_overrides"`
+	FillPaperBaseURL      string                     `toml:"fill_paper_base_url" json:"fill_paper_base_url"`
+	FillLeafBaseURL       string                     `toml:"fill_leaf_base_url" json:"fill_leaf_base_url"`
+	UserAgentContact      string                     `toml:"user_agent_contact" json:"user_agent_contact"`
+	JavaSearchPaths       []string                   `toml:"java_search_paths" json:"java_search_paths"`
+	DBBackupIntervalHours int                        `toml:"db_backup_interval_hours" json:"db_backup_interval_hours"`
+	DBBackupRetention     int                        `toml:"db_backup_retention" json:"db_backup_retention"`
 	// EventRetention bounds the events/activity table (cursor replay window).
-	EventRetention int `toml:"event_retention"`
+	EventRetention int `toml:"event_retention" json:"event_retention"`
 
 	// SessionLeaseMinutes is an agent session's lease; activity renews it
 	// (default 10).
-	SessionLeaseMinutes int `toml:"session_lease_minutes"`
+	SessionLeaseMinutes int `toml:"session_lease_minutes" json:"session_lease_minutes"`
 	// AgentCredentialTTLDays expires minted agent credentials after N days;
 	// 0 means they never expire.
-	AgentCredentialTTLDays int `toml:"agent_credential_ttl_days"`
+	AgentCredentialTTLDays int `toml:"agent_credential_ttl_days" json:"agent_credential_ttl_days"`
 	// NonHeapAllowanceMB is the per-instance non-heap RAM allowance and
 	// DaemonReserveMB is RAM kept for the daemon itself (§10.4).
-	NonHeapAllowanceMB int `toml:"non_heap_allowance_mb"`
-	DaemonReserveMB    int `toml:"daemon_reserve_mb"`
+	NonHeapAllowanceMB int `toml:"non_heap_allowance_mb" json:"non_heap_allowance_mb"`
+	DaemonReserveMB    int `toml:"daemon_reserve_mb" json:"daemon_reserve_mb"`
 	// RAMWarnPercent / RAMBlockPercent are the budget thresholds reported by
 	// diagnostics (70 / 85).
-	RAMWarnPercent  int `toml:"ram_warn_percent"`
-	RAMBlockPercent int `toml:"ram_block_percent"`
+	RAMWarnPercent  int `toml:"ram_warn_percent" json:"ram_warn_percent"`
+	RAMBlockPercent int `toml:"ram_block_percent" json:"ram_block_percent"`
 	// ServerStopTimeoutSeconds bounds a graceful server stop before the job
 	// is terminated (default 120).
-	ServerStopTimeoutSeconds int `toml:"server_stop_timeout_seconds"`
+	ServerStopTimeoutSeconds int `toml:"server_stop_timeout_seconds" json:"server_stop_timeout_seconds"`
 
 	// CleanupPlayerRecheckSeconds is the re-check interval while a destroy is
 	// deferred by online players (default 30).
-	CleanupPlayerRecheckSeconds int `toml:"cleanup_player_recheck_seconds"`
+	CleanupPlayerRecheckSeconds int `toml:"cleanup_player_recheck_seconds" json:"cleanup_player_recheck_seconds"`
 	// IdlePlayerPollSeconds is the console `list` cadence while idle is
 	// evaluated (default 60).
-	IdlePlayerPollSeconds int `toml:"idle_player_poll_seconds"`
+	IdlePlayerPollSeconds int `toml:"idle_player_poll_seconds" json:"idle_player_poll_seconds"`
 	// StartupTimeoutSeconds bounds STARTING until readiness decides or fails
 	// (default 180).
-	StartupTimeoutSeconds int `toml:"startup_timeout_seconds"`
+	StartupTimeoutSeconds int `toml:"startup_timeout_seconds" json:"startup_timeout_seconds"`
 	// StabilizationSeconds is how long boot/plugin evidence must stay
 	// consistent after Done ( before READY (default 10).
-	StabilizationSeconds int `toml:"stabilization_seconds"`
+	StabilizationSeconds int `toml:"stabilization_seconds" json:"stabilization_seconds"`
 
 	// DaemonExe overrides where the desktop app finds mctest.exe (empty = app
 	// directory, then PATH). The daemon ignores it; the zero value is the
 	// default, so Default() does not set it.
-	DaemonExe string `toml:"daemon_exe"`
+	DaemonExe string `toml:"daemon_exe" json:"daemon_exe"`
 }
 
 // ProjectOverride is one project registry entry's build customization.
 type ProjectOverride struct {
-	Task           string `toml:"task"`
-	JarGlob        string `toml:"jar_glob"`
-	TimeoutMinutes int    `toml:"timeout_minutes"`
+	Task           string `toml:"task" json:"task"`
+	JarGlob        string `toml:"jar_glob" json:"jar_glob"`
+	TimeoutMinutes int    `toml:"timeout_minutes" json:"timeout_minutes"`
 }
 
 // Default returns the §17 defaults.

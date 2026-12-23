@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"testing"
 
 	"mctest/internal/config"
@@ -47,10 +48,51 @@ func TestRedactedJSONKeepsConfigValues(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := out.(map[string]any)
-	if m["DaemonPort"] != float64(24817) {
-		t.Fatalf("DaemonPort = %v, want 24817", m["DaemonPort"])
+	if m["daemon_port"] != float64(24817) {
+		t.Fatalf("daemon_port = %v, want 24817", m["daemon_port"])
 	}
-	if _, ok := m["ApprovedRoots"]; !ok {
-		t.Fatal("ApprovedRoots missing from the settings payload")
+	if _, ok := m["approved_roots"]; !ok {
+		t.Fatal("approved_roots missing from the settings payload")
+	}
+}
+
+// TestApplySettingsUsesWireTags: keys are matched by the JSON tag, so the Go
+// field name is not accepted and a valid setting is applied.
+func TestApplySettingsUsesWireTags(t *testing.T) {
+	c := config.Default()
+	if err := applySettings(&c, map[string]json.RawMessage{
+		"max_concurrent_instances": json.RawMessage(`4`),
+		"approved_roots":           json.RawMessage(`["C:\\Projects"]`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if c.MaxConcurrentInstances != 4 {
+		t.Fatalf("max_concurrent_instances = %d, want 4", c.MaxConcurrentInstances)
+	}
+	if err := applySettings(&c, map[string]json.RawMessage{
+		"MaxConcurrentInstances": json.RawMessage(`5`),
+	}); err == nil {
+		t.Fatal("the Go field name must be rejected: the wire name is the tag")
+	}
+	if err := applySettings(&c, map[string]json.RawMessage{
+		"not_a_setting": json.RawMessage(`1`),
+	}); err == nil {
+		t.Fatal("an unknown setting must be rejected")
+	}
+}
+
+// TestApplySettingsRejectsRestartOnly: port, data root and daemon_exe cannot
+// be adopted by the running daemon, so a PATCH of them fails instead of
+// pretending to save and stranding the client.
+func TestApplySettingsRejectsRestartOnly(t *testing.T) {
+	for key, val := range map[string]string{
+		"daemon_port": `24818`,
+		"data_root":   `"C:\\elsewhere"`,
+		"daemon_exe":  `"other.exe"`,
+	} {
+		c := config.Default()
+		if err := applySettings(&c, map[string]json.RawMessage{key: json.RawMessage(val)}); err == nil {
+			t.Fatalf("%s must be rejected as restart-only", key)
+		}
 	}
 }

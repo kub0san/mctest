@@ -531,7 +531,7 @@ func TestAdminOnlyRoutes(t *testing.T) {
 		body   any
 	}{
 		{http.MethodGet, "/api/v1/settings", nil},
-		{http.MethodPatch, "/api/v1/settings", map[string]any{"DaemonPort": 24817}},
+		{http.MethodPatch, "/api/v1/settings", map[string]any{"max_concurrent_instances": 4}},
 	} {
 		if rr := d.request(t, tc.method, tc.path, d.Admin, "", tc.body); rr.Code != http.StatusOK {
 			t.Fatalf("%s %s admin: %d %s", tc.method, tc.path, rr.Code, rr.Body)
