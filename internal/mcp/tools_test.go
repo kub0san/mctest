@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -126,6 +127,38 @@ func TestServerDeployJarPathSkipsBuild(t *testing.T) {
 	body, ok := calls[0].Body.(map[string]string)
 	if !ok || body["jar_path"] != `C:\builds\pvp-core.jar` {
 		t.Fatalf("deploy body = %+v, want the given jar_path", calls[0].Body)
+	}
+}
+
+// TestServerDoctorSurfacesLogTailError: a failing log tail must be reported in
+// the doctor result, not silently dropped as if the instance had no logs.
+func TestServerDoctorSurfacesLogTailError(t *testing.T) {
+	f := &fakeDaemon{reply: func(_ string, path string) ([]byte, error) {
+		switch path {
+		case "/api/v1/instances/inst1":
+			return []byte(`{"id":"inst1"}`), nil
+		case "/api/v1/instances/inst1/logs?cursor=0&limit=200":
+			return nil, errors.New("LOG_UNAVAILABLE: log file is missing")
+		}
+		return []byte(`{}`), nil
+	}}
+	cs := startToolClient(t, f)
+	res, err := cs.CallTool(context.Background(), &sdk.CallToolParams{
+		Name:      "mctest_server_doctor",
+		Arguments: map[string]any{"instance_id": "inst1"},
+	})
+	if err != nil {
+		t.Fatalf("tool call: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("doctor failed instead of reporting the log error: %s", res.Content)
+	}
+	m, ok := res.StructuredContent.(map[string]any)
+	if !ok {
+		t.Fatalf("structured content = %T, want object", res.StructuredContent)
+	}
+	if m["log_tail_error"] == nil {
+		t.Fatalf("log-tail error was dropped: %+v", m)
 	}
 }
 

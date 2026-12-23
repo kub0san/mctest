@@ -180,9 +180,16 @@ func (c *HTTPClient) callOnce(ctx context.Context, method, path string, body any
 		return nil, fmt.Errorf("DAEMON_UNREACHABLE: %w", err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	// Read one byte past the cap: exactly at the cap the body may have been
+	// complete, past it the response was truncated and any JSON would be
+	// garbage, so fail with the reason instead of a bare decode error.
+	const maxResponseBytes = 4 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(data) > maxResponseBytes {
+		return nil, fmt.Errorf("daemon response exceeds %d bytes and was truncated; narrow the request (smaller limit or query)", maxResponseBytes)
 	}
 	if resp.StatusCode >= 300 {
 		// The daemon answers with the §6.2 JSON envelope; fall back to parsing

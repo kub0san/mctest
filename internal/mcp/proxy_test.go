@@ -384,6 +384,20 @@ func TestProxySessionLifecycle(t *testing.T) {
 
 // TestNoAdminToolsExposed: exactly the design §16.3 tools, no admin or shell
 // capability and nothing outside the list.
+// TestHTTPClientRejectsOversizedResponse: a body past the 4 MiB cap must fail
+// with a truncation error, not silently decode a partial payload.
+func TestHTTPClientRejectsOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write(bytes.Repeat([]byte("a"), (4<<20)+1))
+	}))
+	defer srv.Close()
+
+	_, err := NewHTTPClient(srv.URL, nil).Call(context.Background(), http.MethodGet, "/big", nil)
+	if err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("oversized response error = %v, want a truncation error", err)
+	}
+}
+
 func TestNoAdminToolsExposed(t *testing.T) {
 	d := newTestDaemon(t)
 	p := startProxy(t, d, d.mintAgent(t, "tools", false), nil)

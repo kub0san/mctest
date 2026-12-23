@@ -450,10 +450,15 @@ func registerTools(s *sdk.Server, c DaemonClient) {
 			return nil, err
 		}
 		out := map[string]any{"instance": inst}
-		if logRaw, err := c.Call(ctx, http.MethodGet, logsPath(id, 0, logLimitDefault), nil); err == nil {
-			if tail, err := decodeAny(logRaw); err == nil {
-				out["log_tail"] = tail
-			}
+		// A log-tail failure is reported next to the instance, not dropped:
+		// an empty log_tail would look like the instance has no logs.
+		logRaw, err := c.Call(ctx, http.MethodGet, logsPath(id, 0, logLimitDefault), nil)
+		if err != nil {
+			out["log_tail_error"] = err.Error()
+		} else if tail, err := decodeAny(logRaw); err != nil {
+			out["log_tail_error"] = err.Error()
+		} else {
+			out["log_tail"] = tail
 		}
 		return out, nil
 	})
