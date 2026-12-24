@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ApiError, type Client } from "../api/client";
-import type { JavaRuntime, Provider } from "../api/types";
+import type { HubStatus, JavaRuntime, Provider, SystemInfo } from "../api/types";
 import { System } from "./System";
 
 const RUNTIME: JavaRuntime = {
@@ -13,11 +13,35 @@ const RUNTIME: JavaRuntime = {
   Managed: true,
 };
 
+const INFO: SystemInfo = {
+  version: "1.2.3",
+  commit: "abc123",
+  go_version: "go1.25.0",
+  platform: "windows/amd64",
+  uptime_seconds: 3661,
+  started_at: "2026-12-24T08:00:00Z",
+  daemon_port: 24817,
+};
+
+const HUB: HubStatus = {
+  port: 25566,
+  endpoint: "http://127.0.0.1:25566",
+  listening: true,
+  healthy: true,
+  compatible: true,
+  owned: true,
+  spawned: false,
+  version: "0.9.0",
+  instances: 2,
+  detail: "",
+};
+
 function setup(
   init: {
     runtimes?: JavaRuntime[];
     providers?: Provider[];
     settings?: Record<string, unknown>;
+    hub?: HubStatus;
   } = {},
 ) {
   const settings = init.settings ?? { DaemonPort: 24817, MaxConcurrentInstances: 3 };
@@ -26,12 +50,29 @@ function setup(
   const getSettings = vi.fn(async () => settings);
   const patchSettings = vi.fn(async (patch: Record<string, unknown>) => ({ ...settings, ...patch }));
   const providers = vi.fn(async () => init.providers ?? ["paper", "leaf"]);
+  const systemInfo = vi.fn(async () => INFO);
+  const hubStatus = vi.fn(async () => init.hub ?? HUB);
+  const hubEnsure = vi.fn(async () => ({ ...(init.hub ?? HUB), spawned: true }));
+  const credentials = vi.fn(async () => ({ credentials: [] }));
   const client = {
     java: { list: listJava, install: installJava },
     settings: { get: getSettings, patch: patchSettings },
     provisioning: { providers },
+    systemInfo,
+    hub: { status: hubStatus, ensure: hubEnsure },
+    auth: { credentials },
   } as unknown as Client;
-  return { client, listJava, installJava, getSettings, patchSettings, providers };
+  return {
+    client,
+    listJava,
+    installJava,
+    getSettings,
+    patchSettings,
+    providers,
+    systemInfo,
+    hubStatus,
+    hubEnsure,
+  };
 }
 
 function openTab(name: string) {
@@ -187,5 +228,56 @@ describe("System", () => {
 
     expect(await screen.findByText(/Access denied: admin required/)).toBeTruthy();
     expect(screen.getByText(/admin credential/i)).toBeTruthy();
+  });
+
+  it("shows the daemon identity from systemInfo", async () => {
+    const m = setup();
+    render(<System client={m.client} credentialClass="admin" />);
+
+    expect(await screen.findByText("1.2.3")).toBeTruthy();
+    expect(screen.getByText("windows/amd64")).toBeTruthy();
+    expect(screen.getByText("go1.25.0")).toBeTruthy();
+    // 3661s rendered without inventing precision.
+    expect(screen.getByText("1h 1m")).toBeTruthy();
+    expect(m.systemInfo).toHaveBeenCalled();
+  });
+
+  it("confirms before ensuring the hub as admin", async () => {
+    const m = setup({ hub: { ...HUB, listening: false, healthy: false, owned: false } });
+    render(<System client={m.client} credentialClass="admin" />);
+
+    await screen.findByText(/Hub not running/);
+    fireEvent.click(screen.getByRole("button", { name: "Ensure hub" }));
+
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(m.hubEnsure).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Start hub" }));
+    await waitFor(() => expect(m.hubEnsure).toHaveBeenCalledTimes(1));
+  });
+
+  it("keeps hub ensure admin-only", async () => {
+    const m = setup();
+    render(<System client={m.client} credentialClass="agent" />);
+
+    await screen.findByText(/Hub healthy/);
+    expect(
+      (screen.getByRole("button", { name: "Ensure hub" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(screen.getByText(/Only an admin can start the hub/)).toBeTruthy();
+  });
+
+  it("shows the daemon's hub ensure error", async () => {
+    const m = setup();
+    m.hubEnsure.mockRejectedValueOnce(
+      new ApiError({ code: "HTTP_503", message: "hub port busy", status: 503 }),
+    );
+    render(<System client={m.client} credentialClass="admin" />);
+
+    await screen.findByText(/Hub healthy/);
+    fireEvent.click(screen.getByRole("button", { name: "Ensure hub" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start hub" }));
+
+    expect(await screen.findByText(/HTTP_503: hub port busy/)).toBeTruthy();
   });
 });

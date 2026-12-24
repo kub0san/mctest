@@ -47,8 +47,9 @@ type CaptureProfile struct {
 
 // Test hooks: production never sets them.
 var (
-	copyFileHook  func(src, dst string) error
-	afterCopyHook func(staging string)
+	copyFileHook   func(src, dst string) error
+	afterCopyHook  func(staging string)
+	afterCacheHook func()
 )
 
 func newID() (string, error) {
@@ -87,6 +88,12 @@ func (b *Baselines) loadInstance(ctx context.Context, id string) (instance.Insta
 // STOPPED instance. The daemon never stops or restarts it: any other state is
 // INVALID_STATE.
 func (b *Baselines) CaptureStopped(ctx context.Context, instanceID, kind string) (Baseline, error) {
+	return b.CaptureStoppedNamed(ctx, instanceID, kind, "")
+}
+
+// CaptureStoppedNamed is CaptureStopped with a caller-supplied display name
+// carried into the manifest.
+func (b *Baselines) CaptureStoppedNamed(ctx context.Context, instanceID, kind, name string) (Baseline, error) {
 	if kind == "" {
 		kind = KindSnapshot
 	}
@@ -102,6 +109,7 @@ func (b *Baselines) CaptureStopped(ctx context.Context, instanceID, kind string)
 		instanceID: inst.ID,
 		owner:      inst.Owner,
 		kind:       kind,
+		name:       name,
 		serverRoot: inst.WorkingDir(b.DataRoot),
 		profile:    b.Profile,
 		// The copy takes a while: a concurrent start can flip the state
@@ -124,6 +132,7 @@ type captureRequest struct {
 	instanceID string // empty for a migration capture: no instance row
 	owner      string
 	kind       string
+	name       string
 	serverRoot string
 	profile    CaptureProfile
 	// verifyStillStopped runs after the copy, before the capture is
@@ -158,11 +167,6 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 	if err != nil {
 		return Baseline{}, err
 	}
-	if b.CacheDir != "" {
-		if err := cacheArtifactJars(b.CacheDir, serverRoot, jars); err != nil {
-			return Baseline{}, err
-		}
-	}
 
 	id, err := newID()
 	if err != nil {
@@ -189,8 +193,9 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 		_, _ = b.DB.Exec(`DELETE FROM artifact_refs WHERE ref_type = 'staging' AND ref_id = ?`, id)
 	}()
 
-	// Refs exist before the copy starts: a GC running during a long capture
-	// must not delete an artifact the capture is already using.
+	// Refs exist before the jars are cached or the tree is copied: a GC
+	// running during a long capture must not delete an artifact the capture
+	// is already using or about to depend on.
 	refs := &ArtifactRefs{DB: b.DB}
 	stagingTx, err := b.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -204,6 +209,15 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 	}
 	if err := stagingTx.Commit(); err != nil {
 		return Baseline{}, err
+	}
+
+	if b.CacheDir != "" {
+		if err := cacheArtifactJars(b.CacheDir, serverRoot, jars); err != nil {
+			return Baseline{}, err
+		}
+		if afterCacheHook != nil {
+			afterCacheHook()
+		}
 	}
 
 	worlds, err := resolveWorldDirs(serverRoot)
@@ -224,7 +238,7 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 	worldRels := relAll(serverRoot, worlds)
 	pluginRels := relAll(serverRoot, plugins)
 
-	c := &captureWriter{serverRoot: serverRoot, staging: staging}
+	c := &captureWriter{ctx: ctx, serverRoot: serverRoot, staging: staging}
 	// Capture the FULL server root so a restore never silently destroys
 	// files capture used to skip (eula.txt, whitelist.json, banned-players.json,
 	// top-level plugin files, logs, ...). session.lock is skipped by copyTree;
@@ -265,6 +279,7 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 		CreatedAt:             time.Now().UTC(),
 		Owner:                 req.owner,
 		InstanceID:            req.instanceID,
+		Name:                  req.name,
 		Files:                 files,
 		Jars:                  jars,
 		ConfigSnapshot:        configSubset(files),
@@ -351,34 +366,51 @@ func (b *Baselines) Get(ctx context.Context, id string) (Baseline, error) {
 // List returns baselines, newest first. owner "" lists every owner (admin);
 // otherwise only that owner's rows (agent scoping).
 func (b *Baselines) List(ctx context.Context, owner string) ([]Baseline, error) {
-	query := `SELECT id FROM baselines`
+	return b.list(ctx, owner, "")
+}
+
+// ListByInstance is List filtered to one instance's baselines. The owner rule
+// is unchanged: an agent only ever sees its own rows.
+func (b *Baselines) ListByInstance(ctx context.Context, owner, instanceID string) ([]Baseline, error) {
+	return b.list(ctx, owner, instanceID)
+}
+
+// list returns summary rows: the columns every caller of List uses. It never
+// loads manifest_json (that is Get's job), so listing a dozen baselines of a
+// big server does not deserialize tens of MB of JSON on the single connection.
+func (b *Baselines) list(ctx context.Context, owner, instanceID string) ([]Baseline, error) {
+	query := `SELECT id, kind, state, COALESCE(instance_id,''), owner, dir, created_at FROM baselines`
+	var where []string
 	var args []any
 	if owner != "" {
-		query += ` WHERE owner = ?`
+		where = append(where, `owner = ?`)
 		args = append(args, owner)
+	}
+	if instanceID != "" {
+		where = append(where, `instance_id = ?`)
+		args = append(args, instanceID)
+	}
+	if len(where) > 0 {
+		query += ` WHERE ` + strings.Join(where, ` AND `)
 	}
 	query += ` ORDER BY created_at DESC, id DESC`
 	rows, err := b.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
+	defer rows.Close()
+	out := []Baseline{}
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+		var bl Baseline
+		var created string
+		if err := rows.Scan(&bl.ID, &bl.Kind, &bl.State, &bl.InstanceID, &bl.Owner, &bl.Dir, &created); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	out := make([]Baseline, 0, len(ids))
-	for _, id := range ids {
-		bl, err := b.Get(ctx, id)
-		if err != nil {
-			return nil, err
-		}
+		bl.CreatedAt = parseTS(created)
 		out = append(out, bl)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -406,6 +438,7 @@ func (b *Baselines) DiscardStaging() error {
 // Staging copy
 
 type captureWriter struct {
+	ctx        context.Context
 	serverRoot string
 	staging    string
 }
@@ -429,11 +462,19 @@ func (c *captureWriter) copyTree(rel string) error {
 		if err != nil {
 			return err
 		}
+		// The copy of a big server takes minutes: honor the caller's
+		// cancellation between entries.
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
+		// A link or reparse point (symlink, Windows junction, special file) is
+		// never traversed nor copied, and a restore swaps the whole tree: it
+		// would destroy content that was never captured. Fail closed instead.
+		if d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+			return auth.Coded("INVALID_REQUEST", "capture refused: %s is a link or reparse point; its content cannot be captured", path)
+		}
 		if d.IsDir() {
 			return nil
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			return nil // a link is never traversed nor copied
 		}
 		if d.Name() == "session.lock" {
 			return nil

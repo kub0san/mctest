@@ -119,7 +119,10 @@ func open(path string, refuseMissing bool) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if !existed {
+	// The marker proves this database held state. Repair it whenever it is
+	// missing (a DB copied/restored without it, or a marker write that failed
+	// after a successful migration), not only when the file is new.
+	if _, err := os.Stat(marker); err != nil {
 		if err := os.WriteFile(marker, []byte("mctest db initialized\n"), 0o644); err != nil {
 			db.Close()
 			return nil, err
@@ -151,6 +154,11 @@ func (s *Store) Close() error {
 
 // IntegrityCheck runs PRAGMA integrity_check on the live database.
 func (s *Store) IntegrityCheck() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.db == nil {
+		return errors.New("store is closed")
+	}
 	var res string
 	if err := s.db.QueryRow("PRAGMA integrity_check").Scan(&res); err != nil {
 		return err

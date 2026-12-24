@@ -60,7 +60,8 @@ func TestDoctorReportsEachCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"db_integrity", "ports", "java", "hub", "disk_budget"}
+	want := []string{"db_integrity", "ports", "java", "hub", "disk_budget",
+		"instance_state", "instance_world", "instance_eula", "instance_log"}
 	got := map[string]daemon.Check{}
 	for _, c := range rep.Checks {
 		got[c.Name] = c
@@ -82,6 +83,85 @@ func TestDoctorReportsEachCheck(t *testing.T) {
 			t.Fatalf("check %q has no detail", name)
 		}
 	}
+}
+
+// TestDoctorInstanceScopedChecks proves the doctor reads the instance itself,
+// not just the daemon: state/mirror agreement, the world dir, the EULA gate and
+// SEVERE/ERROR lines in its log.
+func TestDoctorInstanceScopedChecks(t *testing.T) {
+	h := newHarness(t)
+	id := h.create(instance.CreateRequest{Category: instance.Temporary})
+	d := searchDiag(h)
+
+	var dir string
+	if err := h.st.DB().QueryRow(`SELECT COALESCE(dir,'') FROM instances WHERE id = ?`, id).Scan(&dir); err != nil {
+		t.Fatal(err)
+	}
+	root := instance.InstanceRoot(h.dir, id, dir)
+	server := filepath.Join(root, "server")
+	for _, sub := range []string{"world", "logs"} {
+		if err := os.MkdirAll(filepath.Join(server, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(server, "eula.txt"), []byte("eula=true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(server, "logs", "latest.log"),
+		[]byte("[00:00:00] [Server thread/INFO]: started\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	statuses := func() map[string]daemon.Check {
+		t.Helper()
+		rep, err := d.Doctor(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]daemon.Check{}
+		for _, c := range rep.Checks {
+			out[c.Name] = c
+		}
+		return out
+	}
+
+	for _, name := range []string{"instance_state", "instance_world", "instance_eula", "instance_log"} {
+		if got := statuses()[name].Status; got != daemon.CheckOK {
+			t.Fatalf("%s = %s, want OK for a healthy instance", name, got)
+		}
+	}
+
+	// Break each instance-scoped input: the doctor must notice.
+	if err := os.RemoveAll(filepath.Join(server, "world")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(server, "eula.txt"), []byte("eula=false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(server, "logs", "latest.log"),
+		[]byte("[00:00:00] [Server thread/ERROR]: boom\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.WriteMirror(root, instance.Mirror{ID: id, State: instance.READY}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"instance_state", "instance_world", "instance_eula", "instance_log"} {
+		if got := statuses()[name].Status; got != daemon.CheckWARN {
+			t.Fatalf("%s = %s, want WARN after breaking it", name, got)
+		}
+	}
+
+	// An unknown id is a FAIL, not a silent global report.
+	rep, err := d.Doctor(context.Background(), "does-not-exist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range rep.Checks {
+		if c.Name == "instance_state" && c.Status == daemon.CheckFAIL {
+			return
+		}
+	}
+	t.Fatal("unknown instance did not produce a FAIL instance_state check")
 }
 
 func TestDoctorHubUnavailableIsWarn(t *testing.T) {
@@ -181,7 +261,7 @@ func TestSearchLogs(t *testing.T) {
 		writeLatestLog(t, h, id, content)
 		d := searchDiag(h)
 
-		first, err := d.SearchLogs(ctx, id, "match", 0)
+		first, err := d.SearchLogs(ctx, id, "match", 0, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -202,7 +282,7 @@ func TestSearchLogs(t *testing.T) {
 			t.Fatalf("first page = %q .. %q", first.Lines[0], first.Lines[199])
 		}
 
-		second, err := d.SearchLogs(ctx, id, "match", first.NextCursor)
+		second, err := d.SearchLogs(ctx, id, "match", first.NextCursor, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -230,7 +310,7 @@ func TestSearchLogs(t *testing.T) {
 		writeLatestLog(t, h, id, content)
 		d := searchDiag(h)
 
-		chunk, err := d.SearchLogs(ctx, id, "x", 0)
+		chunk, err := d.SearchLogs(ctx, id, "x", 0, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -246,7 +326,7 @@ func TestSearchLogs(t *testing.T) {
 		if chunk.NextCursor != int64(len(content)) {
 			t.Fatalf("NextCursor = %d, want %d (the whole line was consumed)", chunk.NextCursor, len(content))
 		}
-		next, err := d.SearchLogs(ctx, id, "x", chunk.NextCursor)
+		next, err := d.SearchLogs(ctx, id, "x", chunk.NextCursor, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -262,7 +342,7 @@ func TestSearchLogs(t *testing.T) {
 		writeLatestLog(t, h, id, content)
 		d := searchDiag(h)
 
-		chunk, err := d.SearchLogs(ctx, id, "line", 0)
+		chunk, err := d.SearchLogs(ctx, id, "line", 0, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -274,6 +354,32 @@ func TestSearchLogs(t *testing.T) {
 		}
 	})
 
+	t.Run("limit bounds one page and the cursor continues after it", func(t *testing.T) {
+		h := newHarness(t)
+		id := h.create(instance.CreateRequest{Category: instance.Temporary})
+		var b strings.Builder
+		for i := 0; i < 25; i++ {
+			fmt.Fprintf(&b, "match %02d\n", i)
+		}
+		writeLatestLog(t, h, id, b.String())
+		d := searchDiag(h)
+
+		first, err := d.SearchLogs(ctx, id, "match", 0, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(first.Lines) != 10 || first.Lines[9] != "match 09" || first.Done {
+			t.Fatalf("first page = %d lines ending %q done=%t, want 10 ending match 09", len(first.Lines), first.Lines[len(first.Lines)-1], first.Done)
+		}
+		second, err := d.SearchLogs(ctx, id, "match", first.NextCursor, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(second.Lines) != 10 || second.Lines[0] != "match 10" {
+			t.Fatalf("second page = %d lines starting %q, want match 10 (no skip)", len(second.Lines), second.Lines[0])
+		}
+	})
+
 	t.Run("no match is an empty done page at EOF", func(t *testing.T) {
 		h := newHarness(t)
 		id := h.create(instance.CreateRequest{Category: instance.Temporary})
@@ -281,7 +387,7 @@ func TestSearchLogs(t *testing.T) {
 		writeLatestLog(t, h, id, content)
 		d := searchDiag(h)
 
-		chunk, err := d.SearchLogs(ctx, id, "absent", 0)
+		chunk, err := d.SearchLogs(ctx, id, "absent", 0, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -35,13 +35,20 @@ func (h *HubAPI) status(w http.ResponseWriter, r *http.Request) {
 
 // ensure starts the hub when the port is free and reports the resulting state.
 // A hub that is already listening (owned by another process) is reported as a
-// conflict, never replaced.
+// conflict, never replaced. Admin-only: spawning a detached hub process is a
+// control-plane action (§7 matrix), so agents may only read hub status.
 func (h *HubAPI) ensure(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), hubStatusTimeout)
+	if _, ok := requireAdmin(w, r); !ok {
+		return
+	}
+	// A cold hub may need its whole start budget (npx craftwire serve), so
+	// ensure is not bounded by the short status timeout; the extra status
+	// timeout covers the initial probe before the spawn.
+	ctx, cancel := context.WithTimeout(r.Context(), h.Hub.StartBudget()+hubStatusTimeout)
 	defer cancel()
 	st, err := h.Hub.Ensure(ctx)
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": err.Error()})
+		fail(w, err.Error())
 		return
 	}
 	writeHubStatus(w, st)

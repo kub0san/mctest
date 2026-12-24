@@ -3,11 +3,15 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"mctest/internal/daemon/auth"
 	"mctest/internal/store"
@@ -172,6 +176,162 @@ func TestAgentHubTokenMCPTemplate(t *testing.T) {
 	}
 	if parsed["endpoint"] != "http://127.0.0.1:7777" || parsed["token_file"] == "" {
 		t.Fatalf("template = %v", parsed)
+	}
+}
+
+// TestRotateKeepsOldTokenWhenMintFails: minting happens before the old token is
+// invalidated, so a failed mint leaves the agent with its working token.
+func TestRotateKeepsOldTokenWhenMintFails(t *testing.T) {
+	tokens, _, _ := newTestTokens(t)
+	var invalidated []string
+	tokens.Invalidate = func(_ context.Context, name string) error {
+		invalidated = append(invalidated, name)
+		return nil
+	}
+	ctx := context.Background()
+	issued, err := tokens.Issue(ctx, auth.Credential{ID: "agent-alpha", Class: "agent", Name: "alpha"}, "read-only", nil)
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	tokens.Mint = func(context.Context, string, string, []string) (string, error) {
+		return "", errors.New("hub unavailable")
+	}
+	if _, err := tokens.Rotate(ctx, "alpha"); err == nil {
+		t.Fatal("Rotate succeeded with a failing mint")
+	}
+	if len(invalidated) != 0 {
+		t.Fatalf("invalidated = %v, want the old token kept", invalidated)
+	}
+	if !tokens.Verify("alpha", issued.Token) {
+		t.Fatal("the old token no longer verifies after a failed rotate")
+	}
+	data, err := os.ReadFile(issued.Path)
+	if err != nil || strings.TrimSpace(string(data)) != issued.Token {
+		t.Fatalf("token file = %q (%v), want the old token", data, err)
+	}
+}
+
+// TestRotateInvalidatesAfterPersisting: the hub-side removal is the last step;
+// when it runs, the file and the row already hold the new token.
+func TestRotateInvalidatesAfterPersisting(t *testing.T) {
+	tokens, _, _ := newTestTokens(t)
+	ctx := context.Background()
+	issued, err := tokens.Issue(ctx, auth.Credential{ID: "agent-alpha", Class: "agent", Name: "alpha"}, "read-only", nil)
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	var checked bool
+	tokens.Invalidate = func(_ context.Context, name string) error {
+		var hash string
+		if err := tokens.DB.QueryRow(`SELECT token_sha256 FROM hub_agent_tokens WHERE name=?`, name).Scan(&hash); err != nil {
+			t.Errorf("metadata row during invalidate: %v", err)
+			return nil
+		}
+		data, err := os.ReadFile(issued.Path)
+		if err != nil {
+			t.Errorf("token file during invalidate: %v", err)
+			return nil
+		}
+		if hash == auth.HashToken(issued.Token) || hash != auth.HashToken(strings.TrimSpace(string(data))) {
+			t.Errorf("invalidate ran before the new token was persisted: hash=%q file=%q", hash, data)
+		}
+		checked = true
+		return nil
+	}
+	if _, err := tokens.Rotate(ctx, "alpha"); err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	if !checked {
+		t.Fatal("Invalidate was never called")
+	}
+}
+
+// TestRotateToleratesMissingOldToken: a retry after a partial rotation must not
+// wedge on the hub reporting that the old token is already gone.
+func TestRotateToleratesMissingOldToken(t *testing.T) {
+	tokens, _, _ := newTestTokens(t)
+	tokens.Invalidate = func(context.Context, string) error {
+		return errors.New("craftwire token remove: token alpha not found")
+	}
+	ctx := context.Background()
+	if _, err := tokens.Issue(ctx, auth.Credential{ID: "agent-alpha", Class: "agent", Name: "alpha"}, "read-only", nil); err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	rotated, err := tokens.Rotate(ctx, "alpha")
+	if err != nil {
+		t.Fatalf("Rotate with an already-absent old token: %v", err)
+	}
+	if !tokens.Verify("alpha", rotated.Token) {
+		t.Fatal("the rotated token does not verify")
+	}
+}
+
+// TestIssueDiscardsMintedTokenWhenInsertFails: a failed metadata insert must
+// remove the minted hub token, not only the file.
+func TestIssueDiscardsMintedTokenWhenInsertFails(t *testing.T) {
+	tokens, s, _ := newTestTokens(t)
+	var invalidated []string
+	tokens.Invalidate = func(_ context.Context, name string) error {
+		invalidated = append(invalidated, name)
+		return nil
+	}
+	if _, err := s.DB().Exec(`CREATE TRIGGER fail_hub_insert BEFORE INSERT ON hub_agent_tokens
+		BEGIN SELECT RAISE(ABORT, 'boom'); END`); err != nil {
+		t.Fatal(err)
+	}
+	_, err := tokens.Issue(context.Background(), auth.Credential{ID: "agent-alpha", Class: "agent", Name: "alpha"}, "read-only", nil)
+	if err == nil {
+		t.Fatal("Issue succeeded despite the failing insert")
+	}
+	if len(invalidated) != 1 || invalidated[0] != "alpha" {
+		t.Fatalf("invalidated = %v, want the minted token removed", invalidated)
+	}
+	if _, err := os.Stat(tokens.TokenFile("alpha")); !os.IsNotExist(err) {
+		t.Fatalf("token file survived the failed issue: %v", err)
+	}
+}
+
+// TestTokenOpsSerialize: concurrent rotates of one name never interleave their
+// mint calls, so one operation cannot invalidate another's fresh token.
+func TestTokenOpsSerialize(t *testing.T) {
+	tokens, _, _ := newTestTokens(t)
+	ctx := context.Background()
+	if _, err := tokens.Issue(ctx, auth.Credential{ID: "agent-alpha", Class: "agent", Name: "alpha"}, "read-only", nil); err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	var current, peak, seq int32
+	var peakMu sync.Mutex
+	tokens.Mint = func(context.Context, string, string, []string) (string, error) {
+		n := atomic.AddInt32(&current, 1)
+		peakMu.Lock()
+		if n > peak {
+			peak = n
+		}
+		peakMu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		atomic.AddInt32(&current, -1)
+		return fmt.Sprintf("cw_%s_%d", strings.Repeat("b", 8), atomic.AddInt32(&seq, 1)), nil
+	}
+	tokens.Invalidate = func(context.Context, string) error { return nil }
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 5)
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := tokens.Rotate(ctx, "alpha"); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Rotate: %v", err)
+	}
+	if peak > 1 {
+		t.Fatalf("mint calls overlapped: peak concurrency = %d", peak)
 	}
 }
 

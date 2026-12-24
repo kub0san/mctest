@@ -14,6 +14,7 @@ import (
 	"mctest/internal/baseline"
 	"mctest/internal/daemon/auth"
 	"mctest/internal/instance"
+	"mctest/internal/provision"
 )
 
 // writeClassJar writes a minimal jar holding one class file with the given
@@ -233,23 +234,33 @@ func TestDeployReplacesSamePluginAtomically(t *testing.T) {
 	if jars := pluginJars(t, plugins); len(jars) != 1 {
 		t.Fatalf("plugins = %v, want exactly one jar (same plugin replaced, never duplicated)", jars)
 	}
+	// A verified deploy ends the rollback window: the .bak and its artifact
+	// ref are released.
 	bak := filepath.Join(plugins, pluginJars(t, plugins)[0]+".bak")
-	if _, err := os.Stat(bak); err != nil {
-		t.Fatalf("previous jar not kept as .bak: %v", err)
-	}
-	bakSHA, err := fileSHA256(bak)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bakSHA != sha1 {
-		t.Fatalf(".bak sha = %s, want the previous jar %s", bakSHA, sha1)
+	if _, err := os.Stat(bak); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf(".bak survived a verified deploy: %v", err)
 	}
 	var refs int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM artifact_refs WHERE sha256=? AND ref_type='plugin_bak'`, sha1).Scan(&refs); err != nil {
 		t.Fatal(err)
 	}
-	if refs != 1 {
-		t.Fatalf("artifact_refs rows for the .bak = %d, want 1", refs)
+	if refs != 0 {
+		t.Fatalf("artifact_refs rows for the .bak = %d, want 0", refs)
+	}
+	// With the ref released, GC can prune the superseded jar from the cache.
+	cache := filepath.Join(t.TempDir(), "cache")
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, sha1), []byte("cached previous jar"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pruned, err := (&baseline.ArtifactRefs{DB: db, CacheDir: cache}).GC(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pruned) != 1 || pruned[0] != sha1 {
+		t.Fatalf("GC pruned %v, want [%s] (the .bak ref still pins it)", pruned, sha1)
 	}
 }
 
@@ -352,6 +363,44 @@ func TestDeployBytecodeFloor(t *testing.T) {
 	p.RuntimeMajor = func(instance.Instance) (int, error) { return 25, nil }
 	if err := p.Deploy(adminCtx(), inst.ID, jar); err != nil {
 		t.Fatalf("Java 25 jar on a Java 25 runtime: %v", err)
+	}
+}
+
+// fakeJDK writes a JDK-like directory with a release file under root.
+func fakeJDK(t *testing.T, root, name, version string) {
+	t.Helper()
+	dir := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bin", "java.exe"), []byte("fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	release := "JAVA_VERSION=\"" + version + "\"\nIMPLEMENTOR=\"test\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "release"), []byte(release), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDeployBytecodeFloorUsesInstanceJavaNotHighestJDK: a Java 22 jar must be
+// rejected for a Java-21 instance even when a Java 25 JDK is installed. The
+// floor is the instance's Java, not the highest runtime Resolve would pick.
+func TestDeployBytecodeFloorUsesInstanceJavaNotHighestJDK(t *testing.T) {
+	p, _, inst, instDir := newDeployEnv(t)
+	p.RuntimeMajor = nil // exercise the production default
+	// The instance's server jar is Java 21 bytecode (class major 65).
+	writeClassJar(t, filepath.Join(instDir, "server", "server.jar"), 65, "")
+	jdkRoot := t.TempDir()
+	fakeJDK(t, jdkRoot, "jdk-21", "21.0.13.1")
+	fakeJDK(t, jdkRoot, "zulu25", "25.0.5.1")
+	p.Java = provision.NewJavaMgr([]string{jdkRoot}, "")
+
+	jar := filepath.Join(t.TempDir(), "myplugin-1.0.jar")
+	writeClassJar(t, jar, 66, "") // Java 22 bytecode
+	recordJar(t, p, jar)
+
+	if err := p.Deploy(adminCtx(), inst.ID, jar); auth.CodeOf(err) != "BYTECODE_INCOMPATIBLE" {
+		t.Fatalf("Java 22 jar on a Java 21 instance (Java 25 installed): code = %q, err = %v", auth.CodeOf(err), err)
 	}
 }
 

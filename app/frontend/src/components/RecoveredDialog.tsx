@@ -32,22 +32,25 @@ export function RecoveredDialog({ client, isAdmin, onConfirmed }: RecoveredDialo
   const [report, setReport] = useState<RecoveryReport | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const notified = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
+    setError("");
     client.recovery
       .get()
       .then((r) => {
         if (!cancelled) setReport(r);
       })
       .catch((err: unknown) => {
+        // A failed fetch keeps the gate closed; the operator retries instead.
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
       });
     return () => {
       cancelled = true;
     };
-  }, [client]);
+  }, [client, attempt]);
 
   const conflicts = report?.conflicts ?? [];
   const copy = report ? MODE_COPY[report.mode] : undefined;
@@ -139,6 +142,11 @@ export function RecoveredDialog({ client, isAdmin, onConfirmed }: RecoveredDialo
           </p>
         )}
         {error && <p role="alert">{error}</p>}
+        {!report && (
+          <button onClick={() => setAttempt((n) => n + 1)} disabled={busy}>
+            Retry status
+          </button>
+        )}
       </div>
     </div>
   );

@@ -3,6 +3,7 @@ package instance
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -143,6 +144,45 @@ func TestReserveCreateTxEnforcesDiskAndSlots(t *testing.T) {
 	}
 }
 
+// TestReserveCreateTxCountsDataRootFootprint: with a data root, cached jars and
+// other managed data count against the same budget as reservations, so a
+// create is refused once they fill it.
+func TestReserveCreateTxCountsDataRootFootprint(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	dataRoot := t.TempDir()
+	cache := filepath.Join(dataRoot, "cache")
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const cached = 2 << 20
+	if err := os.WriteFile(filepath.Join(cache, "paper.jar"), make([]byte, cached), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Room for one estimate, but not for the estimate plus the cached jar.
+	l := testLifecycle(t, s.DB(), LifecycleConfig{
+		RAMBudgetMB:            8192,
+		MaxConcurrentInstances: 8,
+		DiskBudgetBytes:        DiskEstimatePerInstanceBytes + (1 << 20),
+		PortPoolSize:           8,
+		DataRoot:               dataRoot,
+	})
+
+	tx, err := s.DB().BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	_, err = l.ReserveCreateTx(context.Background(), tx, CreateRequest{HeapMB: 1024, Autostart: false, Category: Temporary}, adminPrincipal())
+	if auth.CodeOf(err) != "QUOTA_EXCEEDED" {
+		t.Fatalf("reserve with a full cache = %v, want QUOTA_EXCEEDED", err)
+	}
+}
+
 func TestActiveCountIncludesGlobal(t *testing.T) {
 	db, _ := newTestDB(t)
 	l := testLifecycle(t, db, LifecycleConfig{MaxConcurrentInstances: 1})
@@ -201,6 +241,40 @@ func TestProductionCreateUsesImmediateTransaction(t *testing.T) {
 	other.SetMaxOpenConns(1)
 	if _, err := other.ExecContext(ctx, `INSERT INTO app_meta(key, value) VALUES ('race', 'loser')`); err == nil {
 		t.Fatal("production BeginTx did not take the write lock at BEGIN: the second writer got in")
+	}
+}
+
+// A stopped or failed instance holds no process, so it must not consume the
+// concurrency cap; a running one still does (#97).
+func TestCapCountsOnlyRunningInstances(t *testing.T) {
+	db, _ := newTestDB(t)
+	l := testLifecycle(t, db, LifecycleConfig{MaxConcurrentInstances: 1})
+	ctx := internalCtx()
+	req := CreateRequest{HeapMB: 1024, Autostart: false, Category: Temporary}
+
+	create := func() string {
+		t.Helper()
+		op, err := l.Create(ctx, req)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		return op.InstanceID
+	}
+	setState := func(id string, st State) {
+		t.Helper()
+		if _, err := db.Exec(`UPDATE instances SET state = ? WHERE id = ?`, string(st), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stopped := create()
+	setState(stopped, STOPPED)
+	failed := create() // a STOPPED instance must not block this
+	setState(failed, FAILED)
+	running := create() // nor a FAILED one (its reservation is still held)
+	setState(running, READY)
+	if _, err := l.Create(ctx, req); auth.CodeOf(err) != "QUOTA_EXCEEDED" {
+		t.Fatalf("create with a running instance = %v, want QUOTA_EXCEEDED", err)
 	}
 }
 

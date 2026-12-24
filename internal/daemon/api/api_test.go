@@ -18,6 +18,7 @@ import (
 
 	"mctest/internal/baseline"
 	"mctest/internal/daemon/auth"
+	"mctest/internal/daemon/hub"
 	"mctest/internal/daemon/sessions"
 	"mctest/internal/daemon/ws"
 	"mctest/internal/instance"
@@ -42,6 +43,7 @@ func newTestAPI(t *testing.T) (http.Handler, *auth.Authenticator, *sessions.Sess
 	mux := http.NewServeMux()
 	(&AuthAPI{Auth: a}).RegisterRoutes(mux)
 	(&SessionsAPI{Sessions: sm}).RegisterRoutes(mux)
+	(&HubAPI{Hub: hub.New(hub.DefaultPort)}).RegisterRoutes(mux)
 	h := auth.Middleware(a, 24817)(mux)
 
 	tok, err := os.ReadFile(filepath.Join(dir, "credentials", "ui.token"))
@@ -108,6 +110,41 @@ func TestAgentCredentialAndSessionFlow(t *testing.T) {
 	}
 }
 
+// TestSessionListScopedToCredential: GET /sessions is "agent: own" in the
+// route matrix - an agent sees only its credential's rows, admins see all.
+func TestSessionListScopedToCredential(t *testing.T) {
+	d := newAPIDaemon(t)
+	tokA := d.mintAgent(t, "la", false)
+	sessA := d.openSession(t, tokA)
+	tokB := d.mintAgent(t, "lb", false)
+	sessB := d.openSession(t, tokB)
+
+	list := func(token string) []sessions.Session {
+		t.Helper()
+		rr := d.request(t, http.MethodGet, "/api/v1/sessions", token, "", nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET /sessions: %d %s", rr.Code, rr.Body)
+		}
+		var out []sessions.Session
+		if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	if own := list(tokA); len(own) != 1 || own[0].ID != sessA {
+		t.Fatalf("agent A sessions = %+v, want only %s", own, sessA)
+	}
+	all := list(d.Admin)
+	seen := map[string]bool{}
+	for _, s := range all {
+		seen[s.ID] = true
+	}
+	if !seen[sessA] || !seen[sessB] {
+		t.Fatalf("admin sessions = %+v, want %s and %s", all, sessA, sessB)
+	}
+}
+
 // TestMCPRejectsAdminCredential: the MCP proxy path (POST /api/v1/sessions)
 // refuses an admin-class credential; only agent credentials may register a
 // session (#18).
@@ -165,6 +202,44 @@ func TestSessionHeaderOwnership(t *testing.T) {
 	}
 	if rr := d.request(t, http.MethodGet, "/api/v1/instances", tokA, sessA, nil); rr.Code != http.StatusUnauthorized {
 		t.Fatalf("closed session: %d, want 401", rr.Code)
+	}
+}
+
+// TestAgentRequiresSessionHeader: outside the session endpoints an agent must
+// present its session, so no instance can be created under an empty-session
+// owner; and a touch never revives an expired lease.
+func TestAgentRequiresSessionHeader(t *testing.T) {
+	d := newAPIDaemon(t)
+	tok := d.mintAgent(t, "hdr", false)
+	sess := d.openSession(t, tok)
+
+	if rr := d.request(t, http.MethodGet, "/api/v1/instances", tok, "", nil); rr.Code != http.StatusForbidden ||
+		!strings.Contains(rr.Body.String(), "FORBIDDEN_SCOPE") {
+		t.Fatalf("agent without session: %d %s, want 403 FORBIDDEN_SCOPE", rr.Code, rr.Body)
+	}
+	// The session endpoints stay reachable: they are scoped by path id and
+	// credential ownership.
+	if rr := d.request(t, http.MethodGet, "/api/v1/sessions", tok, "", nil); rr.Code != http.StatusOK {
+		t.Fatalf("agent GET /sessions without header: %d %s, want 200", rr.Code, rr.Body)
+	}
+	if rr := d.request(t, http.MethodGet, "/api/v1/instances", tok, sess, nil); rr.Code != http.StatusOK {
+		t.Fatalf("agent with session: %d %s, want 200", rr.Code, rr.Body)
+	}
+
+	// An expired lease is not renewed by touch (the sweeper may not have run).
+	expired := time.Now().Add(-time.Minute).UTC().Format("2006-01-02T15:04:05.000Z07:00")
+	if _, err := d.Store.DB().Exec(`UPDATE sessions SET lease_expires_at=? WHERE id=?`, expired, sess); err != nil {
+		t.Fatal(err)
+	}
+	if rr := d.request(t, http.MethodPost, "/api/v1/sessions/"+sess+"/touch", tok, "", nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("touch expired session: %d %s, want 401", rr.Code, rr.Body)
+	}
+	var lease string
+	if err := d.Store.DB().QueryRow(`SELECT lease_expires_at FROM sessions WHERE id=?`, sess).Scan(&lease); err != nil {
+		t.Fatal(err)
+	}
+	if lease != expired {
+		t.Fatalf("lease = %s after touch, want the expired %s unchanged", lease, expired)
 	}
 }
 
@@ -250,6 +325,7 @@ func newAPIDaemon(t *testing.T) *testDaemon {
 	})
 	d.Tickets = ws.NewTicketIssuer()
 	d.Tickets.Clock = clock
+	a.OnStreamCancel = d.Tickets.CancelStreams
 	d.Events = ws.NewEventBus(st.DB())
 	d.Events.Clock = clock
 	d.S = &Server{
@@ -529,7 +605,7 @@ func TestAdminOnlyRoutes(t *testing.T) {
 		body   any
 	}{
 		{http.MethodGet, "/api/v1/settings", nil},
-		{http.MethodPatch, "/api/v1/settings", map[string]any{"DaemonPort": 24817}},
+		{http.MethodPatch, "/api/v1/settings", map[string]any{"max_concurrent_instances": 4}},
 	} {
 		if rr := d.request(t, tc.method, tc.path, d.Admin, "", tc.body); rr.Code != http.StatusOK {
 			t.Fatalf("%s %s admin: %d %s", tc.method, tc.path, rr.Code, rr.Body)
@@ -543,6 +619,30 @@ func TestAdminOnlyRoutes(t *testing.T) {
 		if rr := d.request(t, tc.method, tc.path, "", "", tc.body); rr.Code != http.StatusUnauthorized {
 			t.Fatalf("%s %s missing: %d, want 401", tc.method, tc.path, rr.Code)
 		}
+	}
+}
+
+// TestHubEnsureAdminOnly: POST /hub/ensure is admin-only (§7 matrix); an
+// agent is denied with the standard error envelope before the hub is touched.
+func TestHubEnsureAdminOnly(t *testing.T) {
+	h, a, _, _ := newTestAPI(t)
+	agent, err := a.MintAgent("a", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := do(t, h, http.MethodPost, "/api/v1/hub/ensure", agent, nil)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("agent hub ensure = %d %s, want 403", rr.Code, rr.Body)
+	}
+	var env auth.Envelope
+	if err := json.Unmarshal(rr.Body.Bytes(), &env); err != nil {
+		t.Fatalf("error body is not the envelope: %q: %v", rr.Body, err)
+	}
+	if env.Code != "FORBIDDEN_SCOPE" {
+		t.Fatalf("envelope code = %q, want FORBIDDEN_SCOPE", env.Code)
+	}
+	if rr := do(t, h, http.MethodPost, "/api/v1/hub/ensure", "", nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous hub ensure = %d, want 401", rr.Code)
 	}
 }
 
@@ -633,8 +733,9 @@ func TestActivityOwnerFilterIsLiteral(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// No session header: the filter is the credential prefix alone.
-			rr := d.request(t, http.MethodGet, "/api/v1/activity", mine, "", nil)
+			// The session header is required of agents now; the credential
+			// name still feeds the filter and must stay literal.
+			rr := d.request(t, http.MethodGet, "/api/v1/activity", mine, sessMine, nil)
 			if rr.Code != http.StatusOK {
 				t.Fatalf("activity: %d %s", rr.Code, rr.Body)
 			}

@@ -87,6 +87,9 @@ func newCLIDaemon(t *testing.T) *cliDaemon {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Fake processes: never let a real host port (a leftover server on 25567)
+	// decide whether a start succeeds.
+	ports.SetBindCheckForTest(func(int) error { return nil })
 	lc := instance.NewLifecycle(st.DB(), ports, instance.LifecycleConfig{
 		MaxConcurrentInstances: 10,
 		RAMBudgetMB:            64 * 1024,
@@ -292,8 +295,42 @@ func TestCLIDAemonStop(t *testing.T) {
 	}
 }
 
-func TestCLIDAemonRun(t *testing.T) {
-	dir := t.TempDir()
+// --graceful-only is the desktop restart's stop: when the daemon cannot be
+// asked to shut down, it must fail without killing the process (whose Job
+// Objects would take running Minecraft servers with it).
+func TestCLIDAemonStopGracefulOnlyFailsClosed(t *testing.T) {
+	root := t.TempDir()
+	cmd := exec.Command("cmd", "/c", "ping -n 60 127.0.0.1 >nul")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	if err := writePIDFile(root, pid); err != nil {
+		t.Fatal(err)
+	}
+	// A dead endpoint makes the shutdown request fail deterministically.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := "http://127.0.0.1:" + strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	ln.Close()
+
+	var out, errOut bytes.Buffer
+	err = run([]string{"daemon", "stop", "--graceful-only", "--server", dead, "--data-root", root}, &out, &errOut)
+	if err == nil {
+		t.Fatal("graceful-only stop against an unreachable daemon: want an error")
+	}
+	if !processAlive(pid) {
+		t.Fatal("graceful-only stop killed the daemon")
+	}
+	if !strings.Contains(err.Error(), "gracefully") {
+		t.Errorf("error %q does not explain the failed graceful stop", err)
+	}
+}
+
+func TestCLIDAemonRun(t *testing.T) {	dir := t.TempDir()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

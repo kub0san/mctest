@@ -38,6 +38,9 @@ type Authenticator struct {
 	// OnRevoke, when set, runs after a credential is revoked: derived
 	// credentials (hub tokens) are invalidated together with it.
 	OnRevoke func(credentialID string) error
+	// OnStreamCancel, when set, terminates live WebSocket streams opened by a
+	// credential that is being revoked or rotated.
+	OnStreamCancel func(credentialID string)
 	// AgentTTL, when > 0, expires credentials minted by MintAgent after it
 	// (config agent_credential_ttl_days).
 	AgentTTL time.Duration
@@ -49,8 +52,9 @@ func HashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// NewAuthenticator prepares the token directory and, on first run, creates
-// the ui/cli admin credentials. Existing tokens are never overwritten.
+// NewAuthenticator prepares the token directory and reconciles the ui/cli
+// admin credentials with their token files, creating them on first run. The
+// token files are the source of truth; an existing token is never overwritten.
 func NewAuthenticator(db *sql.DB, tokenDir string) (*Authenticator, error) {
 	a := &Authenticator{db: db, tokenDir: tokenDir}
 	agentsDir := filepath.Join(tokenDir, "agents")
@@ -68,14 +72,47 @@ func NewAuthenticator(db *sql.DB, tokenDir string) (*Authenticator, error) {
 	if err := SetOwnerOnly(tokenDir); err != nil {
 		return nil, err
 	}
+	// Reconcile the admin credentials with their token files. The FILES are the
+	// source of truth: a mirror rebuild leaves them behind an empty DB, and a
+	// crash between Rotate's file write and row update must never lock the
+	// admin out. When both exist and disagree, the row is updated to the file.
 	for _, admin := range []struct{ id, name string }{{"ui", "desktop-ui"}, {"cli", "cli"}} {
 		file := filepath.Join(tokenDir, admin.id+".token")
-		if _, err := os.Stat(file); err == nil {
-			continue
+		b, ferr := os.ReadFile(file)
+		var rowHash string
+		rerr := a.db.QueryRow(`SELECT token_sha256 FROM credentials WHERE id = ?`, admin.id).Scan(&rowHash)
+		if rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
+			return nil, rerr
 		}
-		var rowExists bool
-		_ = a.db.QueryRow(`SELECT 1 FROM credentials WHERE id = ?`, admin.id).Scan(&rowExists)
-		if rowExists {
+		switch {
+		case ferr == nil:
+			token := strings.TrimSpace(string(b))
+			if token == "" {
+				return nil, errors.New("admin token file is empty: " + file)
+			}
+			switch {
+			case errors.Is(rerr, sql.ErrNoRows):
+				// Mirror rebuild: the file survived, the row did not.
+				if _, err := a.db.Exec(`INSERT INTO credentials(id, class, name, allow_build, token_sha256, expires_at)
+					VALUES (?,?,?,1,?,NULL)`, admin.id, "admin", admin.name, HashToken(token)); err != nil {
+					return nil, err
+				}
+			case rowHash != HashToken(token):
+				if _, err := a.db.Exec(`UPDATE credentials SET token_sha256 = ? WHERE id = ?`, HashToken(token), admin.id); err != nil {
+					return nil, err
+				}
+			}
+		case !os.IsNotExist(ferr):
+			return nil, ferr
+		case errors.Is(rerr, sql.ErrNoRows):
+			token, err := a.insertCredential(admin.id, "admin", admin.name, true, nil)
+			if err != nil {
+				return nil, err
+			}
+			if err := writeTokenFile(file, token); err != nil {
+				return nil, err
+			}
+		default:
 			// Row without a token file (crash between INSERT and write): rotate
 			// the token so the daemon can start instead of dying on a conflict.
 			token, err := randomToken()
@@ -85,26 +122,20 @@ func NewAuthenticator(db *sql.DB, tokenDir string) (*Authenticator, error) {
 			if _, err := a.db.Exec(`UPDATE credentials SET token_sha256 = ? WHERE id = ?`, HashToken(token), admin.id); err != nil {
 				return nil, err
 			}
-			if err := os.WriteFile(file, []byte(token+"\n"), 0o600); err != nil {
+			if err := writeTokenFile(file, token); err != nil {
 				return nil, err
 			}
-			if err := SetOwnerOnly(file); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		token, err := a.insertCredential(admin.id, "admin", admin.name, true, nil)
-		if err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(file, []byte(token+"\n"), 0o600); err != nil {
-			return nil, err
-		}
-		if err := SetOwnerOnly(file); err != nil {
-			return nil, err
 		}
 	}
 	return a, nil
+}
+
+// writeTokenFile persists a token and restricts it to the current user.
+func writeTokenFile(file, token string) error {
+	if err := os.WriteFile(file, []byte(token+"\n"), 0o600); err != nil {
+		return err
+	}
+	return SetOwnerOnly(file)
 }
 
 // BootstrapAdmin re-creates an admin credential row from an existing token
@@ -299,28 +330,35 @@ func (a *Authenticator) Rotate(id string) (string, error) {
 	if err := a.closeSessions(id); err != nil {
 		return "", err
 	}
-	res, err := a.db.Exec(`UPDATE credentials SET token_sha256 = ? WHERE id = ?`, HashToken(token), id)
-	if err != nil {
-		return "", err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return "", Coded("NOT_FOUND", "credential %s", id)
-	}
 	var class, name string
 	if err := a.db.QueryRow(`SELECT class, name FROM credentials WHERE id = ?`, id).Scan(&class, &name); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", Coded("NOT_FOUND", "credential %s", id)
+		}
 		return "", err
 	}
 	file := filepath.Join(a.tokenDir, id+".token")
 	if class == "agent" {
 		file = filepath.Join(a.tokenDir, "agents", name+".token")
 	}
+	// Write the file before the row: startup treats the file as the source of
+	// truth, so a crash between the two writes converges on the NEW token
+	// instead of reverting the row and silently undoing the rotation.
 	if err := os.WriteFile(file, []byte(token+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	if _, err := a.db.Exec(`UPDATE credentials SET token_sha256 = ? WHERE id = ?`, HashToken(token), id); err != nil {
 		return "", err
 	}
 	return token, nil
 }
 
 func (a *Authenticator) closeSessions(credentialID string) error {
+	// End live streams too: a closed session or a revoked/rotated credential
+	// must not keep receiving console output and events.
+	if a.OnStreamCancel != nil {
+		a.OnStreamCancel(credentialID)
+	}
 	_, err := a.db.Exec(`UPDATE sessions SET closed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 		WHERE credential_id = ? AND closed_at IS NULL`, credentialID)
 	return err

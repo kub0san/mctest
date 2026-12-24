@@ -86,6 +86,14 @@ type Lifecycle struct {
 
 	mu    sync.Mutex // serializes state-driving calls inside this daemon
 	procs map[string]Process
+	// stopping marks instances whose blocking process stop is running outside
+	// mu. While it is set the stop owns the process handle and Destroy must not
+	// drive the same handle (it applies the destroy intent when the stop ends).
+	stopping map[string]bool
+	// resetting marks instances whose world reset is running outside mu. While
+	// it is set Start, Restart and Destroy refuse the instance: the reset is
+	// deleting its world and must stay the only owner of that tree.
+	resetting map[string]bool
 }
 
 // NewLifecycle builds a lifecycle over the store, the port manager and cfg.
@@ -105,7 +113,8 @@ func NewLifecycle(db *sql.DB, ports *PortManager, cfg LifecycleConfig) *Lifecycl
 	if cfg.TempTTLHours == 0 {
 		cfg.TempTTLHours = 8
 	}
-	return &Lifecycle{db: db, ports: ports, cfg: cfg, procs: map[string]Process{}}
+	return &Lifecycle{db: db, ports: ports, cfg: cfg, procs: map[string]Process{},
+		stopping: map[string]bool{}, resetting: map[string]bool{}}
 }
 
 // SetStartGate installs the pre-start gate (startup recovery). It must be set
@@ -255,14 +264,9 @@ func isUniqueViolation(err error) bool {
 		strings.Contains(err.Error(), "constraint failed: UNIQUE"))
 }
 
-// setState writes the state only when the row is in the expected state. A
-// stale writer (a provisioning goroutine racing destroy) must never resurrect
-// a DELETED row or overwrite another transition.
-func setState(ctx context.Context, q queryer, id string, st State) error {
-	_, err := q.ExecContext(ctx, `UPDATE instances SET state = ?, updated_at = ? WHERE id = ?`, string(st), nowTS(), id)
-	return err
-}
-
+// setStateFrom is the ONLY state writer: a compare-and-swap that never moves a
+// row that already left "from". A stale writer (a provisioning goroutine racing
+// destroy) must never resurrect a DELETED row or overwrite another transition.
 func setStateFrom(ctx context.Context, q queryer, id string, from, st State) error {
 	res, err := q.ExecContext(ctx,
 		`UPDATE instances SET state = ?, updated_at = ? WHERE id = ? AND state = ?`,
@@ -474,7 +478,7 @@ func (l *Lifecycle) Create(ctx context.Context, req CreateRequest) (Operation, e
 	if err := tx.Commit(); err != nil {
 		return Operation{}, err
 	}
-	l.writeMirror(ctx, res.InstanceID)
+	l.writeMirrorLocked(ctx, res.InstanceID)
 	return loadOperation(ctx, l.db, res.OperationID)
 }
 
@@ -490,7 +494,7 @@ func (l *Lifecycle) Start(ctx context.Context, instanceID string) (Operation, er
 		return Operation{}, err
 	}
 	op, err := l.startLocked(ctx, inst, "start")
-	l.writeMirror(ctx, instanceID)
+	l.writeMirrorLocked(ctx, instanceID)
 	return op, err
 }
 
@@ -525,16 +529,14 @@ func (l *Lifecycle) Stop(ctx context.Context, instanceID string) (Operation, err
 		l.mu.Unlock()
 		return Operation{}, err
 	}
+	// Claim the instance before releasing the lock: the stop below runs outside
+	// mu, and Destroy must see that this stop owns the process handle.
+	l.stopping[inst.ID] = true
 	l.mu.Unlock()
 
-	if err := l.stopProcessLocked(ctx, inst, op); err != nil {
-		l.mu.Lock()
-		l.writeMirror(ctx, instanceID)
-		l.mu.Unlock()
-		return l.loadOp(ctx, op.ID)
-	}
+	_ = l.stopProcessLocked(ctx, inst, op)
 	l.mu.Lock()
-	l.writeMirror(ctx, instanceID)
+	l.writeMirrorLocked(ctx, instanceID)
 	l.mu.Unlock()
 	return l.loadOp(ctx, op.ID)
 }
@@ -586,21 +588,24 @@ func (l *Lifecycle) Shutdown(ctx context.Context) error {
 // temporary instance's world files survive a restart.
 func (l *Lifecycle) Restart(ctx context.Context, instanceID string) (Operation, error) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	inst, _, err := l.authorizeInstance(ctx, instanceID)
 	if err != nil {
+		l.mu.Unlock()
 		return Operation{}, err
 	}
 	switch inst.State {
 	case READY, STARTING, STOPPED:
 	default:
+		l.mu.Unlock()
 		return Operation{}, auth.Coded("INVALID_STATE", "cannot restart instance in state %s", inst.State)
 	}
 	if err := l.checkStartGate(instanceID); err != nil {
+		l.mu.Unlock()
 		return Operation{}, err
 	}
 	op, err := l.beginOperation(ctx, inst.ID, "restart", "none")
 	if err != nil {
+		l.mu.Unlock()
 		return Operation{}, err
 	}
 
@@ -610,27 +615,41 @@ func (l *Lifecycle) Restart(ctx context.Context, instanceID string) (Operation, 
 			l.mu.Unlock()
 			return Operation{}, err
 		}
-		if err := setState(ctx, l.db, inst.ID, to); err != nil {
+		if err := setStateFrom(ctx, l.db, inst.ID, inst.State, to); err != nil {
 			l.mu.Unlock()
 			return Operation{}, err
 		}
+		l.stopping[inst.ID] = true
 		l.mu.Unlock()
-		if err := l.stopProcessLocked(ctx, inst, op); err != nil {
+		if stopErr := l.stopProcessLocked(ctx, inst, op); stopErr != nil {
 			l.mu.Lock()
-			return l.loadOp(ctx, op.ID)
+			out, lerr := l.loadOp(ctx, op.ID)
+			l.mu.Unlock()
+			return out, lerr
 		}
-		// stopProcessLocked transitioned STOPPING->STOPPED in the DB; mirror it
-		// on the local inst so startForOperation accepts it.
-		inst.State = STOPPED
 		l.mu.Lock()
+		// The stop may have applied a concurrent destroy intent and deleted the
+		// instance: never start from a stale STOPPED assumption.
+		inst, err = loadInstance(ctx, l.db, inst.ID)
+		if err != nil {
+			l.mu.Unlock()
+			return Operation{}, err
+		}
+		if inst.State != STOPPED {
+			out, lerr := l.loadOp(ctx, op.ID)
+			l.mu.Unlock()
+			return out, lerr
+		}
+	}
+	if err := l.clearTrackedProcessLocked(ctx, inst.ID); err != nil {
+		l.mu.Unlock()
+		return Operation{}, err
 	}
 
 	started, err := l.startForOperation(ctx, inst, op)
-	l.writeMirror(ctx, instanceID)
-	if err != nil {
-		return started, err
-	}
-	return started, nil
+	l.writeMirrorLocked(ctx, instanceID)
+	l.mu.Unlock()
+	return started, err
 }
 
 // Destroy requests destruction. A running instance is stopped first; the
@@ -642,6 +661,9 @@ func (l *Lifecycle) Destroy(ctx context.Context, instanceID string) (Operation, 
 	defer l.mu.Unlock()
 	inst, _, err := l.authorizeInstance(ctx, instanceID)
 	if err != nil {
+		return Operation{}, err
+	}
+	if err := l.checkNotResettingLocked(inst.ID); err != nil {
 		return Operation{}, err
 	}
 	if inst.State == DELETED {
@@ -659,7 +681,7 @@ func (l *Lifecycle) Destroy(ctx context.Context, instanceID string) (Operation, 
 		return Operation{}, err
 	}
 	op, err = l.driveDestroyLocked(ctx, inst, op)
-	l.writeMirror(ctx, instanceID)
+	l.writeMirrorLocked(ctx, instanceID)
 	return op, err
 }
 
@@ -669,6 +691,9 @@ func (l *Lifecycle) ResumeDestroy(ctx context.Context, instanceID string) (Opera
 	defer l.mu.Unlock()
 	inst, _, err := l.authorizeInstance(ctx, instanceID)
 	if err != nil {
+		return Operation{}, err
+	}
+	if err := l.checkNotResettingLocked(inst.ID); err != nil {
 		return Operation{}, err
 	}
 	if inst.State == DELETED {
@@ -683,7 +708,7 @@ func (l *Lifecycle) ResumeDestroy(ctx context.Context, instanceID string) (Opera
 		return Operation{}, err
 	}
 	op, err = l.driveDestroyLocked(ctx, inst, op)
-	l.writeMirror(ctx, instanceID)
+	l.writeMirrorLocked(ctx, instanceID)
 	return op, err
 }
 
@@ -716,6 +741,39 @@ func (l *Lifecycle) Poll(ctx context.Context, opID string) (Operation, error) {
 	if inst.Owner != ownerOf(p) {
 		return Operation{}, forbiddenOwner()
 	}
+	return op, nil
+}
+
+// RunDetached persists an operation for instanceID and runs fn in the
+// background. fn's context keeps the caller's values (the principal) but not
+// its cancellation or deadline, so a client timeout or disconnect never kills
+// the work; the operation row records the outcome for Poll. The instance is
+// authorized before the operation is created, and the one-mutating-operation
+// index keeps a lifecycle action from running beside it.
+func (l *Lifecycle) RunDetached(ctx context.Context, instanceID, kind string, fn func(context.Context) error) (Operation, error) {
+	l.mu.Lock()
+	inst, _, err := l.authorizeInstance(ctx, instanceID)
+	if err != nil {
+		l.mu.Unlock()
+		return Operation{}, err
+	}
+	op, err := l.beginOperation(ctx, inst.ID, kind, "none")
+	l.mu.Unlock()
+	if err != nil {
+		return Operation{}, err
+	}
+	bg := context.WithoutCancel(ctx)
+	go func() {
+		if err := fn(bg); err != nil {
+			code := auth.CodeOf(err)
+			if code == "" {
+				code = "INTERNAL"
+			}
+			_ = setOpState(bg, l.db, op.ID, OpFailed, opError(code, err))
+			return
+		}
+		_ = setOpState(bg, l.db, op.ID, OpSucceeded, nil)
+	}()
 	return op, nil
 }
 
@@ -850,6 +908,12 @@ func (l *Lifecycle) latestDestroyOp(ctx context.Context, instanceID string) (Ope
 
 // driveDestroyLocked moves an instance toward DELETED according to its state.
 func (l *Lifecycle) driveDestroyLocked(ctx context.Context, inst Instance, op Operation) (Operation, error) {
+	if l.stopping[inst.ID] {
+		// A stop is running outside mu and owns the process handle. Applying the
+		// persisted destroy intent is that stop's job when it finishes; driving
+		// the handle here would run a second stop/close on it.
+		return op, nil
+	}
 	switch inst.State {
 	case READY, STARTING, STOPPING:
 		if err := l.stopForDestroyLocked(ctx, inst, op); err != nil {
@@ -896,7 +960,7 @@ func (l *Lifecycle) stopForDestroyLocked(ctx context.Context, inst Instance, op 
 	if err != nil {
 		return err
 	}
-	return setState(ctx, l.db, inst.ID, to)
+	return setStateFrom(ctx, l.db, inst.ID, STOPPING, to)
 }
 
 // failStop records a failed stop: the instance is FAILED with diagnostics and
@@ -915,67 +979,65 @@ func (l *Lifecycle) failStop(ctx context.Context, instanceID string, op Operatio
 // is released for the blocking process stop so other operations are not
 // stalled behind StopGraceful (#2). Callers must NOT hold l.mu.
 func (l *Lifecycle) stopProcessLocked(ctx context.Context, inst Instance, op Operation) error {
-	// Snapshot the tracked process under the lock, then release it for the
-	// blocking stop. l.procs is only touched under the lock.
+	// Take the handle out of the table under the lock, then release it for the
+	// blocking stop: this stop is now the handle's only owner, so Destroy (or a
+	// watcher) can never drive or close the same Win32 handle concurrently.
 	l.mu.Lock()
 	p, ok := l.procs[inst.ID]
+	if ok {
+		delete(l.procs, inst.ID)
+	}
+	l.stopping[inst.ID] = true
 	l.mu.Unlock()
 
 	if !ok {
 		// No tracked process: nothing to stop, treat as already stopped.
 		l.mu.Lock()
-		to, err := Next(STOPPING, EvExited)
-		if err != nil {
-			l.mu.Unlock()
+		defer l.mu.Unlock()
+		delete(l.stopping, inst.ID)
+		if err := l.transitionLocked(ctx, inst.ID, STOPPING, EvExited); err != nil {
 			return err
 		}
-		if err := setState(ctx, l.db, inst.ID, to); err != nil {
-			l.mu.Unlock()
-			return err
-		}
-		if inst.TerminalIntent == "destroy" {
-			if err := l.transitionLocked(ctx, inst.ID, STOPPED, EvDestroyIntent); err != nil {
-				l.mu.Unlock()
-				return err
-			}
-			_, err := l.cleanupLocked(ctx, inst.ID, op)
-			l.mu.Unlock()
-			return err
-		}
-		l.mu.Unlock()
-		return setOpState(ctx, l.db, op.ID, OpSucceeded, nil)
+		return l.finishStopLocked(ctx, inst.ID, op)
 	}
 
 	// Blocking stop without holding l.mu.
 	if err := l.cfg.StopProcess(ctx, p, l.cfg.StopTimeout); err != nil {
 		l.mu.Lock()
-		err2 := l.failStop(ctx, inst.ID, op, err)
-		l.mu.Unlock()
-		return err2
+		defer l.mu.Unlock()
+		delete(l.stopping, inst.ID)
+		if _, exists := l.procs[inst.ID]; !exists {
+			l.procs[inst.ID] = p // keep the handle: a retry can still stop it
+		}
+		return l.failStop(ctx, inst.ID, op, err)
 	}
 
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.stopping, inst.ID)
 	p.Close()
-	delete(l.procs, inst.ID)
-	to, err := Next(STOPPING, EvExited)
+	if err := l.transitionLocked(ctx, inst.ID, STOPPING, EvExited); err != nil {
+		return err
+	}
+	return l.finishStopLocked(ctx, inst.ID, op)
+}
+
+// finishStopLocked completes a stop that already transitioned STOPPING->
+// STOPPED: if a destroy intent was persisted meanwhile, it applies it and runs
+// the cleanup, otherwise the operation succeeds. It must be called with l.mu
+// held.
+func (l *Lifecycle) finishStopLocked(ctx context.Context, instanceID string, op Operation) error {
+	inst, err := loadInstance(ctx, l.db, instanceID)
 	if err != nil {
-		l.mu.Unlock()
 		return err
 	}
-	if err := setState(ctx, l.db, inst.ID, to); err != nil {
-		l.mu.Unlock()
-		return err
-	}
-	if inst.TerminalIntent == "destroy" {
-		if err := l.transitionLocked(ctx, inst.ID, STOPPED, EvDestroyIntent); err != nil {
-			l.mu.Unlock()
+	if inst.State == STOPPED && inst.TerminalIntent == "destroy" {
+		if err := l.transitionLocked(ctx, instanceID, STOPPED, EvDestroyIntent); err != nil {
 			return err
 		}
-		_, err := l.cleanupLocked(ctx, inst.ID, op)
-		l.mu.Unlock()
+		_, err := l.cleanupLocked(ctx, instanceID, op)
 		return err
 	}
-	l.mu.Unlock()
 	return setOpState(ctx, l.db, op.ID, OpSucceeded, nil)
 }
 
@@ -1025,7 +1087,7 @@ func (l *Lifecycle) transitionLocked(ctx context.Context, instanceID string, fro
 	if err != nil {
 		return err
 	}
-	return setState(ctx, l.db, instanceID, to)
+	return setStateFrom(ctx, l.db, instanceID, from, to)
 }
 
 // cleanupLocked releases ports and the reservation, deletes the instance
@@ -1044,7 +1106,7 @@ func (l *Lifecycle) cleanupLocked(ctx context.Context, instanceID string, op Ope
 		if err != nil {
 			return Operation{}, err
 		}
-		if err := setState(ctx, l.db, instanceID, to); err != nil {
+		if err := setStateFrom(ctx, l.db, instanceID, inst.State, to); err != nil {
 			return Operation{}, err
 		}
 	}
@@ -1072,7 +1134,7 @@ func (l *Lifecycle) cleanupLocked(ctx context.Context, instanceID string, op Ope
 			return l.failCleanup(ctx, instanceID, op, err)
 		}
 	}
-	if err := setState(ctx, tx, instanceID, DELETED); err != nil {
+	if err := setStateFrom(ctx, tx, instanceID, CLEANUP, DELETED); err != nil {
 		return Operation{}, err
 	}
 	if err := setOpState(ctx, tx, op.ID, OpSucceeded, nil); err != nil {
@@ -1089,7 +1151,7 @@ func (l *Lifecycle) failCleanup(ctx context.Context, instanceID string, op Opera
 	if err != nil {
 		return Operation{}, err
 	}
-	if err := setState(ctx, l.db, instanceID, to); err != nil {
+	if err := setStateFrom(ctx, l.db, instanceID, CLEANUP, to); err != nil {
 		return Operation{}, err
 	}
 	oe := opError("CLEANUP_FAILED", cause)
@@ -1099,11 +1161,43 @@ func (l *Lifecycle) failCleanup(ctx context.Context, instanceID string, op Opera
 	return l.loadOp(ctx, op.ID)
 }
 
+// checkNotResettingLocked refuses lifecycle operations on an instance whose
+// world reset is running outside mu. Callers must hold l.mu.
+func (l *Lifecycle) checkNotResettingLocked(instanceID string) error {
+	if l.resetting[instanceID] {
+		return auth.Coded("INVALID_STATE", "instance %s is resetting; retry when it finishes", instanceID)
+	}
+	return nil
+}
+
+// clearTrackedProcessLocked makes sure no earlier process handle survives into
+// a start. A tracked handle means the previous process may still be alive (a
+// failed stop leaves FAILED plus the handle), so its stop is retried before a
+// second JVM is launched; overwriting the handle would leak the old tree's Job
+// object. Callers must hold l.mu.
+func (l *Lifecycle) clearTrackedProcessLocked(ctx context.Context, instanceID string) error {
+	if err := l.checkNotResettingLocked(instanceID); err != nil {
+		return err
+	}
+	if l.stopping[instanceID] {
+		return auth.Coded("INVALID_STATE", "instance %s is stopping; retry when it finishes", instanceID)
+	}
+	if _, ok := l.procs[instanceID]; ok {
+		if err := l.stopTrackedProcess(ctx, instanceID); err != nil {
+			return auth.Coded("STOP_FAILED", "cannot start %s: previous process is still running: %v", instanceID, err)
+		}
+	}
+	return nil
+}
+
 func (l *Lifecycle) startLocked(ctx context.Context, inst Instance, kind string) (Operation, error) {
 	switch inst.State {
 	case STOPPED, FAILED:
 	default:
 		return Operation{}, auth.Coded("INVALID_STATE", "cannot start instance in state %s", inst.State)
+	}
+	if err := l.clearTrackedProcessLocked(ctx, inst.ID); err != nil {
+		return Operation{}, err
 	}
 	op, err := l.beginOperation(ctx, inst.ID, kind, "none")
 	if err != nil {
@@ -1140,7 +1234,7 @@ func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Ope
 	if err != nil {
 		return Operation{}, err
 	}
-	if err := setState(ctx, tx, inst.ID, to); err != nil {
+	if err := setStateFrom(ctx, tx, inst.ID, inst.State, to); err != nil {
 		return Operation{}, err
 	}
 	// Starting is activity: the idle clock begins at the launch attempt.
@@ -1151,7 +1245,7 @@ func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Ope
 		return Operation{}, err
 	}
 
-	if err := l.ports.OccupyStart(ctx, inst.ID); err != nil {
+	if err := l.ports.OccupyStart(ctx, l.db, inst.ID); err != nil {
 		return l.failStarting(ctx, inst.ID, op, auth.Coded("PORT_UNAVAILABLE", "%v", err), startedAt)
 	}
 	if l.cfg.StartProcess == nil {
@@ -1164,6 +1258,9 @@ func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Ope
 		return l.failStarting(ctx, inst.ID, op, err, startedAt)
 	}
 	l.procs[inst.ID] = proc
+	if out, ok := proc.(processOutput); ok {
+		drainProcess(out, consoleLogPathFor(inst))
+	}
 
 	// P1.5 has no readiness probe; a successful launch is treated as READY.
 	if err := l.transitionLocked(ctx, inst.ID, STARTING, EvReadinessOK); err != nil {
@@ -1196,6 +1293,13 @@ func (l *Lifecycle) watchProcessStart(instanceID string, proc Process, op Operat
 	ctx := context.Background()
 	inst, err := loadInstance(ctx, l.db, instanceID)
 	if err != nil {
+		return
+	}
+	switch inst.State {
+	case STARTING, READY:
+	default:
+		// STOPPING is left to the stop path, which owns the handle: reaping it
+		// here would turn a failed stop into a false success.
 		return
 	}
 	delete(l.procs, instanceID)

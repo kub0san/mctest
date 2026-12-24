@@ -4,6 +4,8 @@
 import { useEffect, useState } from "react";
 import type { Client } from "../../api/client";
 import type { PluginStatus } from "../../api/types";
+import { Panel } from "../../components/ui/Panel";
+import { Table, TBody, TD, TH, THead, TR } from "../../components/ui/Table";
 import { StateView } from "../../ui/StateView";
 import { classifyError, fromData, loading, type ViewState } from "../../ui/state";
 
@@ -32,38 +34,37 @@ export function Plugins({ client, instanceId }: PluginsProps) {
   }, [client, instanceId]);
 
   return (
-    <section>
-      <h2>Plugins</h2>
+    <Panel title="Plugins">
       <StateView state={state} label="plugins">
         {(rows) => (
-          <table>
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>Configured</th>
-                <th>Enabled</th>
-                <th>Readiness evidence</th>
-              </tr>
-            </thead>
-            <tbody>
+          <Table>
+            <THead>
+              <TR>
+                <TH>Name</TH>
+                <TH>Configured</TH>
+                <TH>Enabled</TH>
+                <TH>Readiness evidence</TH>
+              </TR>
+            </THead>
+            <TBody>
               {rows.map((plugin) => (
-                <tr key={plugin.name} data-testid={`plugin-${plugin.name}`}>
-                  <td>{plugin.name}</td>
-                  <td data-testid={`configured-${plugin.name}`}>
+                <TR key={plugin.name} data-testid={`plugin-${plugin.name}`}>
+                  <TD>{plugin.name}</TD>
+                  <TD data-testid={`configured-${plugin.name}`}>
                     {plugin.configured ? "configured" : "not configured"}
-                  </td>
-                  <td data-testid={`enabled-${plugin.name}`}>
+                  </TD>
+                  <TD data-testid={`enabled-${plugin.name}`}>
                     {plugin.enabled ? "enabled" : "disabled"}
-                  </td>
-                  <td data-testid={`evidence-${plugin.name}`}>
+                  </TD>
+                  <TD data-testid={`evidence-${plugin.name}`}>
                     {plugin.detail || "no readiness evidence"}
-                  </td>
-                </tr>
+                  </TD>
+                </TR>
               ))}
-            </tbody>
-          </table>
+            </TBody>
+          </Table>
         )}
       </StateView>
-    </section>
+    </Panel>
   );
 }

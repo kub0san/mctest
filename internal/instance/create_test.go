@@ -417,6 +417,36 @@ func TestDrainProcessDoesNotBlock(t *testing.T) {
 	errW.Close()
 }
 
+// TestDrainProcessCreatesLogDir: the mctest console log lives under logs\,
+// which may not exist yet on a restart of an old instance (#148).
+func TestDrainProcessCreatesLogDir(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "logs", "mctest-console.log")
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		outW.Close()
+		t.Fatal(err)
+	}
+	go func() {
+		fmt.Fprintln(outW, "nested line")
+		_ = outW.Close()
+		_ = errW.Close()
+	}()
+	drainProcess(&drainProc{out: outR, err: errR}, logPath)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, rerr := os.ReadFile(logPath); rerr == nil && strings.Contains(string(b), "nested line") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	b, _ := os.ReadFile(logPath)
+	t.Fatalf("log = %q, want the drained line in the created logs dir", b)
+}
+
 func TestCreatePaperLayout(t *testing.T) {
 	env := newProvisionEnv(t, nil)
 	op, err := env.prov.Create(internalCtx(), CreateRequest{
@@ -513,6 +543,73 @@ func TestCreateUsesReservationAndAutostartFalse(t *testing.T) {
 	}
 }
 
+// downloadMissingJar returns a server jar path that does not exist, so
+// provisioning fails after the instance layout has been created.
+type downloadMissingJar struct{ SoftwareSource }
+
+func (downloadMissingJar) Download(context.Context, provision.Build) (string, error) {
+	return filepath.Join(os.TempDir(), "mctest-no-such-server.jar"), nil
+}
+
+// TestFailedProvisionRecordsDirForCleanup: a provisioning failure after the
+// layout was created must leave the dir on the row, or Destroy can never
+// remove the orphaned tree (#164).
+func TestFailedProvisionRecordsDirForCleanup(t *testing.T) {
+	env := newProvisionEnv(t, nil)
+	env.prov.cfg.Providers["paper"] = downloadMissingJar{env.prov.cfg.Providers["paper"]}
+	ctx := internalCtx()
+	req := CreateRequest{Software: "paper", Version: "26.3", HeapMB: 1024, Autostart: false, Category: Temporary}
+	op, err := env.lc.Create(ctx, req)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	failed, err := env.prov.provisionStopped(ctx, op, req)
+	if err != nil {
+		t.Fatalf("provision: %v", err)
+	}
+	if failed.State != OpFailed {
+		t.Fatalf("operation state = %s, want failed", failed.State)
+	}
+	inst := env.instance(t, failed.InstanceID)
+	if inst.Dir == "" {
+		t.Fatal("failed provisioning recorded no dir: destroy can never remove the created tree")
+	}
+	if _, err := env.lc.Destroy(ctx, inst.ID); err != nil {
+		t.Fatalf("destroy after failed provisioning: %v", err)
+	}
+	if _, err := os.Stat(inst.Dir); !os.IsNotExist(err) {
+		t.Fatalf("destroy left the provisioned tree behind: %v", err)
+	}
+}
+
+// TestCreateStoppedProvisionFailureMarksFailed: a reservation-only create
+// whose file provisioning fails must not stay STOPPED. STOPPED looks
+// startable, but the failed operation released the slot and reservation, so
+// the row must be FAILED instead (#163).
+func TestCreateStoppedProvisionFailureMarksFailed(t *testing.T) {
+	env := newProvisionEnv(t, nil)
+	env.prov.cfg.Eula = func() (eula.Status, error) { return eula.Status{}, nil }
+	op, err := env.prov.Create(internalCtx(), CreateRequest{
+		Software: "paper", Version: "26.3", HeapMB: 1024, Autostart: false, Category: Temporary,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if op.State != OpFailed {
+		t.Fatalf("operation state = %s, want failed", op.State)
+	}
+	if op.Error == nil || op.Error.Code != "EULA_NOT_ACCEPTED" {
+		t.Fatalf("operation error = %+v, want EULA_NOT_ACCEPTED", op.Error)
+	}
+	inst := env.instance(t, op.InstanceID)
+	if inst.State != FAILED {
+		t.Fatalf("instance state = %s, want FAILED: a failed provisioning must not look startable", inst.State)
+	}
+	if n := countRows(t, env.db, `SELECT COUNT(*) FROM reservations WHERE instance_id = ? AND released_at IS NULL`, inst.ID); n != 0 {
+		t.Fatalf("held reservations after failed provisioning = %d, want 0", n)
+	}
+}
+
 func TestCreateFailureKillsProcessAndReleasesSlot(t *testing.T) {
 	env := newProvisionEnv(t, nil)
 	ctx := internalCtx()
@@ -558,6 +655,37 @@ func TestCreateFailureKillsProcessAndReleasesSlot(t *testing.T) {
 	}
 	if n := countRows(t, env.db, `SELECT COUNT(*) FROM reservations WHERE instance_id = ? AND released_at IS NULL`, inst.ID); n != 0 {
 		t.Fatalf("held reservations after failed create = %d, want 0", n)
+	}
+}
+
+// create.go used to call GenerateOpsJSON(p.cfg.Ops, nil), which ignored the
+// profile and always wrote []; a create must write the configured identities (#96).
+func TestCreateGeneratesOpsFromProfile(t *testing.T) {
+	env := newProvisionEnv(t, nil)
+	env.prov.cfg.Ops = []string{"qcart"}
+	ctx := internalCtx()
+
+	op, err := env.prov.Create(ctx, CreateRequest{
+		Software: "paper", Version: "26.3", HeapMB: 1024, Autostart: false, Category: Temporary,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	inst := env.instance(t, op.InstanceID)
+	raw, err := os.ReadFile(filepath.Join(inst.WorkingDir(env.dataRoot), "ops.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []struct {
+		UUID  string `json:"uuid"`
+		Name  string `json:"name"`
+		Level int    `json:"level"`
+	}
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		t.Fatalf("ops.json = %q: %v", raw, err)
+	}
+	if len(entries) != 1 || entries[0].Name != "qcart" || entries[0].UUID == "" || entries[0].Level != 4 {
+		t.Fatalf("ops.json = %s, want one qcart entry with a UUID and level 4", raw)
 	}
 }
 

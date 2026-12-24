@@ -3,8 +3,13 @@
 // destructive control: navigation is the whole surface.
 
 import { useEffect, useState } from "react";
+import { FolderOpen } from "lucide-react";
 import type { Client } from "../../api/client";
 import type { FileContent, FileEntry, FileList } from "../../api/types";
+import { Button } from "../../components/ui/Button";
+import { EmptyState } from "../../components/ui/EmptyState";
+import { Panel } from "../../components/ui/Panel";
+import { Table, TBody, TD, TH, THead, TR } from "../../components/ui/Table";
 import { StateView } from "../../ui/StateView";
 import { classifyError, fromData, loading, type ViewState } from "../../ui/state";
 
@@ -58,41 +63,72 @@ export function Files({ client, instanceId }: FilesProps) {
   };
 
   return (
-    <section>
-      <h2>Files</h2>
-      <p>
-        <button onClick={() => setPath(parentPath(path))} disabled={!path}>
-          Up
-        </button>{" "}
-        <span data-testid="files-path">{path || "."}</span>{" "}
-        <span role="note">read-only</span>
-      </p>
-      <StateView state={listState} label="files">
-        {(list) =>
-          list.entries.length === 0 ? (
-            <p role="status">Empty directory.</p>
-          ) : (
-            <ul>
-              {list.entries.map((entry) => (
-                <li key={entry.name}>
-                  <button data-testid={`file-entry-${entry.name}`} onClick={() => open(entry)}>
-                    {entry.dir ? "📁" : "📄"} {entry.name}
-                    {entry.dir ? "/" : ` (${entry.size} B)`}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )
+    <section className="page-stack">
+      <Panel
+        title="Files"
+        actions={
+          <div className="row-actions">
+            <Button size="sm" onClick={() => setPath(parentPath(path))} disabled={!path}>
+              Up
+            </Button>
+            <span data-testid="files-path">{path || "."}</span>
+            <span role="note">read-only</span>
+          </div>
         }
-      </StateView>
-      <h3>Content</h3>
-      {fileState ? (
-        <StateView state={fileState} label="file content">
-          {(file) => <pre data-testid="file-content">{file.content}</pre>}
+      >
+        <StateView state={listState} label="files">
+          {(list) =>
+            list.entries.length === 0 ? (
+              <EmptyState
+                icon={FolderOpen}
+                title="Empty directory"
+                description="This folder has no entries."
+              />
+            ) : (
+              <Table>
+                <THead>
+                  <TR>
+                    <TH>Name</TH>
+                    <TH>Type</TH>
+                    <TH>Size</TH>
+                    <TH>Modified</TH>
+                  </TR>
+                </THead>
+                <TBody>
+                  {list.entries.map((entry) => (
+                    <TR key={entry.name}>
+                      <TD>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          data-testid={`file-entry-${entry.name}`}
+                          onClick={() => open(entry)}
+                        >
+                          {entry.dir ? "📁" : "📄"} {entry.name}
+                          {entry.dir ? "/" : ""}
+                        </Button>
+                      </TD>
+                      <TD>{entry.dir ? "directory" : "file"}</TD>
+                      <TD>{entry.dir ? "-" : `${entry.size} B`}</TD>
+                      <TD>{entry.mod_time}</TD>
+                    </TR>
+                  ))}
+                </TBody>
+              </Table>
+            )
+          }
         </StateView>
-      ) : (
-        <p role="status">Select a file to view it.</p>
-      )}
+      </Panel>
+
+      <Panel title="Content">
+        {fileState ? (
+          <StateView state={fileState} label="file content">
+            {(file) => <pre data-testid="file-content">{file.content}</pre>}
+          </StateView>
+        ) : (
+          <p role="status">Select a file to view it.</p>
+        )}
+      </Panel>
     </section>
   );
 }

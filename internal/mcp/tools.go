@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -67,6 +68,70 @@ func decodeAny(raw []byte) (any, error) {
 		return nil, err
 	}
 	return v, nil
+}
+
+// operationID pulls the id out of a 202 operation reply.
+func operationID(v any) string {
+	op, _ := v.(map[string]any)
+	id, _ := op["ID"].(string)
+	return id
+}
+
+// awaitOperation waits for a persisted operation to finish. The daemon's wait
+// endpoint answers TIMEOUT when its bounded wait expires, so that code keeps
+// waiting; a failed operation becomes a tool error with the daemon's own code.
+func awaitOperation(ctx context.Context, c DaemonClient, id string) error {
+	path := "/api/v1/operations/" + url.PathEscape(id) + "/wait"
+	for {
+		raw, err := c.Call(ctx, http.MethodPost, path, map[string]int{"timeout_ms": waitTimeoutMax})
+		if err != nil {
+			var de *DaemonError
+			if errors.As(err, &de) && de.Code == "TIMEOUT" {
+				continue
+			}
+			return err
+		}
+		v, err := decodeAny(raw)
+		if err != nil {
+			return err
+		}
+		op, _ := v.(map[string]any)
+		switch op["State"] {
+		case "succeeded":
+			return nil
+		case "failed":
+			if oe, ok := op["Error"].(map[string]any); ok {
+				return fmt.Errorf("%v: %v", oe["Code"], oe["Message"])
+			}
+			return fmt.Errorf("operation %s failed", id)
+		default:
+			return nil
+		}
+	}
+}
+
+// latestBaseline reads the baseline a just-finished capture registered. The
+// operation row carries no result id, so the newest row of the instance is it;
+// one mutating operation per instance makes that unambiguous.
+func latestBaseline(ctx context.Context, c DaemonClient, instanceID string) (any, error) {
+	raw, err := c.Call(ctx, http.MethodGet, "/api/v1/baselines?instance="+instanceID, nil)
+	if err != nil {
+		return nil, err
+	}
+	var rows []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("capture finished but no baseline was listed for %s", instanceID)
+	}
+	raw, err = c.Call(ctx, http.MethodGet, "/api/v1/baselines/"+url.PathEscape(rows[0].ID), nil)
+	if err != nil {
+		return nil, err
+	}
+	return decodeAny(raw)
 }
 
 func instanceID(id string) (string, error) {
@@ -266,8 +331,9 @@ func registerTools(s *sdk.Server, c DaemonClient) {
 		InstanceID string `json:"instance_id"`
 		Query      string `json:"query"`
 		Limit      int    `json:"limit,omitempty"`
+		Cursor     int64  `json:"cursor,omitempty"`
 	}
-	addTool(s, "mctest_logs_search", "Search your instance's log for a substring (bounded result).", func(ctx context.Context, in searchIn) (any, error) {
+	addTool(s, "mctest_logs_search", "Search your instance's log for a substring from a cursor (bounded result).", func(ctx context.Context, in searchIn) (any, error) {
 		id, err := instanceID(in.InstanceID)
 		if err != nil {
 			return nil, err
@@ -275,29 +341,24 @@ func registerTools(s *sdk.Server, c DaemonClient) {
 		if in.Query == "" {
 			return nil, fmt.Errorf("INVALID_REQUEST: query required")
 		}
-		raw, err := c.Call(ctx, http.MethodGet, logsPath(id, 0, logLimitMax), nil)
+		cursor := in.Cursor
+		if cursor < 0 {
+			cursor = 0
+		}
+		raw, err := c.Call(ctx, http.MethodGet, "/api/v1/instances/"+id+"/logs/search?q="+url.QueryEscape(in.Query)+
+			"&cursor="+strconv.FormatInt(cursor, 10)+"&limit="+strconv.Itoa(clamp(in.Limit, logLimitDefault, logLimitMax)), nil)
 		if err != nil {
 			return nil, err
 		}
 		var chunk struct {
-			Lines  []string `json:"lines"`
-			Cursor int64    `json:"cursor"`
+			Lines      []string `json:"lines"`
+			NextCursor int64    `json:"next_cursor"`
+			Done       bool     `json:"done"`
 		}
 		if err := json.Unmarshal(raw, &chunk); err != nil {
 			return nil, err
 		}
-		limit := clamp(in.Limit, logLimitDefault, logLimitMax)
-		q := strings.ToLower(in.Query)
-		matches := []string{}
-		for _, line := range chunk.Lines {
-			if strings.Contains(strings.ToLower(line), q) {
-				matches = append(matches, line)
-				if len(matches) == limit {
-					break
-				}
-			}
-		}
-		return map[string]any{"lines": matches, "cursor": chunk.Cursor}, nil
+		return map[string]any{"lines": chunk.Lines, "cursor": chunk.NextCursor, "done": chunk.Done}, nil
 	})
 
 	// projects --------------------------------------------------------------
@@ -323,29 +384,36 @@ func registerTools(s *sdk.Server, c DaemonClient) {
 	})
 	type deployIn struct {
 		InstanceID string `json:"instance_id"`
-		ProjectID  string `json:"project_id"`
+		ProjectID  string `json:"project_id,omitempty"`
+		JarPath    string `json:"jar_path,omitempty"`
 	}
-	addTool(s, "mctest_server_deploy", "Deploy a built project jar to one instance you own.", func(ctx context.Context, in deployIn) (any, error) {
+	addTool(s, "mctest_server_deploy", "Deploy a jar to one instance you own. With jar_path, deploy that approved jar directly (no build, no allow_build); with project_id, build the project first and deploy its artifact.", func(ctx context.Context, in deployIn) (any, error) {
 		id, err := instanceID(in.InstanceID)
 		if err != nil {
 			return nil, err
 		}
-		if in.ProjectID == "" {
-			return nil, fmt.Errorf("INVALID_REQUEST: project_id required")
+		jarPath := in.JarPath
+		if jarPath == "" {
+			if in.ProjectID == "" {
+				return nil, fmt.Errorf("INVALID_REQUEST: jar_path or project_id required")
+			}
+			// Build first, then deploy the artifact this daemon produced: the
+			// deploy API takes jar_path, not a project id.
+			buildRaw, err := c.Call(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(in.ProjectID)+"/build", nil)
+			if err != nil {
+				return nil, err
+			}
+			var art struct {
+				Path string `json:"path"`
+			}
+			if err := json.Unmarshal(buildRaw, &art); err != nil || art.Path == "" {
+				return nil, fmt.Errorf("BUILD_FAILED: build returned no artifact path")
+			}
+			jarPath = art.Path
 		}
-		// Build first, then deploy the artifact this daemon produced: the
-		// deploy API takes jar_path, not a project id.
-		buildRaw, err := c.Call(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(in.ProjectID)+"/build", nil)
-		if err != nil {
-			return nil, err
-		}
-		var art struct {
-			Path string `json:"path"`
-		}
-		if err := json.Unmarshal(buildRaw, &art); err != nil || art.Path == "" {
-			return nil, fmt.Errorf("BUILD_FAILED: build returned no artifact path")
-		}
-		raw, err := c.Call(ctx, http.MethodPost, "/api/v1/instances/"+id+"/deploy", map[string]string{"jar_path": art.Path})
+		// The daemon still enforces provenance on jar_path (recorded build
+		// output or approved custom jar), whichever route supplied it.
+		raw, err := c.Call(ctx, http.MethodPost, "/api/v1/instances/"+id+"/deploy", map[string]string{"jar_path": jarPath})
 		if err != nil {
 			return nil, err
 		}
@@ -382,7 +450,17 @@ func registerTools(s *sdk.Server, c DaemonClient) {
 		if err != nil {
 			return nil, err
 		}
-		return decodeAny(raw)
+		op, err := decodeAny(raw)
+		if err != nil {
+			return nil, err
+		}
+		if opID := operationID(op); opID != "" {
+			if err := awaitOperation(ctx, c, opID); err != nil {
+				return nil, err
+			}
+			return latestBaseline(ctx, c, id)
+		}
+		return op, nil
 	})
 	type restoreIn struct {
 		BaselineID string `json:"baseline_id"`
@@ -401,7 +479,17 @@ func registerTools(s *sdk.Server, c DaemonClient) {
 		if err != nil {
 			return nil, err
 		}
-		return decodeAny(raw)
+		op, err := decodeAny(raw)
+		if err != nil {
+			return nil, err
+		}
+		if opID := operationID(op); opID != "" {
+			if err := awaitOperation(ctx, c, opID); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true}, nil
+		}
+		return op, nil
 	})
 	addTool(s, "mctest_snapshot_create", "Capture a world snapshot of one stopped instance you own.", func(ctx context.Context, in instanceIn) (any, error) {
 		id, err := instanceID(in.InstanceID)
@@ -412,7 +500,17 @@ func registerTools(s *sdk.Server, c DaemonClient) {
 		if err != nil {
 			return nil, err
 		}
-		return decodeAny(raw)
+		op, err := decodeAny(raw)
+		if err != nil {
+			return nil, err
+		}
+		if opID := operationID(op); opID != "" {
+			if err := awaitOperation(ctx, c, opID); err != nil {
+				return nil, err
+			}
+			return latestBaseline(ctx, c, id)
+		}
+		return op, nil
 	})
 	type resetIn struct {
 		InstanceID      string `json:"instance_id"`
@@ -447,10 +545,15 @@ func registerTools(s *sdk.Server, c DaemonClient) {
 			return nil, err
 		}
 		out := map[string]any{"instance": inst}
-		if logRaw, err := c.Call(ctx, http.MethodGet, logsPath(id, 0, logLimitDefault), nil); err == nil {
-			if tail, err := decodeAny(logRaw); err == nil {
-				out["log_tail"] = tail
-			}
+		// A log-tail failure is reported next to the instance, not dropped:
+		// an empty log_tail would look like the instance has no logs.
+		logRaw, err := c.Call(ctx, http.MethodGet, logsPath(id, 0, logLimitDefault), nil)
+		if err != nil {
+			out["log_tail_error"] = err.Error()
+		} else if tail, err := decodeAny(logRaw); err != nil {
+			out["log_tail_error"] = err.Error()
+		} else {
+			out["log_tail"] = tail
 		}
 		return out, nil
 	})

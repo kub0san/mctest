@@ -86,33 +86,6 @@ func isFile(p string) bool {
 	return err == nil && !st.IsDir()
 }
 
-// LocateDaemon finds the daemon using the real environment.
-func LocateDaemon() (string, error) {
-	explicit := ""
-	if root, err := defaultDataRoot(); err == nil {
-		if cfg, err := config.Load(filepath.Join(root, "config.toml")); err == nil {
-			explicit = cfg.DaemonExe
-		}
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	return locateDaemon(daemonSearch{Explicit: explicit, ExeDir: filepath.Dir(exe), LookPath: exec.LookPath})
-}
-
-// defaultDataRoot is the CLI's resolution without a flag: MCTEST_DATA_ROOT,
-// then %LOCALAPPDATA%\mctest.
-func defaultDataRoot() (string, error) {
-	if v := os.Getenv("MCTEST_DATA_ROOT"); v != "" {
-		return v, nil
-	}
-	if v := os.Getenv("LOCALAPPDATA"); v != "" {
-		return filepath.Join(v, "mctest"), nil
-	}
-	return "", fmt.Errorf("cannot determine the data root: set MCTEST_DATA_ROOT")
-}
-
 // Bootstrapper owns daemon discovery, first-run start and the UI credential.
 // Zero values are sensible defaults; tests replace the seams.
 type Bootstrapper struct {
@@ -333,13 +306,17 @@ func (b *Bootstrapper) stopDaemon(ctx context.Context, exe string) error {
 	if b.StopDaemon != nil {
 		return b.StopDaemon(ctx, exe, b.DataRoot)
 	}
-	return runDaemonCommand(ctx, exe, b.DataRoot, "stop")
+	// --graceful-only: a restart must never hard-kill the daemon (its Job
+	// Objects take running Minecraft servers with them). If the graceful stop
+	// is impossible the error is surfaced instead.
+	return runDaemonCommand(ctx, exe, b.DataRoot, "stop", "--graceful-only")
 }
 
 // runDaemonCommand shells out to the daemon CLI; the daemon start itself
 // detaches, so this process only waits for its exit.
-func runDaemonCommand(ctx context.Context, exe, dataRoot, sub string) error {
-	cmd := exec.CommandContext(ctx, exe, "daemon", sub, "--data-root", dataRoot)
+func runDaemonCommand(ctx context.Context, exe, dataRoot, sub string, extra ...string) error {
+	args := append([]string{"daemon", sub, "--data-root", dataRoot}, extra...)
+	cmd := exec.CommandContext(ctx, exe, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("mctest daemon %s failed: %w: %s", sub, err, strings.TrimSpace(string(out)))

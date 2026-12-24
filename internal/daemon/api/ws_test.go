@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -77,6 +78,51 @@ func TestWSTicketSingleUseExpiringScoped(t *testing.T) {
 	}
 	if strings.Contains(d.LastWSURL(), "token") {
 		t.Fatal("credentials must never be in the URL")
+	}
+}
+
+// TestRevokedCredentialEndsLiveStream: revoking a credential must terminate
+// its already-open WS streams, not only block new tickets.
+func TestRevokedCredentialEndsLiveStream(t *testing.T) {
+	d := newAPIDaemon(t)
+	agent := d.mintAgent(t, "a", false)
+	sess := d.openSession(t, agent)
+	rr := d.request(t, http.MethodPost, "/api/v1/ws-ticket", agent, sess, map[string]string{"scope": "events"})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("ws-ticket: %d %s", rr.Code, rr.Body)
+	}
+	var tk ws.Ticket
+	if err := json.Unmarshal(rr.Body.Bytes(), &tk); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, d.wsURLFor("events"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"auth","ticket":"`+tk.Value+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, msg, err := c.Read(ctx); err != nil || !strings.Contains(string(msg), `"ready"`) {
+		t.Fatalf("ready frame = %s, %v", msg, err)
+	}
+
+	if err := d.Auth.Revoke("agent-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The stream must end now, not when the read times out: a generous
+	// deadline plus an elapsed-time bound distinguishes the two.
+	readCtx, readCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer readCancel()
+	start := time.Now()
+	if _, _, err := c.Read(readCtx); err == nil {
+		t.Fatal("a revoked credential's stream must end")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("stream ended after %v (read timeout), not on revoke", elapsed)
 	}
 }
 
@@ -222,6 +268,39 @@ func TestSlowConsumerDroppedNotBuffered(t *testing.T) {
 	}
 }
 
+// TestWSStreamCap: the connection cap refuses a second stream before the
+// upgrade and releases the slot when the first one ends.
+func TestWSStreamCap(t *testing.T) {
+	d := newAPIDaemon(t)
+	d.S.Streams = ws.NewStreamLimit(1)
+
+	c := d.dialEvents(t, "")
+	if m := readFrame(t, c); m["type"] != "ready" {
+		t.Fatalf("first stream frame = %v, want ready", m)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, _, err := websocket.Dial(ctx, d.wsURLFor("events"), nil); err == nil {
+		t.Fatal("a second stream must be refused while the cap is reached")
+	}
+
+	c.CloseNow()
+	// The handler releases the slot after the stream ends: retry briefly.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c2, _, err := websocket.Dial(ctx, d.wsURLFor("events"), nil)
+		if err == nil {
+			c2.CloseNow()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the stream slot was never released: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestRequestLimits(t *testing.T) {
 	d := newAPIDaemon(t)
 	id := d.createInstance(t, d.Admin, "")
@@ -277,12 +356,27 @@ func TestRequestLimits(t *testing.T) {
 	if len(chunk.Lines) != 200 {
 		t.Fatalf("default log lines = %d, want 200", len(chunk.Lines))
 	}
+	// Cursor 0 is the tail: the newest lines, not the oldest.
+	if chunk.Lines[0] != "line 2800" || chunk.Lines[199] != "line 2999" {
+		t.Fatalf("default log = %q .. %q, want the last 200 lines", chunk.Lines[0], chunk.Lines[199])
+	}
+	// The returned cursor continues at EOF, not from byte 0.
+	rr = d.request(t, http.MethodGet, "/api/v1/instances/"+id+"/logs?cursor="+strconv.FormatInt(chunk.Cursor, 10), d.Admin, "", nil)
+	if err := json.Unmarshal(rr.Body.Bytes(), &chunk); err != nil {
+		t.Fatal(err)
+	}
+	if len(chunk.Lines) != 0 {
+		t.Fatalf("continuation after tail = %d lines, want 0", len(chunk.Lines))
+	}
 	rr = d.request(t, http.MethodGet, "/api/v1/instances/"+id+"/logs?limit=5000", d.Admin, "", nil)
 	if err := json.Unmarshal(rr.Body.Bytes(), &chunk); err != nil {
 		t.Fatal(err)
 	}
 	if len(chunk.Lines) != 2000 {
 		t.Fatalf("capped log lines = %d, want 2000", len(chunk.Lines))
+	}
+	if chunk.Lines[0] != "line 1000" || chunk.Lines[1999] != "line 2999" {
+		t.Fatalf("capped log = %q .. %q, want the last 2000 lines", chunk.Lines[0], chunk.Lines[1999])
 	}
 }
 

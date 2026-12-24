@@ -188,17 +188,22 @@ func (p *Provisioner) failProvision(ctx context.Context, inst Instance, op Opera
 	if code == "" {
 		code = "PROVISIONING_FAILED"
 	}
+	oe := &OpError{Code: code, Message: cause.Error(), Diagnostics: cause.Error()}
 	switch inst.State {
 	case PROVISIONING:
 		_ = l.transitionLocked(ctx, inst.ID, PROVISIONING, EvExit)
 	case STARTING:
 		_ = l.transitionLocked(ctx, inst.ID, STARTING, EvExit)
 	case STOPPED:
-		// The reservation-only create had already completed its operation; a
-		// provisioning failure still leaves the instance FAILED for inspection.
-		_ = setStateFrom(ctx, l.db, inst.ID, PROVISIONING, FAILED)
+		// A reservation-only create already completed its operation, so the
+		// row is STOPPED: leaving it there would look startable with a failed
+		// operation and no slot. Record the failure on the row too. The write
+		// is a CAS because a concurrent destroy may already own the row; a
+		// lost transition is reported on the operation, never dropped.
+		if err := setStateFrom(ctx, l.db, inst.ID, STOPPED, FAILED); err != nil {
+			oe.Diagnostics += "; instance state not marked FAILED: " + err.Error()
+		}
 	}
-	oe := &OpError{Code: code, Message: cause.Error(), Diagnostics: cause.Error()}
 	_ = setOpState(ctx, l.db, op.ID, OpFailed, oe)
 	l.writeMirror(ctx, inst.ID)
 }
@@ -318,6 +323,22 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 	// lives under server\.
 	root := InstanceRoot(p.cfg.DataRoot, inst.ID, "")
 	serverDir := filepath.Join(root, "server")
+	// Record the root before creating anything under it: a failure below goes
+	// to failProvision, and Destroy can only remove a tree whose dir is on the
+	// row. The CAS keeps a concurrent destroy that already moved the row on
+	// from getting its directory recorded back.
+	res, err := l.db.ExecContext(ctx, `UPDATE instances SET dir = ?, updated_at = ? WHERE id = ? AND state = ?`,
+		root, nowTS(), inst.ID, string(inst.State))
+	if err != nil {
+		return run, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return run, ErrStateChanged
+	}
+	inst.Dir = root
+	l.writeMirror(ctx, inst.ID)
+	run.instanceDir = root
+
 	for _, d := range []string{
 		serverDir,
 		filepath.Join(serverDir, "plugins"),
@@ -389,14 +410,6 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 		}
 	}
 
-	if _, err := l.db.ExecContext(ctx, `UPDATE instances SET dir = ?, updated_at = ? WHERE id = ?`,
-		root, nowTS(), inst.ID); err != nil {
-		return run, err
-	}
-	inst.Dir = root
-	l.writeMirror(ctx, inst.ID)
-	run.instanceDir = root
-
 	// Write the generated Craftwire plugin config (instance name <slot>-<shortid>)
 	// so the hub handshake resolves the instance by name, not a folder fallback.
 	// Mirrors cmd/mctest/cutover.go's instanceBridgeConfigs.Apply.
@@ -416,11 +429,21 @@ type processOutput interface {
 	Stderr() io.ReadCloser
 }
 
+// consoleLogPathFor is the mctest-owned capture of the raw process streams.
+// It must not be latest.log: the server writes that file itself, and two
+// unsynchronized writers corrupt lines (readiness can then miss "Done (").
+func consoleLogPathFor(inst Instance) string {
+	return filepath.Join(inst.WorkingDir(""), "logs", "mctest-console.log")
+}
+
 // drainProcess copies the process streams into the instance log so a server
 // cannot block on a full pipe while the daemon only reads the log file. Both
 // streams are drained in the background so launch() is not blocked waiting for
 // the process to exit; the log file stays open until both drains finish.
 func drainProcess(proc processOutput, logPath string) {
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		return
+	}
 	out, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return
@@ -547,7 +570,7 @@ func copyFile(src, dst string) error {
 // launch leaves the instance FAILED with the log tail as diagnostics.
 func (p *Provisioner) launch(ctx context.Context, inst Instance, op Operation, run provisionRun) (Operation, error) {
 	l := p.Lifecycle
-	if err := l.ports.OccupyStart(ctx, inst.ID); err != nil {
+	if err := l.ports.OccupyStart(ctx, l.db, inst.ID); err != nil {
 		p.failProvision(ctx, inst, op, auth.Coded("PORT_UNAVAILABLE", "%v", err))
 		return l.loadOp(ctx, op.ID)
 	}
@@ -574,11 +597,23 @@ func (p *Provisioner) launch(ctx context.Context, inst Instance, op Operation, r
 		p.failProvision(ctx, inst, op, err)
 		return l.loadOp(ctx, op.ID)
 	}
+	// Track the process only if the row is still ours to drive: a destroy that
+	// ran during the launch must not get a live JVM attached after it finished.
 	l.mu.Lock()
+	cur, err := loadInstance(ctx, l.db, inst.ID)
+	if err != nil || cur.State != STARTING || l.stopping[inst.ID] {
+		l.mu.Unlock()
+		_ = proc.KillJob()
+		proc.Close()
+		if err != nil {
+			return Operation{}, err
+		}
+		return Operation{}, ErrStateChanged
+	}
 	l.procs[inst.ID] = proc
 	l.mu.Unlock()
 	if out, ok := proc.(processOutput); ok {
-		drainProcess(out, logPathFor(inst))
+		drainProcess(out, consoleLogPathFor(inst))
 	}
 
 	cfg := p.cfg.Readiness
@@ -608,6 +643,18 @@ func (p *Provisioner) launch(ctx context.Context, inst Instance, op Operation, r
 		return l.loadOp(ctx, op.ID)
 	}
 	if err := l.transitionLocked(ctx, inst.ID, STARTING, EvReadinessOK); err != nil {
+		// Never leave a launched JVM untracked (or tracked by nobody) when the
+		// state moved on: release it unless another path already owns it.
+		l.mu.Lock()
+		owned := l.procs[inst.ID] == proc
+		if owned {
+			delete(l.procs, inst.ID)
+		}
+		l.mu.Unlock()
+		if owned {
+			_ = proc.KillJob()
+			proc.Close()
+		}
 		return Operation{}, err
 	}
 	// Watch the READY process from here: an early exit before this point is

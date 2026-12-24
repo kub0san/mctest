@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 
 	"mctest/internal/baseline"
@@ -25,6 +26,11 @@ func (h *BaselinesAPI) RegisterRoutes(mux *http.ServeMux) {
 
 func (h *BaselinesAPI) restore(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	owner, all, err := baselineScope(r)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
 	var req struct {
 		InstanceID string `json:"instance_id"`
 	}
@@ -41,15 +47,31 @@ func (h *BaselinesAPI) restore(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	// The baseline owner is checked exactly like get: an agent never learns
+	// whether another owner's baseline exists (blended 404).
+	bl, err := h.Baselines.Get(r.Context(), id)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	if !all && bl.Owner != owner {
+		writeServiceError(w, auth.Coded("NOT_FOUND", "baseline not found"))
+		return
+	}
 	if inst.State != instance.STOPPED {
 		writeServiceError(w, auth.Coded("INVALID_STATE", "instance %s is %s; restore requires STOPPED", req.InstanceID, inst.State))
 		return
 	}
-	if err := h.Baselines.RestoreTo(r.Context(), id, req.InstanceID); err != nil {
+	// The restore runs as a detached operation: a client timeout must not
+	// cancel it mid-swap.
+	op, err := h.Lifecycle.RunDetached(r.Context(), req.InstanceID, "baseline_restore", func(ctx context.Context) error {
+		return h.Baselines.RestoreTo(ctx, id, req.InstanceID)
+	})
+	if err != nil {
 		writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusAccepted, op)
 }
 
 // baselineScope resolves the caller's visibility: owner "" means all rows.
@@ -73,7 +95,9 @@ func (h *BaselinesAPI) list(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	out, err := h.Baselines.List(r.Context(), owner)
+	// ?instance= narrows the listing to one instance; the owner scope above
+	// still decides which rows the caller may see.
+	out, err := h.Baselines.ListByInstance(r.Context(), owner, r.URL.Query().Get("instance"))
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -84,6 +108,7 @@ func (h *BaselinesAPI) list(w http.ResponseWriter, r *http.Request) {
 type createBaselineRequest struct {
 	InstanceID string `json:"instance_id"`
 	Kind       string `json:"kind"`
+	Name       string `json:"name"`
 }
 
 func (h *BaselinesAPI) create(w http.ResponseWriter, r *http.Request) {
@@ -107,12 +132,16 @@ func (h *BaselinesAPI) create(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	bl, err := h.Baselines.CaptureStopped(r.Context(), req.InstanceID, kind)
+	// The copy runs as a detached operation: a client timeout must not cancel it.
+	op, err := h.Lifecycle.RunDetached(r.Context(), req.InstanceID, "baseline_capture", func(ctx context.Context) error {
+		_, err := h.Baselines.CaptureStoppedNamed(ctx, req.InstanceID, kind, req.Name)
+		return err
+	})
 	if err != nil {
 		writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, bl)
+	writeJSON(w, http.StatusAccepted, op)
 }
 
 func (h *BaselinesAPI) get(w http.ResponseWriter, r *http.Request) {

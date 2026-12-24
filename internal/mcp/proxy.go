@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -47,10 +48,14 @@ type DaemonError struct {
 }
 
 func (e *DaemonError) Error() string {
+	msg := e.Message
 	if e.Code != "" {
-		return e.Code + ": " + e.Message
+		msg = e.Code + ": " + e.Message
 	}
-	return e.Message
+	if e.Diagnostics != "" {
+		msg += " (" + e.Diagnostics + ")"
+	}
+	return msg
 }
 
 // HTTPClient is the real DaemonClient over the loopback v1 API.
@@ -82,11 +87,16 @@ func (c *HTTPClient) SessionID() string {
 	return c.sessionID
 }
 
+// defaultHTTPTimeout bounds one daemon request. It must stay comfortably above
+// the daemon's operation-wait cap (30 s): otherwise a maximum wait is aborted
+// by the transport before the daemon can answer (#175).
+const defaultHTTPTimeout = 45 * time.Second
+
 func (c *HTTPClient) httpClient() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return &http.Client{Timeout: 30 * time.Second}
+	return &http.Client{Timeout: defaultHTTPTimeout}
 }
 
 // RegisterSession posts /sessions and remembers the returned id: every later
@@ -120,7 +130,33 @@ func (c *HTTPClient) Call(ctx context.Context, method, path string, body any) ([
 	return c.call(ctx, method, path, body)
 }
 
+// maxAttempts bounds the retries of a call the daemon marked retryable.
+const maxAttempts = 3
+
+// call runs callOnce and retries with bounded backoff while the daemon's error
+// envelope says the same request might succeed. Only idempotent methods are
+// retried automatically: a retryable TIMEOUT on a POST can arrive after the
+// daemon already performed the action, so repeating it could duplicate it.
 func (c *HTTPClient) call(ctx context.Context, method, path string, body any) ([]byte, error) {
+	retryable := method == http.MethodGet || method == http.MethodHead
+	for attempt := 0; ; attempt++ {
+		data, err := c.callOnce(ctx, method, path, body)
+		if err == nil {
+			return data, nil
+		}
+		var de *DaemonError
+		if !retryable || attempt == maxAttempts-1 || !errors.As(err, &de) || !de.Retryable {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(100<<attempt) * time.Millisecond):
+		}
+	}
+}
+
+func (c *HTTPClient) callOnce(ctx context.Context, method, path string, body any) ([]byte, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -149,9 +185,16 @@ func (c *HTTPClient) call(ctx context.Context, method, path string, body any) ([
 		return nil, fmt.Errorf("DAEMON_UNREACHABLE: %w", err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	// Read one byte past the cap: exactly at the cap the body may have been
+	// complete, past it the response was truncated and any JSON would be
+	// garbage, so fail with the reason instead of a bare decode error.
+	const maxResponseBytes = 4 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(data) > maxResponseBytes {
+		return nil, fmt.Errorf("daemon response exceeds %d bytes and was truncated; narrow the request (smaller limit or query)", maxResponseBytes)
 	}
 	if resp.StatusCode >= 300 {
 		// The daemon answers with the §6.2 JSON envelope; fall back to parsing

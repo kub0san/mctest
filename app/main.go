@@ -7,7 +7,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
 	"path/filepath"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -23,7 +22,8 @@ import (
 // never logs and never puts in a URL; WS sockets still use short-lived tickets.
 type DaemonService struct{ Boot *Bootstrapper }
 
-// ServiceName keeps the generated binding stable across renames.
+// ServiceName labels the service in Wails logs; the generated TS bindings are
+// named after the Go type (DaemonService), not this string.
 func (d *DaemonService) ServiceName() string { return "Daemon" }
 
 // EnsureDaemon starts the daemon when unreachable (bounded wait) and returns
@@ -79,13 +79,13 @@ func (d *DaemonService) APIConfig() (*APIConfigResult, error) {
 }
 
 func main() {
-	dataRoot, err := defaultDataRoot()
+	dataRoot, err := config.DataRoot("")
 	if err != nil {
-		log.Fatal(err)
+		fatalStartup(err)
 	}
 	cfg, err := config.Load(filepath.Join(dataRoot, "config.toml"))
 	if err != nil {
-		log.Fatal(err)
+		fatalStartup(err)
 	}
 	boot := &Bootstrapper{
 		DataRoot:        dataRoot,
@@ -95,6 +95,7 @@ func main() {
 	}
 
 	var win *application.WebviewWindow
+	var launch secondLaunch
 	app := application.New(application.Options{
 		Name:        "mctest",
 		Description: "Minecraft test server manager",
@@ -108,9 +109,7 @@ func main() {
 			UniqueID: "com.mctest.desktop",
 			OnSecondInstanceLaunch: func(application.SecondInstanceData) {
 				// A second launch must focus the first window, never open another.
-				if secondLaunchAction(win != nil) == "focus" {
-					win.Show().Focus()
-				}
+				launch.request()
 			},
 		},
 		Mac: application.MacOptions{
@@ -125,6 +124,9 @@ func main() {
 		BackgroundColour: application.NewRGB(6, 7, 15),
 		URL:              "/",
 	})
+	// The single-instance callback runs on Wails' goroutine and may have fired
+	// before the window existed; setFocus replays such a request.
+	launch.setFocus(func() { win.Show().Focus() })
 
 	// Closing the window minimises to the tray; Quit is a tray action that
 	// closes the UI only.
@@ -135,6 +137,6 @@ func main() {
 	setupTray(app, win)
 
 	if err := app.Run(); err != nil {
-		log.Fatal(err)
+		fatalStartup(err)
 	}
 }

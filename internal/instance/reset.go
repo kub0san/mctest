@@ -39,7 +39,7 @@ func NewReset(lc *Lifecycle, cfg ResetConfig) *Reset { return &Reset{lc: lc, cfg
 
 // jobPIDs is the fail-closed process check: any process still in the job
 // refuses the reset, even if the persisted state says STOPPED. The caller
-// holds lc.mu (WorldReset), so the tracked handle is read directly.
+// holds lc.mu (planReset), so the tracked handle is read directly.
 func (r *Reset) jobPIDs(instanceID string) ([]uint32, error) {
 	if r.cfg.JobPIDs != nil {
 		return r.cfg.JobPIDs(instanceID)
@@ -86,62 +86,11 @@ func (r *Reset) checkPorts(slot Slot) error {
 // nothing; a deletion failure is reported with what was deleted and what
 // remains. plugins/, config/, server.properties and ops.json are kept.
 func (r *Reset) WorldReset(ctx context.Context, instanceID string, clearPluginData bool, confirmPaths []string) error {
-	// The lifecycle lock is the operation hold for the whole reset: Start,
-	// Stop and Destroy serialize behind it, so no concurrent transition can
-	// race the preflight or the deletion.
-	r.lc.mu.Lock()
-	defer r.lc.mu.Unlock()
-
-	inst, _, err := r.lc.authorizeInstance(ctx, instanceID)
+	inst, targets, done, err := r.planReset(ctx, instanceID, clearPluginData, confirmPaths)
 	if err != nil {
 		return err
 	}
-	if inst.State != STOPPED {
-		return auth.Coded("INVALID_STATE", "instance %s is %s, reset requires STOPPED", instanceID, inst.State)
-	}
-	pids, err := r.jobPIDs(instanceID)
-	if err != nil {
-		return err
-	}
-	if len(pids) > 0 {
-		return auth.Coded("SERVER_RUNNING", "instance %s still holds processes %v; stop the server first", instanceID, pids)
-	}
-	if err := r.checkPorts(inst.Slot); err != nil {
-		return err
-	}
-	serverDir := inst.ServerDir()
-	if fi, err := os.Stat(serverDir); err != nil {
-		return err
-	} else if !fi.IsDir() {
-		return auth.Coded("INVALID_STATE", "%s is not a directory", serverDir)
-	}
-
-	worlds, err := r.PlanWorldDirs(serverDir, "")
-	if err != nil {
-		return err
-	}
-
-	var pluginDirs []string
-	if clearPluginData {
-		pluginDirs, err = pluginDataDirs(serverDir)
-		if err != nil {
-			return err
-		}
-		if err := matchConfirmedPluginDirs(pluginDirs, confirmPaths); err != nil {
-			return err
-		}
-	}
-
-	targets := append([]string{}, worlds...)
-	targets = append(targets, pluginDirs...)
-	targets = append(targets, filepath.Join(serverDir, "logs"))
-	// EVERY target, not only the worlds, is containment-checked before the
-	// snapshot: a logs or plugin-data junction escaping the server root must
-	// refuse the reset while nothing has been deleted yet.
-	targets, err = containTargets(serverDir, targets)
-	if err != nil {
-		return err
-	}
+	defer done()
 
 	// The safety snapshot is the boundary: everything above only reads, and a
 	// failure here leaves the server complete.
@@ -153,8 +102,8 @@ func (r *Reset) WorldReset(ctx context.Context, instanceID string, clearPluginDa
 	}
 
 	// Re-check after the snapshot: the copy takes a while, and a state change
-	// from outside this daemon (or a start that slipped in) must abort before
-	// any deletion.
+	// from outside this daemon must abort before any deletion. The instance is
+	// claimed for the whole reset, so no in-daemon start can slip in.
 	cur, err := loadInstance(ctx, r.lc.db, instanceID)
 	if err != nil {
 		return err
@@ -163,7 +112,81 @@ func (r *Reset) WorldReset(ctx context.Context, instanceID string, clearPluginDa
 		return auth.Coded("INVALID_STATE", "instance %s became %s during reset; nothing deleted", instanceID, cur.State)
 	}
 
-	return deleteTrees(serverDir, targets)
+	return deleteTrees(inst.ServerDir(), targets)
+}
+
+// planReset runs the preflight under the lifecycle lock, then claims the
+// instance for the long snapshot/delete phase. The returned done releases the
+// claim and must be called when the reset ends. The daemon-wide lock is not
+// held during that phase, so operations on other instances keep moving (#167).
+func (r *Reset) planReset(ctx context.Context, instanceID string, clearPluginData bool, confirmPaths []string) (Instance, []string, func(), error) {
+	l := r.lc
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	inst, _, err := l.authorizeInstance(ctx, instanceID)
+	if err != nil {
+		return Instance{}, nil, nil, err
+	}
+	if inst.State != STOPPED {
+		return Instance{}, nil, nil, auth.Coded("INVALID_STATE", "instance %s is %s, reset requires STOPPED", instanceID, inst.State)
+	}
+	if l.resetting[inst.ID] {
+		return Instance{}, nil, nil, auth.Coded("INVALID_STATE", "instance %s is already being reset", instanceID)
+	}
+	pids, err := r.jobPIDs(instanceID)
+	if err != nil {
+		return Instance{}, nil, nil, err
+	}
+	if len(pids) > 0 {
+		return Instance{}, nil, nil, auth.Coded("SERVER_RUNNING", "instance %s still holds processes %v; stop the server first", instanceID, pids)
+	}
+	if err := r.checkPorts(inst.Slot); err != nil {
+		return Instance{}, nil, nil, err
+	}
+	serverDir := inst.ServerDir()
+	if fi, err := os.Stat(serverDir); err != nil {
+		return Instance{}, nil, nil, err
+	} else if !fi.IsDir() {
+		return Instance{}, nil, nil, auth.Coded("INVALID_STATE", "%s is not a directory", serverDir)
+	}
+
+	worlds, err := r.PlanWorldDirs(serverDir, "")
+	if err != nil {
+		return Instance{}, nil, nil, err
+	}
+
+	var pluginDirs []string
+	if clearPluginData {
+		pluginDirs, err = pluginDataDirs(serverDir)
+		if err != nil {
+			return Instance{}, nil, nil, err
+		}
+		if err := matchConfirmedPluginDirs(pluginDirs, confirmPaths); err != nil {
+			return Instance{}, nil, nil, err
+		}
+	}
+
+	targets := append([]string{}, worlds...)
+	targets = append(targets, pluginDirs...)
+	targets = append(targets, filepath.Join(serverDir, "logs"))
+	// EVERY target, not only the worlds, is containment-checked before the
+	// snapshot: a logs or plugin-data junction escaping the server root must
+	// refuse the reset while nothing has been deleted yet.
+	targets, err = containTargets(serverDir, targets)
+	if err != nil {
+		return Instance{}, nil, nil, err
+	}
+
+	// Claim before releasing the lock: the snapshot and deletion below run
+	// outside mu, and Start/Restart/Destroy must not touch this instance.
+	l.resetting[inst.ID] = true
+	done := func() {
+		l.mu.Lock()
+		delete(l.resetting, inst.ID)
+		l.mu.Unlock()
+	}
+	return inst, targets, done, nil
 }
 
 // PlanWorldDirs resolves every world directory a world-reset must delete.

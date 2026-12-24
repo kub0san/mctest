@@ -135,7 +135,7 @@ type fakeBaselines struct {
 	calls      *[]string
 }
 
-func (f *fakeBaselines) CaptureExternalStopped(root string, profile baseline.CaptureProfile) (baseline.BaselineID, error) {
+func (f *fakeBaselines) CaptureExternalStopped(ctx context.Context, root string, profile baseline.CaptureProfile) (baseline.BaselineID, error) {
 	f.captures++
 	if f.calls != nil {
 		*f.calls = append(*f.calls, "capture")

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -34,6 +36,15 @@ func seedInstance(t *testing.T, db *sql.DB, id string, st instance.State, owner,
 		VALUES (?,?,?,?,?,?,?)`, id, string(st), "temporary", owner, "immediate", 1024, dir)
 	if err != nil {
 		t.Fatalf("seed instance: %v", err)
+	}
+}
+
+func seedPorts(t *testing.T, db *sql.DB, id string, slot, game, devmcp, paperws int) {
+	t.Helper()
+	_, err := db.Exec(`INSERT INTO ports(instance_id, slot, game, devmcp, paperws) VALUES (?,?,?,?,?)`,
+		id, slot, game, devmcp, paperws)
+	if err != nil {
+		t.Fatalf("seed ports: %v", err)
 	}
 }
 
@@ -332,6 +343,41 @@ func freePort(t *testing.T) int {
 	return port
 }
 
+// TestListDoesNotLoadManifests (#171): List is one summary query. A row whose
+// stored manifest is unreadable still lists with its summary columns, and Get
+// stays the only reader that validates the manifest.
+func TestListDoesNotLoadManifests(t *testing.T) {
+	b, db := newBaselineStore(t)
+	inst := captureFixture(t, b, db)
+	bl, err := b.CaptureStopped(context.Background(), inst.ID, KindSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE baselines SET manifest_json = '{not json' WHERE id = ?`, bl.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := b.List(context.Background(), "")
+	if err != nil {
+		t.Fatalf("List loaded a manifest: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("List = %d rows, want 1", len(got))
+	}
+	if g := got[0]; g.ID != bl.ID || g.Kind != bl.Kind || g.State != BaselineReady ||
+		g.Owner != "user" || g.InstanceID != inst.ID || g.CreatedAt.IsZero() || g.Dir == "" {
+		t.Fatalf("summary row = %+v", got[0])
+	}
+	// Owner scoping is unchanged.
+	if rows, err := b.List(context.Background(), "someone-else"); err != nil || len(rows) != 0 {
+		t.Fatalf("foreign owner: %d rows, err %v", len(rows), err)
+	}
+	// Get still parses (and here rejects) the manifest.
+	if _, err := b.Get(context.Background(), bl.ID); err == nil {
+		t.Fatal("Get must still parse the manifest")
+	}
+}
+
 func TestCaptureExternalStoppedNeverUsesInstanceID(t *testing.T) {
 	b, db := newBaselineStore(t)
 	root := t.TempDir()
@@ -345,7 +391,7 @@ func TestCaptureExternalStoppedNeverUsesInstanceID(t *testing.T) {
 		Allowed:   []Identity{{Name: "AgentView"}},
 		Usercache: usercacheFor("AgentView"),
 	}
-	id, err := b.CaptureExternalStopped(root, profile)
+	id, err := b.CaptureExternalStopped(context.Background(), root, profile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,7 +424,7 @@ func TestCaptureExternalStoppedNeverUsesInstanceID(t *testing.T) {
 
 	// A live session lock refuses the capture.
 	writeFixtureFile(t, filepath.Join(root, "world", "session.lock"), "locked")
-	if _, err := b.CaptureExternalStopped(root, profile); err == nil {
+	if _, err := b.CaptureExternalStopped(context.Background(), root, profile); err == nil {
 		t.Fatal("session.lock must refuse the capture")
 	}
 	os.Remove(filepath.Join(root, "world", "session.lock"))
@@ -389,10 +435,64 @@ func TestCaptureExternalStoppedNeverUsesInstanceID(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	if _, err := b.CaptureExternalStopped(root, profile); err == nil {
+	if _, err := b.CaptureExternalStopped(context.Background(), root, profile); err == nil {
 		t.Fatal("a listening server port must refuse the capture")
 	}
 	if n := countRows(t, db, `SELECT COUNT(*) FROM baselines`); n != 1 {
 		t.Fatalf("baselines=%d, refused captures must not register", n)
+	}
+}
+
+// TestCaptureExternalStoppedHonorsContext: the external capture runs on the
+// caller's context, so a canceled migration aborts the copy instead of waiting
+// for the whole server folder.
+func TestCaptureExternalStoppedHonorsContext(t *testing.T) {
+	b, _ := newBaselineStore(t)
+	root := t.TempDir()
+	port := freePort(t)
+	writeFixtureFile(t, filepath.Join(root, "server.properties"), "level-name=world\nserver-port="+strconv.Itoa(port)+"\n")
+	writeFixtureFile(t, filepath.Join(root, "world", "level.dat"), "world")
+	writeFixtureFile(t, filepath.Join(root, "world", "region", "r.0.0.mca"), "region")
+	writeFixtureFile(t, filepath.Join(root, "plugins", "Foo", "data.yml"), "data")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	copied := 0
+	copyFileHook = func(string, string) error {
+		copied++
+		if copied == 1 {
+			cancel()
+		}
+		return nil
+	}
+	defer func() { copyFileHook = nil }()
+
+	if _, err := b.CaptureExternalStopped(ctx, root, CaptureProfile{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+
+// TestCaptureRefusesReparsePoint (#217): a junction inside the server tree is
+// not traversed by the walk, so capturing it would silently omit its content
+// while a restore would destroy the link. The capture must fail closed.
+func TestCaptureRefusesReparsePoint(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("junction test is windows-only")
+	}
+	b, db := newBaselineStore(t)
+	inst := captureFixture(t, b, db)
+	outside := t.TempDir()
+	writeFixtureFile(t, filepath.Join(outside, "content.dat"), "not reachable after restore")
+	link := filepath.Join(inst.ServerDir(), "world", "linked")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, outside).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J: %v\n%s", err, out)
+	}
+
+	_, err := b.CaptureStopped(context.Background(), inst.ID, KindSnapshot)
+	if err == nil || !strings.Contains(err.Error(), "linked") {
+		t.Fatalf("err = %v, want a refusal naming the reparse point", err)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM baselines`); n != 0 {
+		t.Fatalf("baselines=%d, a refused capture must not register", n)
 	}
 }

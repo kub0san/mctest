@@ -94,6 +94,28 @@ func TestSessionLifecycle(t *testing.T) {
 	_ = a
 }
 
+func TestTouchNeverRevivesExpiredSession(t *testing.T) {
+	db := newTestDB(t)
+	_, cred, _ := newAgent(t, db)
+	m := NewSessionManager(db, 0) // lease expires immediately
+	sess, err := m.Register(cred, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := m.Touch(sess.ID); err == nil {
+		t.Fatal("Touch revived an expired session")
+	}
+	var lease string
+	if err := db.QueryRow(`SELECT lease_expires_at FROM sessions WHERE id=?`, sess.ID).Scan(&lease); err != nil {
+		t.Fatal(err)
+	}
+	if lease != sess.LeaseExpiresAt.UTC().Format(tsFormat) {
+		t.Fatalf("lease = %s after a failed Touch, want the expired %s unchanged",
+			lease, sess.LeaseExpiresAt.UTC().Format(tsFormat))
+	}
+}
+
 func TestRevokeAndRotateInvalidateSessions(t *testing.T) {
 	db := newTestDB(t)
 	m := NewSessionManager(db, 10)

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,6 +53,65 @@ func TestBackupVerifiesAndRetains(t *testing.T) {
 	}
 }
 
+// A sidecar failure after the database rename must not leave a final backup
+// without its .sha256: nothing could ever verify or prune it.
+func TestBackupSidecarFailureLeavesNoOrphan(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	orig := renameFile
+	renameFile = func(oldpath, newpath string) error {
+		if strings.HasSuffix(newpath, ".sha256") {
+			return errors.New("injected sidecar rename failure")
+		}
+		return os.Rename(oldpath, newpath)
+	}
+	defer func() { renameFile = orig }()
+
+	if _, err := s.Backup(s.backupDir); err == nil {
+		t.Fatal("backup succeeded despite the sidecar failure")
+	}
+	left, _ := filepath.Glob(filepath.Join(s.backupDir, "db-*"))
+	if len(left) != 0 {
+		t.Fatalf("orphaned backup files left behind: %v", left)
+	}
+}
+
+// Retention must report a backup it cannot remove, not silently return nil.
+func TestBackupPruneErrorIsSurfaced(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// A non-empty directory matching the backup glob can never be removed.
+	blocked := filepath.Join(s.backupDir, "db-blocked.sqlite")
+	if err := os.MkdirAll(blocked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blocked, "keep"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(blocked, old, old); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < s.backupRetention-1; i++ {
+		if _, err := s.Backup(s.backupDir); err != nil {
+			t.Fatalf("backup %d: %v", i, err)
+		}
+	}
+	// The next backup pushes the directory past retention: its removal fails.
+	_, err = s.Backup(s.backupDir)
+	if err == nil || !strings.Contains(err.Error(), "db-blocked.sqlite") {
+		t.Fatalf("prune error not surfaced: %v", err)
+	}
+}
+
 func TestBackupTimerFires(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "db.sqlite"))
 	if err != nil {
@@ -79,6 +139,93 @@ func TestBackupTimerFires(t *testing.T) {
 		default:
 			return // no firings after cancel
 		}
+	}
+}
+
+// A restore that cannot stage its replacement must leave the live database
+// untouched: before the fix the file was deleted before the copy was attempted.
+func TestRestoreKeepsCurrentDBOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "db.sqlite")
+	s, err := Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := s.Backup(s.backupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	// A directory where the staged copy goes makes the copy fail.
+	if err := os.Mkdir(db+".restore.tmp", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restore(info.Path); err == nil {
+		t.Fatal("restore succeeded despite the blocked staging path")
+	}
+	os.Remove(db + ".restore.tmp")
+
+	reopened, err := Open(db)
+	if err != nil {
+		t.Fatalf("old database did not survive the failed restore: %v", err)
+	}
+	defer reopened.Close()
+	if err := reopened.IntegrityCheck(); err != nil {
+		t.Fatalf("old database integrity after failed restore: %v", err)
+	}
+}
+
+// The .sha256 sidecar is only useful if restore checks it: a backup that
+// passes integrity_check but is not the file that was hashed must be refused.
+func TestRestoreVerifiesSidecar(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "db.sqlite")
+	s, err := Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := s.Backup(s.backupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	bad := strings.Repeat("0", 64) + "\n"
+	if err := os.WriteFile(info.Path+".sha256", []byte(bad), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restore(info.Path); err == nil || !strings.Contains(err.Error(), "sha256") {
+		t.Fatalf("restore accepted a backup with a mismatched sidecar: %v", err)
+	}
+
+	// A missing sidecar is tolerated: older backups predate it.
+	if err := os.Remove(info.Path + ".sha256"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restore(info.Path); err != nil {
+		t.Fatalf("restore without a sidecar: %v", err)
+	}
+}
+
+// Recovery must not silently skip a backup whose sidecar does not match.
+func TestRecoverRejectsMismatchedSidecar(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := s.Backup(s.backupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	if err := os.WriteFile(info.Path+".sha256", []byte(strings.Repeat("0", 64)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Recover(); err == nil || !strings.Contains(err.Error(), "sidecar") {
+		t.Fatalf("Recover ignored a mismatched sidecar: %v", err)
 	}
 }
 

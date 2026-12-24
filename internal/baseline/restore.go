@@ -4,10 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"mctest/internal/daemon/auth"
@@ -36,9 +36,10 @@ var (
 // RestoreTo replaces instanceID's server tree with baselineID's snapshot. It
 // stages and verifies the complete target first, claims the artifacts in a
 // reference transaction, then swaps atomically (old aside, new in, old deleted
-// after). Any failure before the swap leaves the target byte-identical; a
-// failure after it puts the prior target back from the aside directory and is
-// reported as RESTORE_FAILED with the sha list.
+// after). Any failure before the swap leaves the target byte-identical and is
+// safe to retry; a failure after it that could not roll back is RESTORE_PARTIAL
+// (the target was replaced and needs a different recovery), while a rolled-back
+// post-swap failure is RESTORE_FAILED with the sha list.
 func (b *Baselines) RestoreTo(ctx context.Context, baselineID, instanceID string) error {
 	bl, err := b.Get(ctx, baselineID)
 	if err != nil {
@@ -168,6 +169,11 @@ func (b *Baselines) RestoreTo(ctx context.Context, baselineID, instanceID string
 	if cur.State != instance.STOPPED {
 		return auth.Coded("INVALID_STATE", "instance %s became %s during restore", instanceID, cur.State)
 	}
+	// The verified staging is still the source's tree: re-key it to the
+	// target before the swap so a failure here leaves the target untouched.
+	if err := b.applyTargetIdentity(ctx, target, staging, instanceID); err != nil {
+		return err
+	}
 
 	// Swap: the old target aside, the verified staging in, the old target
 	// deleted only after the swap is committed.
@@ -203,7 +209,7 @@ func (b *Baselines) RestoreTo(ctx context.Context, baselineID, instanceID string
 	if afterRestoreSwap != nil {
 		if err := afterRestoreSwap(); err != nil {
 			if undoErr := undo(); undoErr != nil {
-				return fmt.Errorf("restore rollback failed (%v) after %v", undoErr, err)
+				return auth.Coded("RESTORE_PARTIAL", "restore of %s swapped the target in but the rollback failed: %v (after %v); the target may hold the restored tree", baselineID, undoErr, err)
 			}
 			return auth.Coded("RESTORE_FAILED", "restore of %s did not commit: %v (artifacts %s)",
 				baselineID, err, strings.Join(shas, ", "))
@@ -213,22 +219,76 @@ func (b *Baselines) RestoreTo(ctx context.Context, baselineID, instanceID string
 	var state string
 	if err := b.DB.QueryRowContext(ctx, `SELECT state FROM baselines WHERE id = ?`, baselineID).Scan(&state); err != nil || state != BaselineReady {
 		if undoErr := undo(); undoErr != nil {
-			return fmt.Errorf("restore rollback failed (%v) after baseline check: %v", undoErr, err)
+			return auth.Coded("RESTORE_PARTIAL", "restore of %s swapped the target in but the rollback failed: %v (baseline check: %v); the target may hold the restored tree", baselineID, undoErr, err)
 		}
 		return auth.Coded("RESTORE_FAILED", "baseline %s changed during restore (artifacts %s)",
 			baselineID, strings.Join(shas, ", "))
 	}
 	if hadTarget {
-		if err := fsutil.SafeDeleteTree(filepath.Dir(target), aside); err != nil {
-			return err
-		}
+		// Best effort: the swap is committed and the target is correct; a
+		// leftover aside dir is removed by RecoverRestores at startup.
+		_ = fsutil.SafeDeleteTree(filepath.Dir(target), aside)
 	}
 	// Regenerate the target's bridge secrets: a restore must never hand the
 	// restored instance another instance's devmcp token or craftwire name.
 	if err := b.regenerateBridgeSecrets(ctx, target, instanceID); err != nil {
-		return err
+		return auth.Coded("RESTORE_PARTIAL", "restore of %s replaced the target but its bridge secrets were not regenerated: %v; rerun the restore or rewrite config/mctest.yml", baselineID, err)
 	}
 	return nil
+}
+
+// applyTargetIdentity re-keys the staged baseline tree to the target instance.
+// A baseline captured from another instance carries that instance's game port
+// and player identity files; restoring it must not make the target listen on
+// the source's port or inherit its admins. server-port comes from the target's
+// slot, rcon/query stay off (the daemon has no target port for them, and the
+// source's endpoints/password are not the target's), and ops.json/whitelist.json
+// are the target's own (removed when the target has none).
+func (b *Baselines) applyTargetIdentity(ctx context.Context, target, staging, instanceID string) error {
+	var game int
+	err := b.DB.QueryRowContext(ctx, `SELECT game FROM ports WHERE instance_id = ?`, instanceID).Scan(&game)
+	if errors.Is(err, sql.ErrNoRows) {
+		return auth.Coded("INVALID_STATE", "instance %s has no port reservation", instanceID)
+	}
+	if err != nil {
+		return err
+	}
+	props := filepath.Join(staging, "server.properties")
+	if _, err := os.Stat(props); err == nil {
+		if err := instance.SetServerProperty(props, "server-port", strconv.Itoa(game)); err != nil {
+			return err
+		}
+		for _, key := range []string{"enable-rcon", "enable-query"} {
+			if err := instance.SetServerProperty(props, key, "false"); err != nil {
+				return err
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, name := range []string{"ops.json", "whitelist.json"} {
+		if err := keepTargetFile(target, staging, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// keepTargetFile replaces staging's copy of name with the target's own file, or
+// removes it when the target has none: identity belongs to the target.
+func keepTargetFile(target, staging, name string) error {
+	data, err := os.ReadFile(filepath.Join(target, name))
+	dst := filepath.Join(staging, name)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, data, 0o644)
 }
 
 // regenerateBridgeSecrets rewrites config/mctest.yml with the target
@@ -244,7 +304,13 @@ func (b *Baselines) regenerateBridgeSecrets(ctx context.Context, target, instanc
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(target, "config", "mctest.yml"), secrets, 0o600)
+	path := filepath.Join(target, "config", "mctest.yml")
+	// An external capture of an old server may have no config/ at all
+	// (mctest.yml is mctest-only): create it instead of failing the restore.
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, secrets, 0o600)
 }
 
 // stageFile copies src to dst, letting a test inject a staging failure.

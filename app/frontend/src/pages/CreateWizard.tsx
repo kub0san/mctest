@@ -4,8 +4,8 @@
 // SessionID, Migration) are never part of the payload: the wizard builds it
 // from an allowlist and the daemon sets them from the authenticated principal.
 
-import { useEffect, useMemo, useState } from "react";
-import type { Client } from "../api/client";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { isTerminalOperation, type Client } from "../api/client";
 import type {
   Build,
   CreateRequest,
@@ -16,6 +16,9 @@ import type {
   Version,
 } from "../api/types";
 import { Steps, WIZARD_STEPS } from "../components/wizard/Steps";
+import { Button } from "../components/ui/Button";
+import { Field } from "../components/ui/Field";
+import { Panel } from "../components/ui/Panel";
 import { classifyError } from "../ui/state";
 
 /** WorldChoice is one selectable snapshot or baseline world source. */
@@ -80,7 +83,9 @@ const INITIAL_DRAFT: Draft = {
   baselineId: "",
 };
 
-const WORLD_KINDS = ["fresh", "seed", "snapshot", "baseline"] as const;
+// The daemon currently accepts only a fresh world (instance/create.go); the
+// other kinds stay out of the picker until the create API supports them.
+const ACCEPTED_WORLD_KINDS = ["fresh"] as const;
 const CLEANUP_POLICIES = ["", "immediate", "timeout", "preserve-on-failure", "preserve-manual"];
 
 function field(o: JsonObject, names: string[]): string {
@@ -166,8 +171,6 @@ export function CreateWizard({
   isAdmin,
   bytecodeFloor,
   namedSets = [],
-  snapshots = [],
-  baselines = [],
   onCreate,
 }: CreateWizardProps) {
   const [step, setStep] = useState(0);
@@ -183,6 +186,14 @@ export function CreateWizard({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  // The accepted create operation is kept until the user deliberately resets,
+  // so a second click can never create a duplicate instance.
+  const [operation, setOperation] = useState<Operation | null>(null);
+  const [pollError, setPollError] = useState<string | null>(null);
+  const pollAbort = useRef<AbortController | null>(null);
+  const submitting = useRef(false);
+
+  useEffect(() => () => pollAbort.current?.abort(), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -278,6 +289,13 @@ export function CreateWizard({
     setDraft((d) => ({ ...d, channel, build: build ? String(build.id) : "" }));
   }
 
+  function chooseBuild(id: string) {
+    // Picking an exact build also moves the channel to that build's channel so
+    // the warning and the channel label never disagree.
+    const build = builds.find((b) => String(b.id) === id);
+    setDraft((d) => ({ ...d, build: id, channel: build ? build.channel : d.channel }));
+  }
+
   function toggleSet(name: string, on: boolean) {
     setDraft((d) => ({
       ...d,
@@ -304,15 +322,39 @@ export function CreateWizard({
             ? worldSourceReady
             : true;
 
+  async function trackOperation(id: string) {
+    const controller = new AbortController();
+    pollAbort.current?.abort();
+    pollAbort.current = controller;
+    setPollError(null);
+    try {
+      const final = await client.operations.poll(id, {
+        signal: controller.signal,
+        onProgress: (op) => setOperation(op),
+      });
+      setOperation(final);
+    } catch (err) {
+      if (!controller.signal.aborted) setPollError(errorMessage(err));
+    } finally {
+      if (pollAbort.current === controller) pollAbort.current = null;
+    }
+  }
+
   async function submit() {
+    if (submitting.current || operation) return;
+    submitting.current = true;
     setCreating(true);
     setCreateError(null);
+    setPollError(null);
     try {
       const op = await client.instances.create(payload);
+      setOperation(op);
       onCreate?.(op);
+      await trackOperation(op.ID);
     } catch (err) {
       setCreateError(errorMessage(err));
     } finally {
+      submitting.current = false;
       setCreating(false);
     }
   }
@@ -391,7 +433,28 @@ export function CreateWizard({
                 ))}
               </select>
             </label>
-            {selectedBuild && <p>Selected build {selectedBuild.Name || selectedBuild.id}.</p>}
+            <label>
+              Build{" "}
+              <select
+                data-testid="build-select"
+                value={draft.build}
+                disabled={draft.channel === ""}
+                onChange={(e) => chooseBuild(e.target.value)}
+              >
+                {draft.build === "" && <option value="">(latest in channel)</option>}
+                {builds.map((b) => (
+                  <option key={b.id} value={String(b.id)}>
+                    #{b.id} · {b.channel}
+                    {b.Name ? ` · ${b.Name}` : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {selectedBuild && (
+              <p data-testid="selected-build">
+                Selected build {selectedBuild.Name || selectedBuild.id} ({selectedBuild.channel}).
+              </p>
+            )}
           </div>
         );
 
@@ -489,47 +552,23 @@ export function CreateWizard({
       case "World source":
         return (
           <div>
-            <label>
-              World source{" "}
-              <select value={draft.worldKind} onChange={(e) => set("worldKind", e.target.value)}>
-                {WORLD_KINDS.map((k) => (
+            <Field label="World source" htmlFor="world-source">
+              <select
+                id="world-source"
+                value={draft.worldKind}
+                onChange={(e) => set("worldKind", e.target.value)}
+              >
+                {ACCEPTED_WORLD_KINDS.map((k) => (
                   <option key={k} value={k}>
                     {k}
                   </option>
                 ))}
               </select>
-            </label>
-            {draft.worldKind === "seed" && (
-              <label>
-                Seed <input value={draft.seed} onChange={(e) => set("seed", e.target.value)} />
-              </label>
-            )}
-            {draft.worldKind === "snapshot" && (
-              <label>
-                Snapshot{" "}
-                <select value={draft.snapshotId} onChange={(e) => set("snapshotId", e.target.value)}>
-                  <option value="">(choose a snapshot)</option>
-                  {snapshots.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name ?? s.id}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            {draft.worldKind === "baseline" && (
-              <label>
-                Baseline{" "}
-                <select value={draft.baselineId} onChange={(e) => set("baselineId", e.target.value)}>
-                  <option value="">(choose a baseline)</option>
-                  {baselines.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.name ?? b.id}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
+            </Field>
+            <p role="status" data-testid="world-source-note">
+              The daemon accepts only a fresh world today. Seed, snapshot and baseline sources
+              are not offered until the create API supports them.
+            </p>
           </div>
         );
 
@@ -579,17 +618,51 @@ export function CreateWizard({
             <p>POST /instances will receive:</p>
             <pre data-testid="review-json">{JSON.stringify(payload, null, 2)}</pre>
             {createError && <p role="alert">{createError}</p>}
-            <button onClick={() => void submit()} disabled={creating}>
-              {creating ? "Creating…" : "Create instance"}
-            </button>
+            {operation && (
+              <div data-testid="create-operation">
+                <p>
+                  Operation {operation.ID}: {operation.State} ({operation.Progress}%)
+                </p>
+                {operation.Error && (
+                  <p role="alert">
+                    {operation.Error.Code}: {operation.Error.Message}
+                  </p>
+                )}
+              </div>
+            )}
+            {pollError && <p role="alert">{pollError}</p>}
+            <Button
+              variant="primary"
+              onClick={() => void submit()}
+              loading={creating}
+              disabled={operation !== null}
+            >
+              Create instance
+            </Button>
+            {operation && !isTerminalOperation(operation) && pollError && (
+              <Button variant="ghost" onClick={() => void trackOperation(operation.ID)}>
+                Retry status
+              </Button>
+            )}
+            {operation && isTerminalOperation(operation) && (
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  setOperation(null);
+                  setPollError(null);
+                  setCreateError(null);
+                }}
+              >
+                Start over
+              </Button>
+            )}
           </div>
         );
     }
   }
 
   return (
-    <section>
-      <h2>Create instance</h2>
+    <Panel title="Create instance">
       <Steps steps={WIZARD_STEPS} current={step} />
       {loadError && <p role="alert">{loadError}</p>}
       {selectedBuild && selectedBuild.channel.toUpperCase() !== "STABLE" && (
@@ -599,18 +672,18 @@ export function CreateWizard({
       )}
       <h3>{label}</h3>
       {renderStep()}
-      <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.75rem" }}>
+      <div className="row-actions" style={{ marginTop: "0.75rem" }}>
         {step > 0 && (
-          <button onClick={() => setStep((s) => s - 1)} disabled={creating}>
+          <Button variant="ghost" onClick={() => setStep((s) => s - 1)} disabled={creating}>
             Back
-          </button>
+          </Button>
         )}
         {step < WIZARD_STEPS.length - 1 && (
-          <button onClick={() => setStep((s) => s + 1)} disabled={!canAdvance}>
+          <Button variant="primary" onClick={() => setStep((s) => s + 1)} disabled={!canAdvance}>
             Next
-          </button>
+          </Button>
         )}
       </div>
-    </section>
+    </Panel>
   );
 }

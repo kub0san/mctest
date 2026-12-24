@@ -7,6 +7,8 @@ import { ApiError, type Client } from "../api/client";
 import type { Instance, Operation } from "../api/types";
 import { StateView } from "../ui/StateView";
 import { classifyError, type ViewState } from "../ui/state";
+import { Button } from "./ui/Button";
+import { Panel } from "./ui/Panel";
 
 /** BuildOutput is one registered project build artifact. */
 export interface BuildOutput {
@@ -131,17 +133,39 @@ export interface DeployControlProps {
   credentialClass: string;
 }
 
-/** DeployControl is the artifact + target picker and its deploy operation. */
+/** DeployControl is the artifact + target picker and its deploy action.
+ * Deploy is synchronous on the daemon (restart + verify) and answers 204, so
+ * there is no operation to poll: the control is busy until the call settles. */
 export function DeployControl({ client, artifacts, instances, credentialClass }: DeployControlProps) {
   const targets = deployTargets(instances, credentialClass);
   const [artifact, setArtifact] = useState("");
   const [target, setTarget] = useState("");
-  const { run, start } = useOperationRun(client);
-  const busy = run.kind === "running";
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+
+  const deploy = async () => {
+    setBusy(true);
+    setError(null);
+    setDone(null);
+    try {
+      await client.projects.deploy(target, artifact);
+      setDone(`Deployed ${artifact} to ${target}.`);
+    } catch (err: unknown) {
+      setError(
+        err instanceof ApiError
+          ? `${err.code}: ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : String(err),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
-    <section style={{ border: "1px solid #253052", borderRadius: 6, padding: "0.75rem 1rem", marginTop: "1rem" }}>
-      <h3 style={{ margin: "0 0 0.5rem" }}>Deploy</h3>
+    <Panel title="Deploy">
       <label>
         Artifact{" "}
         <select value={artifact} onChange={(e) => setArtifact(e.target.value)} disabled={busy}>
@@ -164,15 +188,18 @@ export function DeployControl({ client, artifacts, instances, credentialClass }:
           ))}
         </select>
       </label>{" "}
-      <button
-        onClick={() => void start(() => client.projects.deploy(target, artifact))}
+      <Button
+        variant="primary"
+        onClick={() => void deploy()}
         disabled={busy || !artifact || !target}
+        loading={busy}
       >
         Deploy
-      </button>
+      </Button>
       {artifacts.length === 0 && <p role="status">No registered build outputs.</p>}
       {targets.length === 0 && <p role="status">No deployable instances.</p>}
-      <OperationView run={run} />
-    </section>
+      {done && <p role="status">{done}</p>}
+      {error && <p role="alert">{error}</p>}
+    </Panel>
   );
 }

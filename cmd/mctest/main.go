@@ -87,18 +87,7 @@ func addGlobalFlags(fs *flag.FlagSet, e *cliEnv) {
 }
 
 // resolveDataRoot applies flag > MCTEST_DATA_ROOT > %LOCALAPPDATA%\mctest.
-func resolveDataRoot(flagValue string) (string, error) {
-	if flagValue != "" {
-		return flagValue, nil
-	}
-	if v := os.Getenv("MCTEST_DATA_ROOT"); v != "" {
-		return v, nil
-	}
-	if v := os.Getenv("LOCALAPPDATA"); v != "" {
-		return filepath.Join(v, "mctest"), nil
-	}
-	return "", fmt.Errorf("cannot determine the data root: pass --data-root")
-}
+func resolveDataRoot(flagValue string) (string, error) { return config.DataRoot(flagValue) }
 
 // configPath is <data-root>\config.toml.
 func configPath(dataRoot string) string { return filepath.Join(dataRoot, "config.toml") }

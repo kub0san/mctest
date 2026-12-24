@@ -92,8 +92,18 @@ func inside(root, target string) bool {
 	return rel == "." || (!strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel))
 }
 
+// relativePath is the UI's view of a path: relative to the instance server
+// root and forward-slashed, never the host's data-root layout.
+func relativePath(root, target string) string {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return "."
+	}
+	return filepath.ToSlash(rel)
+}
+
 func (h *FilesAPI) list(w http.ResponseWriter, r *http.Request) {
-	_, _, target, err := h.resolve(r)
+	_, root, target, err := h.resolve(r)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -108,7 +118,7 @@ func (h *FilesAPI) list(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	out := FileList{Path: target, Entries: []FileEntry{}}
+	out := FileList{Path: relativePath(root, target), Entries: []FileEntry{}}
 	for _, e := range entries {
 		if len(out.Entries) >= limit {
 			break
@@ -128,7 +138,7 @@ func (h *FilesAPI) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *FilesAPI) content(w http.ResponseWriter, r *http.Request) {
-	_, _, target, err := h.resolve(r)
+	_, root, target, err := h.resolve(r)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -160,5 +170,5 @@ func (h *FilesAPI) content(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, auth.Coded("TOO_LARGE", "file exceeds max_bytes %d", maxBytes))
 		return
 	}
-	writeJSON(w, http.StatusOK, FileContent{Path: target, Size: info.Size(), Content: string(data)})
+	writeJSON(w, http.StatusOK, FileContent{Path: relativePath(root, target), Size: info.Size(), Content: string(data)})
 }

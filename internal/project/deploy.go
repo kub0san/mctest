@@ -69,6 +69,7 @@ func (p *Projects) Deploy(ctx context.Context, instanceID, jarPath string) error
 		return err
 	}
 
+	bakRefID := instanceID + "/" + filepath.Base(target)
 	hadPrev := false
 	if _, err := os.Stat(target); err == nil {
 		hadPrev = true
@@ -76,12 +77,17 @@ func (p *Projects) Deploy(ctx context.Context, instanceID, jarPath string) error
 			os.Remove(tmp)
 			return auth.Coded("DEPLOY_FAILED", "remove old backup failed")
 		}
+		// A superseded .bak must not keep pinning its artifact forever.
+		if err := p.releaseRef("plugin_bak", bakRefID); err != nil {
+			os.Remove(tmp)
+			return err
+		}
 		if err := p.rename(target, bak); err != nil {
 			os.Remove(tmp)
 			return auth.Coded("DEPLOY_FAILED", "move previous jar %s to %s failed", filepath.Base(target), filepath.Base(bak))
 		}
 		if bakSum, err := fileSHA256(bak); err == nil {
-			if err := p.recordRef(bakSum, "plugin_bak", instanceID+"/"+filepath.Base(target)); err != nil {
+			if err := p.recordRef(bakSum, "plugin_bak", bakRefID); err != nil {
 				_ = p.rename(bak, target)
 				os.Remove(tmp)
 				return err
@@ -97,9 +103,14 @@ func (p *Projects) Deploy(ctx context.Context, instanceID, jarPath string) error
 	}
 
 	if err := p.restartAndVerify(ctx, inst, pluginName); err != nil {
-		return p.rollback(ctx, inst, target, bak, hadPrev, err)
+		return p.rollback(ctx, inst, target, bak, bakRefID, hadPrev, err)
 	}
-	return nil
+	// Verified success: the rollback window is over, so the .bak and the
+	// artifact ref that kept it in the cache are dead.
+	if err := os.Remove(bak); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return auth.Coded("DEPLOY_FAILED", "deployed but removing backup %s failed: %v", filepath.Base(bak), err)
+	}
+	return p.releaseRef("plugin_bak", bakRefID)
 }
 
 // resolveDeployJar accepts only a jar whose sha256 is a recorded build output,
@@ -199,20 +210,20 @@ func pluginTarget(pluginsDir, jarBase string) string {
 }
 
 // instanceRuntimeMajor is the instance's Java major for the bytecode floor.
-// shortcut: instances do not persist a Java major yet, so the default resolves
-// the highest installed runtime >= 21; per-instance selection replaces this.
+// It is the major the instance itself needs (its server jar's bytecode floor,
+// at least 21), never the highest installed JDK: a newer JDK in the cache must
+// not make a jar pass that the instance cannot run.
 func (p *Projects) instanceRuntimeMajor(inst instance.Instance) (int, error) {
 	if p.RuntimeMajor != nil {
 		return p.RuntimeMajor(inst)
 	}
-	if p.Java == nil {
-		return 0, auth.Coded("JAVA_MISSING", "no Java manager configured")
+	major := provision.RequiredJavaMajor(filepath.Join(inst.WorkingDir(p.DataRoot), "server.jar"), 21)
+	if p.Java != nil {
+		if _, err := p.Java.Resolve(major); err != nil {
+			return 0, err
+		}
 	}
-	rt, err := p.Java.Resolve(21)
-	if err != nil {
-		return 0, err
-	}
-	return rt.Major, nil
+	return major, nil
 }
 
 func (p *Projects) restartAndVerify(ctx context.Context, inst instance.Instance, pluginName string) error {
@@ -289,13 +300,17 @@ func (p *Projects) assessPlugin(ctx context.Context, inst instance.Instance, plu
 // rollback restores the previous state after a failed deploy. A rollback that
 // cannot complete is reported as DEPLOY_ROLLBACK_FAILED with exact paths and
 // the instance state, never hidden.
-func (p *Projects) rollback(ctx context.Context, inst instance.Instance, target, bak string, hadPrev bool, cause error) error {
+func (p *Projects) rollback(ctx context.Context, inst instance.Instance, target, bak, bakRefID string, hadPrev bool, cause error) error {
 	if hadPrev {
 		if err := p.rename(bak, target); err != nil {
 			return p.rollbackFailed(ctx, inst, target, bak, cause, err)
 		}
 		if err := p.restart(ctx, inst.ID); err != nil {
 			return p.rollbackFailed(ctx, inst, target, bak, cause, err)
+		}
+		// The .bak was renamed back: its artifact ref is no longer needed.
+		if err := p.releaseRef("plugin_bak", bakRefID); err != nil {
+			return fmt.Errorf("%w (release .bak ref: %v)", cause, err)
 		}
 		return cause
 	}
@@ -339,6 +354,22 @@ func (p *Projects) recordRef(sha, refType, refID string) error {
 	}
 	defer tx.Rollback()
 	if err := p.Refs.Add(tx, sha, refType, refID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// releaseRef drops the artifact ref of a .bak that no longer exists.
+func (p *Projects) releaseRef(refType, refID string) error {
+	if p.Refs == nil || p.DB == nil {
+		return nil
+	}
+	tx, err := p.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := p.Refs.Remove(tx, refType, refID); err != nil {
 		return err
 	}
 	return tx.Commit()

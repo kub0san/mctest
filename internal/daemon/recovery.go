@@ -582,7 +582,10 @@ func (r *Recovery) salvage(ctx context.Context, m instance.Mirror, dir string) {
 		_, err = r.ports.AllocateTx(ctx, tx, id)
 	}
 	if err != nil {
-		r.errf("salvage %s: ports: %v", id, err)
+		// An instance without ports can never start cleanly: roll the row back
+		// and report it as not salvaged instead of committing a half-fix.
+		r.errf("salvage %s: not salvaged: ports: %v", id, err)
+		return
 	}
 	if err := tx.Commit(); err != nil {
 		r.errf("salvage %s: commit: %v", id, err)
@@ -813,9 +816,8 @@ func (r *Recovery) markInstance(ctx context.Context, id string, state instance.S
 	}
 }
 
-// rehydratePorts rebuilds the port manager's in-memory reservations from the DB
-// (AllocateTx is idempotent) and re-bind-tests every port. A held port becomes
-// a reported conflict for its exact instance.
+// rehydratePorts re-bind-tests every reserved port. A held port becomes a
+// reported conflict for its exact instance.
 func (r *Recovery) rehydratePorts(ctx context.Context) {
 	rows, err := r.store.DB().QueryContext(ctx, `SELECT instance_id, slot, game, devmcp, paperws FROM ports ORDER BY slot`)
 	if err != nil {
@@ -835,22 +837,6 @@ func (r *Recovery) rehydratePorts(ctx context.Context) {
 		}
 	}
 	rows.Close()
-
-	for _, p := range reservations {
-		tx, err := r.store.DB().BeginTx(ctx, nil)
-		if err != nil {
-			r.errf("rehydrate %s: %v", p.id, err)
-			continue
-		}
-		if _, err := r.ports.AllocateTx(ctx, tx, p.id); err != nil {
-			tx.Rollback()
-			r.errf("rehydrate %s: %v", p.id, err)
-			continue
-		}
-		if err := tx.Commit(); err != nil {
-			r.errf("rehydrate %s commit: %v", p.id, err)
-		}
-	}
 
 	r.conflicts = map[string][]PortConflict{}
 	for _, p := range reservations {

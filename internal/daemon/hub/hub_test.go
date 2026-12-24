@@ -51,6 +51,56 @@ func newTestHub() *Hub {
 	}
 }
 
+// TestWaitLockKeepsItsOwnDeadline: a cold-start wait holds the state lock, but
+// a concurrent Status and a second Ensure still return when their own contexts
+// end instead of blocking for the whole start budget.
+func TestWaitLockKeepsItsOwnDeadline(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	h := newTestHub()
+	h.StartTimeout = time.Hour
+	h.Clock = time.Now
+	h.Sleep = func(time.Duration) {
+		select {
+		case <-entered:
+		default:
+			close(entered)
+		}
+		<-release
+	}
+	h.Probe = func(context.Context, string) (Health, error) { return Health{}, ErrNotListening }
+	h.Spawn = func(context.Context) (Process, error) { return &fakeProc{}, nil }
+
+	ensureCtx, ensureCancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.Ensure(ensureCtx)
+		done <- err
+	}()
+	<-entered // Ensure is inside its wait, holding the lock
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	st := h.Status(ctx)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Status blocked %s behind Ensure's wait, want its own deadline", elapsed)
+	}
+	if !strings.Contains(st.Detail, "hub busy") {
+		t.Fatalf("status = %+v, want the busy detail", st)
+	}
+
+	if _, err := h.Ensure(ctx); err == nil || !strings.Contains(err.Error(), "CRAFTWIRE_HUB_STARTUP") {
+		t.Fatalf("second Ensure = %v, want a startup error at its own deadline", err)
+	}
+
+	ensureCancel()
+	close(release)
+	if err := <-done; err == nil {
+		t.Fatal("the first Ensure must end with an error")
+	}
+}
+
 // TestEnsureIsSerialized: many concurrent Ensure calls spawn exactly one hub;
 // the rest observe the healthy one (mutex plus a re-check under the lock).
 func TestEnsureIsSerialized(t *testing.T) {

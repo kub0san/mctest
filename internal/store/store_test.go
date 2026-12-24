@@ -66,6 +66,71 @@ func TestWALAndMigrations(t *testing.T) {
 	}
 }
 
+func TestAppliedMigrationChecksumsAreEnforced(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "db.sqlite")
+	s, err := Open(db)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	var missing int
+	if err := s.DB().QueryRow("SELECT COUNT(*) FROM schema_migrations WHERE checksum IS NULL OR checksum = ''").Scan(&missing); err != nil {
+		t.Fatal(err)
+	}
+	if missing != 0 {
+		t.Fatalf("%d applied migrations have no checksum", missing)
+	}
+	// A recorded checksum that no longer matches the file means the migration
+	// was edited after it ran: Open must refuse instead of ignoring it.
+	if _, err := s.DB().Exec("UPDATE schema_migrations SET checksum = 'edited' WHERE version = 1"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if _, err := Open(db); err == nil {
+		t.Fatal("Open accepted an applied migration whose content changed")
+	} else if !strings.Contains(err.Error(), "changed after") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestMigrationChecksumsUpgradeLegacySchema(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "db.sqlite")
+	s, err := Open(db)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	// A database from before checksums were recorded.
+	if _, err := s.DB().Exec("ALTER TABLE schema_migrations DROP COLUMN checksum"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	s2, err := Open(db)
+	if err != nil {
+		t.Fatalf("reopen legacy db: %v", err)
+	}
+	defer s2.Close()
+	var missing int
+	if err := s2.DB().QueryRow("SELECT COUNT(*) FROM schema_migrations WHERE checksum IS NULL OR checksum = ''").Scan(&missing); err != nil {
+		t.Fatal(err)
+	}
+	if missing != 0 {
+		t.Fatalf("%d applied migrations still have no checksum after upgrade", missing)
+	}
+}
+
+func TestIntegrityCheckAfterClose(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.IntegrityCheck(); err == nil {
+		t.Fatal("IntegrityCheck on a closed store succeeded")
+	}
+}
+
 func TestMissingExistingDBRequiresRecovery(t *testing.T) {
 	dir := t.TempDir()
 	db := filepath.Join(dir, "db.sqlite")
@@ -84,6 +149,69 @@ func TestMissingExistingDBRequiresRecovery(t *testing.T) {
 		t.Fatal("Open silently recreated a missing, previously initialized DB")
 	} else if !strings.Contains(err.Error(), "recovery") {
 		t.Fatalf("expected a recovery error, got %v", err)
+	}
+}
+
+// A database that exists but lost its marker (copied/restored without it, or a
+// marker write that failed after a successful migration) must be repaired on
+// the next Open, otherwise the recovery guard silently stops protecting it.
+func TestOpenRepairsMissingMarker(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "db.sqlite")
+	s, err := Open(db)
+	if err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	s.Close()
+	marker := filepath.Join(dir, "db.initialized")
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Open(db)
+	if err != nil {
+		t.Fatalf("Open of an initialized DB without its marker: %v", err)
+	}
+	s2.Close()
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("marker not repaired: %v", err)
+	}
+	// The repaired marker protects the database again.
+	if err := os.Remove(db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(db); err == nil || !strings.Contains(err.Error(), "recovery") {
+		t.Fatalf("missing DB after repair: err = %v, want a recovery error", err)
+	}
+}
+
+// Every baseline delete and restore release filters artifact_refs by ref_id,
+// which the (sha256, ref_type, ref_id) primary key cannot serve.
+func TestArtifactRefsRefIDLookupUsesIndex(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	rows, err := s.DB().Query("EXPLAIN QUERY PLAN DELETE FROM artifact_refs WHERE ref_id = ?", "baseline-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan strings.Builder
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(detail + "\n")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan.String(), "idx_artifact_refs_ref") {
+		t.Fatalf("ref_id delete does not use idx_artifact_refs_ref:\n%s", plan.String())
 	}
 }
 

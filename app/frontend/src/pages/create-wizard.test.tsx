@@ -10,6 +10,19 @@ const BUILDS: Build[] = [
   { id: 11, channel: "ALPHA", Name: "paper-11", URL: "https://example/11", SHA256: "b", Size: 2 },
 ];
 
+function operation(over: Partial<Operation> = {}): Operation {
+  return {
+    ID: "op-1",
+    Kind: "create",
+    InstanceID: "i-1",
+    State: "queued",
+    Progress: 0,
+    Error: null,
+    TerminalIntent: "",
+    ...over,
+  };
+}
+
 function createClient(): Client {
   return {
     provisioning: {
@@ -26,17 +39,10 @@ function createClient(): Client {
       })),
     },
     instances: {
-      create: vi.fn(
-        async (): Promise<Operation> => ({
-          ID: "op-1",
-          Kind: "create",
-          InstanceID: "i-1",
-          State: "queued",
-          Progress: 0,
-          Error: null,
-          TerminalIntent: "",
-        }),
-      ),
+      create: vi.fn(async (): Promise<Operation> => operation()),
+    },
+    operations: {
+      poll: vi.fn(async (): Promise<Operation> => operation({ State: "succeeded" })),
     },
   } as unknown as Client;
 }
@@ -131,12 +137,10 @@ describe("CreateWizard", () => {
     });
     next();
 
-    // world source: the snapshot selector is fed by its prop, seed by text.
-    const world = screen.getByLabelText(/world source/i);
-    fireEvent.change(world, { target: { value: "snapshot" } });
-    expect(screen.getByRole("option", { name: "before-pvp" })).toBeTruthy();
-    fireEvent.change(world, { target: { value: "seed" } });
-    fireEvent.change(screen.getByLabelText(/^seed$/i), { target: { value: "abc123" } });
+    // world source: only fresh is offered while the daemon accepts just that.
+    const world = screen.getByLabelText(/world source/i) as HTMLSelectElement;
+    expect([...world.options].map((option) => option.value)).toEqual(["fresh"]);
+    expect(screen.queryByRole("option", { name: "before-pvp" })).toBeNull();
     next();
 
     // lifetime policy (admin): persistent proves the admin control is wired.
@@ -160,7 +164,6 @@ describe("CreateWizard", () => {
       PluginSets: ["bridges"],
       ExplicitPlugins: ["EssentialsX", "WorldEdit"],
       ExcludePlugins: ["worldguard"],
-      WorldSource: { Kind: "seed", Path: "abc123" },
     });
     for (const forbidden of ["Owner", "CredentialID", "SessionID", "Migration"]) {
       expect(payload).not.toHaveProperty(forbidden);
@@ -171,7 +174,81 @@ describe("CreateWizard", () => {
     await waitFor(() => expect(onCreate).toHaveBeenCalled());
   });
 
-  it("refuses a non-fresh world source until its value is chosen", async () => {
+  it("lists builds with channel labels and warns on a non-STABLE exact build", async () => {
+    render(<CreateWizard client={createClient()} isAdmin />);
+
+    await pick(/software/i, "Paper");
+    next();
+    await pick(/minecraft version/i, "26.3");
+    next();
+    await pick(/build channel/i, "STABLE");
+
+    const buildSelect = (await screen.findByTestId("build-select")) as HTMLSelectElement;
+    expect([...buildSelect.options].map((o) => o.textContent)).toEqual([
+      "#10 · STABLE · paper-10",
+      "#11 · ALPHA · paper-11",
+    ]);
+    expect(screen.queryByTestId("alpha-warning")).toBeNull();
+
+    fireEvent.change(buildSelect, { target: { value: "11" } });
+    expect(screen.getByTestId("alpha-warning").textContent).toMatch(/alpha/i);
+    expect(screen.getByTestId("selected-build").textContent).toContain("ALPHA");
+    expect((screen.getByLabelText(/build channel/i) as HTMLSelectElement).value).toBe("ALPHA");
+  });
+
+  it("sends the exact build picked, not the first build of the channel", async () => {
+    render(<CreateWizard client={createClient()} isAdmin />);
+
+    await pick(/software/i, "Paper");
+    next();
+    await pick(/minecraft version/i, "26.3");
+    next();
+    await pick(/build channel/i, "ALPHA");
+    fireEvent.change(screen.getByTestId("build-select"), { target: { value: "10" } });
+    next(7); // java, memory, port, plugins, world, lifetime, review
+
+    const payload = reviewPayload();
+    expect(payload.Build).toBe("10");
+    expect(payload.Channel).toBe("STABLE");
+  });
+
+  it("keeps the accepted operation, shows progress and blocks duplicate creates", async () => {
+    const client = createClient();
+    let finish!: (op: Operation) => void;
+    (client.operations.poll as ReturnType<typeof vi.fn>).mockImplementation(
+      async (_id: string, opts?: { onProgress?: (op: Operation) => void }) => {
+        opts?.onProgress?.(operation({ State: "running", Progress: 40 }));
+        return new Promise<Operation>((resolve) => {
+          finish = resolve;
+        });
+      },
+    );
+    const onCreate = vi.fn();
+    render(<CreateWizard client={client} isAdmin onCreate={onCreate} />);
+
+    await pick(/software/i, "Paper");
+    next();
+    await pick(/minecraft version/i, "26.3");
+    next();
+    await pick(/build channel/i, "STABLE");
+    next(7); // java, memory, port, plugins, world, lifetime, review
+
+    fireEvent.click(screen.getByRole("button", { name: /create instance/i }));
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("create-operation").textContent).toContain("40%"),
+    );
+
+    const create = screen.getByRole("button", { name: /create instance/i }) as HTMLButtonElement;
+    expect(create.disabled).toBe(true);
+    fireEvent.click(create);
+    expect(client.instances.create).toHaveBeenCalledTimes(1);
+
+    finish(operation({ State: "succeeded" }));
+    expect(await screen.findByRole("button", { name: /start over/i })).toBeTruthy();
+  });
+
+  it("offers only the world source the daemon accepts (#82)", async () => {
     render(
       <CreateWizard
         client={createClient()}
@@ -188,31 +265,13 @@ describe("CreateWizard", () => {
     await pick(/build channel/i, "STABLE");
     next(5); // java, memory, port, plugins -> world source
 
-    const nextButton = () => screen.getByRole("button", { name: "Next" }) as HTMLButtonElement;
-    const world = screen.getByLabelText(/world source/i);
-
-    // Every non-fresh kind is gated until its value exists: an empty choice
-    // must never silently fall back to a fresh world.
-    fireEvent.change(world, { target: { value: "seed" } });
-    expect(nextButton().disabled).toBe(true);
-
-    fireEvent.change(world, { target: { value: "snapshot" } });
-    expect(nextButton().disabled).toBe(true);
-    fireEvent.change(screen.getByLabelText(/snapshot/i), { target: { value: "snap-1" } });
-    expect(nextButton().disabled).toBe(false);
-
-    fireEvent.change(world, { target: { value: "baseline" } });
-    expect(nextButton().disabled).toBe(true);
-    fireEvent.change(screen.getByLabelText(/baseline/i), { target: { value: "base-1" } });
-    expect(nextButton().disabled).toBe(false);
-
-    fireEvent.change(world, { target: { value: "seed" } });
-    fireEvent.change(screen.getByLabelText(/^seed$/i), { target: { value: "abc123" } });
-    expect(nextButton().disabled).toBe(false);
-    next(); // lifetime
-    next(); // review
-
-    expect(reviewPayload().WorldSource).toEqual({ Kind: "seed", Path: "abc123" });
+    const world = screen.getByLabelText(/world source/i) as HTMLSelectElement;
+    expect([...world.options].map((option) => option.value)).toEqual(["fresh"]);
+    // Snapshot/baseline props must not become dead options the daemon rejects.
+    expect(screen.queryByRole("option", { name: "before-pvp" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "clean" })).toBeNull();
+    expect(screen.getByTestId("world-source-note").textContent).toMatch(/daemon/i);
+    expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it("hides lifetime controls for agents and always sends temporary", async () => {

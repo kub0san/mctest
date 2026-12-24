@@ -6,6 +6,8 @@
 import { useEffect, useState } from "react";
 import { ApiError, type Client } from "../../api/client";
 import type { Player } from "../../api/types";
+import { Panel } from "../../components/ui/Panel";
+import { Table, TBody, TD, TH, THead, TR } from "../../components/ui/Table";
 import { StateView } from "../../ui/StateView";
 import { classifyError, fromData, loading, type ViewState } from "../../ui/state";
 
@@ -41,22 +43,30 @@ export function Players({ client, instanceId }: PlayersProps) {
   }, [client, instanceId]);
 
   return (
-    <section>
-      <h2>Players</h2>
+    <Panel title="Players">
       <p>Source: console list output parsed by the daemon.</p>
       {state.kind === "offline" ? (
         <p role="alert">Server offline: {state.message}</p>
       ) : (
         <StateView state={state} label="players">
           {(rows) => (
-            <ul>
-              {rows.map((player) => (
-                <li key={player.name}>{player.name}</li>
-              ))}
-            </ul>
+            <Table>
+              <THead>
+                <TR>
+                  <TH>Player</TH>
+                </TR>
+              </THead>
+              <TBody>
+                {rows.map((player) => (
+                  <TR key={player.name}>
+                    <TD>{player.name}</TD>
+                  </TR>
+                ))}
+              </TBody>
+            </Table>
           )}
         </StateView>
       )}
-    </section>
+    </Panel>
   );
 }

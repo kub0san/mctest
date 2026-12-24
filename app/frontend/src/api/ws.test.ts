@@ -16,7 +16,7 @@ class FakeWebSocket {
   readonly sent: string[] = [];
   closed = false;
   onopen: (() => void) | null = null;
-  onmessage: ((event: { data: string }) => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
   onerror: ((event: unknown) => void) | null = null;
   onclose: (() => void) | null = null;
 
@@ -40,6 +40,10 @@ class FakeWebSocket {
 
   message(event: unknown): void {
     this.onmessage?.({ data: JSON.stringify(event) });
+  }
+
+  raw(data: unknown): void {
+    this.onmessage?.({ data });
   }
 }
 
@@ -138,6 +142,41 @@ describe("ws", () => {
       expect(ws.url).not.toContain(TOKEN);
       expect(ws.url).not.toContain(TICKET);
     }
+    socket.close();
+  });
+
+  it("reports a malformed frame and keeps the stream alive", async () => {
+    const onError = vi.fn();
+    const seen: number[] = [];
+    const socket = await openTicketWS(BASE, TOKEN, "events", {
+      onError,
+      onEvent: (event) => seen.push(event.seq),
+    });
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+
+    ws.raw("not json");
+    ws.raw("null");
+    ws.message({ seq: 1, type: "activity" });
+
+    expect(onError).toHaveBeenCalledTimes(2);
+    expect(seen).toEqual([1]);
+    socket.close();
+  });
+
+  it("ignores binary frames explicitly", async () => {
+    const onError = vi.fn();
+    const onFrame = vi.fn();
+    const socket = await openTicketWS(BASE, TOKEN, "events", { onError, onFrame });
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+
+    ws.raw(new ArrayBuffer(2));
+    expect(onError).not.toHaveBeenCalled();
+    expect(onFrame).not.toHaveBeenCalled();
+
+    ws.message({ seq: 2, type: "activity" });
+    expect(onFrame).toHaveBeenCalledTimes(1);
     socket.close();
   });
 });

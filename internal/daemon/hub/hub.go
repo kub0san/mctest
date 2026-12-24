@@ -186,6 +186,10 @@ func (h *Hub) startTimeout() time.Duration {
 	return h.StartTimeout
 }
 
+// StartBudget is how long a caller should allow Ensure to wait for a cold hub
+// to answer the handshake. It is the same bound the startup wait uses.
+func (h *Hub) StartBudget() time.Duration { return h.startTimeout() }
+
 func (h *Hub) pollInterval() time.Duration {
 	if h.PollInterval <= 0 {
 		return 250 * time.Millisecond
@@ -193,10 +197,37 @@ func (h *Hub) pollInterval() time.Duration {
 	return h.PollInterval
 }
 
+// lock acquires the state mutex, giving up when ctx is done. A cold hub start
+// holds the mutex for its whole wait, so status and a second ensure must never
+// block past their own deadline behind it.
+func (h *Hub) lock(ctx context.Context) bool {
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		if h.mu.TryLock() {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(h.pollInterval()):
+		}
+	}
+}
+
+// busyStatus is what a caller sees when the lock wait hit its deadline.
+func (h *Hub) busyStatus(ctx context.Context) Status {
+	return Status{Port: h.port(), Endpoint: h.Endpoint(), Version: h.version(),
+		Detail: "hub busy: " + ctx.Err().Error()}
+}
+
 // Status observes the hub port. It reports what is there and whether this Hub
 // owns it; it changes nothing.
 func (h *Hub) Status(ctx context.Context) Status {
-	h.mu.Lock()
+	if !h.lock(ctx) {
+		return h.busyStatus(ctx)
+	}
 	defer h.mu.Unlock()
 	return h.statusLocked(ctx)
 }
@@ -241,7 +272,9 @@ func (h *Hub) statusLocked(ctx context.Context) Status {
 // (a singleton is never duplicated). An incompatible or unknown listener is
 // reported with the identity that could be gathered and left running.
 func (h *Hub) Ensure(ctx context.Context) (Status, error) {
-	h.mu.Lock()
+	if !h.lock(ctx) {
+		return h.busyStatus(ctx), fmt.Errorf("CRAFTWIRE_HUB_STARTUP: %w", ctx.Err())
+	}
 	defer h.mu.Unlock()
 
 	st := h.statusLocked(ctx)
@@ -363,7 +396,7 @@ func mcpHandshake(ctx context.Context, endpoint, token string) (Health, error) {
 			"clientInfo":      map[string]any{"name": "mctest", "version": "1"},
 		},
 	}
-	result, session, err := rpcPost(ctx, client, endpoint, token, "", init)
+	result, session, err := RPCPost(ctx, client, endpoint, token, "", init)
 	if err != nil {
 		return Health{}, err
 	}
@@ -381,13 +414,13 @@ func mcpHandshake(ctx context.Context, endpoint, token string) (Health, error) {
 
 	// Best effort: servers that require the initialized notification ignore
 	// the failure of the list call below instead.
-	_, _, _ = rpcPost(ctx, client, endpoint, token, session,
+	_, _, _ = RPCPost(ctx, client, endpoint, token, session,
 		map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
 	call := map[string]any{
 		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
 		"params": map[string]any{"name": "list_instances", "arguments": map[string]any{}},
 	}
-	result, _, err = rpcPost(ctx, client, endpoint, token, session, call)
+	result, _, err = RPCPost(ctx, client, endpoint, token, session, call)
 	if err != nil {
 		return Health{}, err
 	}
@@ -411,9 +444,11 @@ func mcpHandshake(ctx context.Context, endpoint, token string) (Health, error) {
 	return h, nil
 }
 
-// rpcPost sends one JSON-RPC message and returns the result of the matching
-// response, plus the MCP session id the server assigned.
-func rpcPost(ctx context.Context, client *http.Client, endpoint, token, session string, payload any) (json.RawMessage, string, error) {
+// RPCPost sends one MCP JSON-RPC message over HTTP and returns the result of
+// the matching response, plus the MCP session id the server assigned. It is the
+// one client used by the hub handshake and the CLI (SSE or JSON bodies, a
+// bounded 4 MiB read and lenient envelope parsing).
+func RPCPost(ctx context.Context, client *http.Client, endpoint, token, session string, payload any) (json.RawMessage, string, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, session, err

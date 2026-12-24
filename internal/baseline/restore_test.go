@@ -68,6 +68,7 @@ func newRestoreEnv(t *testing.T) restoreEnv {
 	writeFixtureFile(t, filepath.Join(target, "old-world", "level.dat"), "prior target data")
 	writeFixtureFile(t, filepath.Join(target, "server.properties"), "level-name=old\n")
 	seedInstance(t, db, "i2", instance.STOPPED, "user", instRoot)
+	seedPorts(t, db, "i2", 1, 25567, 25375, 25576)
 
 	cache := filepath.Join(t.TempDir(), "cache")
 	b.CacheDir = cache
@@ -226,9 +227,10 @@ func TestGCVersusRestoreSerialization(t *testing.T) {
 		if !artifactExists(e.cache, jarSha) {
 			t.Error("artifact deleted despite the restore ref")
 		}
-		// config/mctest.yml is regenerated with the target's own secrets on
-		// restore, so it intentionally diverges from the captured manifest.
-		exclude := map[string]bool{"config/mctest.yml": true}
+		// config/mctest.yml is regenerated with the target's own secrets and
+		// server.properties/ops.json/whitelist.json are re-keyed to the target's
+		// identity on restore, so they intentionally diverge from the manifest.
+		exclude := map[string]bool{"config/mctest.yml": true, "server.properties": true, "ops.json": true, "whitelist.json": true}
 		got := treeHashMap(t, e.target)
 		want := map[string]string{}
 		for _, f := range append([]FileRecord{}, e.bl.Manifest.Files...) {
@@ -249,7 +251,7 @@ func TestGCVersusRestoreSerialization(t *testing.T) {
 		// regenerated mctest.yml.
 		extras := []string{}
 		for path := range got {
-			if _, ok := want[path]; !ok && path != "config/mctest.yml" {
+			if _, ok := want[path]; !ok && !exclude[path] {
 				extras = append(extras, path)
 			}
 		}
@@ -457,6 +459,7 @@ func TestRestoreRegeneratesBridgeSecrets(t *testing.T) {
 	writeFixtureFile(t, filepath.Join(target, "config", "mctest.yml"),
 		"instance: i2\ncraftwire_instance: 0-i2\ndevmcp_port: 12345\ndevmcp_token: target-token\n")
 	seedInstance(t, db, "i2", instance.STOPPED, "user", instRoot)
+	seedPorts(t, db, "i2", 1, 25567, 25375, 25576)
 
 	cache := filepath.Join(t.TempDir(), "cache")
 	b.CacheDir = cache
@@ -486,12 +489,123 @@ func TestRestoreRegeneratesBridgeSecrets(t *testing.T) {
 	if !strings.Contains(content, "instance: i2\n") {
 		t.Fatalf("restore did not re-key mctest.yml to the target: %q", content)
 	}
-	if !strings.Contains(content, "craftwire_instance: 0-i2") {
+	if !strings.Contains(content, "craftwire_instance: 1-i2") {
 		t.Fatalf("restore reused the source instance's craftwire name: %q", content)
 	}
-	if !strings.Contains(content, "devmcp_port: 0\n") {
+	if !strings.Contains(content, "devmcp_port: 25375\n") {
 		t.Fatalf("restore did not set the target's devmcp port: %q", content)
 	}
+}
+
+// TestRestoreKeepsTargetIdentity (#150): the baseline carries the source's
+// server-port, rcon/query endpoints and ops identities; the restored target
+// keeps its own port and identity files instead.
+func TestRestoreKeepsTargetIdentity(t *testing.T) {
+	e := newRestoreEnv(t) // target i2: slot 1, game 25567
+	writeFixtureFile(t, filepath.Join(e.target, "server.properties"),
+		"level-name=target\nserver-port=30000\nenable-rcon=true\nenable-query=true\nrcon.port=30001\nrcon.password=source-secret\n")
+	writeFixtureFile(t, filepath.Join(e.target, "ops.json"), `[{"uuid":"target","name":"TargetAdmin"}]`)
+	writeFixtureFile(t, filepath.Join(e.target, "whitelist.json"), `[{"uuid":"target","name":"TargetAdmin"}]`)
+
+	if err := e.restore(t); err != nil {
+		t.Fatal(err)
+	}
+
+	props, err := os.ReadFile(filepath.Join(e.target, "server.properties"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(props)
+	for _, want := range []string{"server-port=25567", "enable-rcon=false", "enable-query=false", "level-name=world"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("server.properties missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "server-port=25565") || strings.Contains(got, "server-port=30000") {
+		t.Errorf("source or stale target port kept:\n%s", got)
+	}
+	for _, name := range []string{"ops.json", "whitelist.json"} {
+		data, err := os.ReadFile(filepath.Join(e.target, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != `[{"uuid":"target","name":"TargetAdmin"}]` {
+			t.Errorf("%s = %s, want the target's own identity", name, data)
+		}
+	}
+}
+
+// TestRestoreAfterSwapOutcomes (#170): a baseline without config/ (an external
+// capture of an old server) restores and gets its bridge secrets written, and a
+// post-swap failure that cannot be rolled back is reported as RESTORE_PARTIAL
+// (the target was already replaced), not as a plain failure.
+func TestRestoreAfterSwapOutcomes(t *testing.T) {
+	setup := func(t *testing.T, srcFiles map[string]string) restoreEnv {
+		t.Helper()
+		b, db := newBaselineStore(t)
+		srcRoot := filepath.Join(t.TempDir(), "instances", "i1")
+		srcServer := filepath.Join(srcRoot, "server")
+		for rel, content := range srcFiles {
+			writeFixtureFile(t, filepath.Join(srcServer, filepath.FromSlash(rel)), content)
+		}
+		seedInstance(t, db, "i1", instance.STOPPED, "user", srcRoot)
+		bl, err := b.CaptureStopped(context.Background(), "i1", KindSnapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		instRoot := filepath.Join(t.TempDir(), "instances", "i2")
+		target := filepath.Join(instRoot, "server")
+		writeFixtureFile(t, filepath.Join(target, "old-world", "level.dat"), "prior target data")
+		seedInstance(t, db, "i2", instance.STOPPED, "user", instRoot)
+		seedPorts(t, db, "i2", 1, 25567, 25375, 25576)
+		cache := filepath.Join(t.TempDir(), "cache")
+		b.CacheDir = cache
+		for _, j := range bl.Manifest.Jars {
+			data, err := os.ReadFile(filepath.Join(srcServer, filepath.FromSlash(j.Path)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFixtureFile(t, filepath.Join(cache, j.SHA256), string(data))
+		}
+		return restoreEnv{b: b, db: db, bl: bl, target: target, cache: cache}
+	}
+
+	t.Run("missing config dir is created", func(t *testing.T) {
+		e := setup(t, map[string]string{
+			"world/level.dat": "baseline world",
+			"server.jar":      "fake server jar",
+		})
+		if err := e.restore(t); err != nil {
+			t.Fatalf("restore: %v", err)
+		}
+		data, err := os.ReadFile(filepath.Join(e.target, "config", "mctest.yml"))
+		if err != nil {
+			t.Fatalf("bridge secrets not written: %v", err)
+		}
+		if !strings.Contains(string(data), "instance: i2\n") {
+			t.Fatalf("mctest.yml not re-keyed to the target: %q", data)
+		}
+	})
+
+	t.Run("post-swap failure is RESTORE_PARTIAL", func(t *testing.T) {
+		// config is a regular file, so the bridge-secret rewrite fails only
+		// after the swap.
+		e := setup(t, map[string]string{
+			"config":          "not a directory",
+			"world/level.dat": "baseline world",
+			"server.jar":      "fake server jar",
+		})
+		err := e.restore(t)
+		if auth.CodeOf(err) != "RESTORE_PARTIAL" {
+			t.Fatalf("err = %v, want RESTORE_PARTIAL", err)
+		}
+		if _, err := os.Stat(filepath.Join(e.target, "world", "level.dat")); err != nil {
+			t.Fatalf("target was not swapped in: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(e.target, "old-world")); err == nil {
+			t.Fatal("prior target still in place: the swap should have happened")
+		}
+	})
 }
 
 // treeHashMap is treeHash as a path->sha map, useful for excluding files whose

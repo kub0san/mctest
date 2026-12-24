@@ -14,6 +14,19 @@ const javaClassMagic = 0xCAFEBABE
 // maxClassEntryBytes bounds how much of one class entry is inspected.
 var maxClassEntryBytes int64 = 64 << 20
 
+// RequiredJavaMajor is the Java major an instance needs to run serverJar: at
+// least minimum, raised to the jar's bytecode floor (class major - 44). It is
+// the instance's own Java, independent of which JDKs happen to be installed.
+func RequiredJavaMajor(serverJar string, minimum int) int {
+	if minimum <= 0 {
+		minimum = 21
+	}
+	if max, err := MaxClassMajor(serverJar); err == nil && max-44 > minimum {
+		return max - 44
+	}
+	return minimum
+}
+
 // Compatible reports whether a class-file major version runs on a runtime.
 // Java N supports majors up to N+44 (Java 21 -> 65, Java 25 -> 69).
 func Compatible(classMajor, runtimeMajor int) bool {

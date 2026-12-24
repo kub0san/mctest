@@ -29,9 +29,13 @@ func (c *apiClient) httpClient() *http.Client {
 	return &http.Client{Timeout: 30 * time.Second}
 }
 
+// maxResponseBytes bounds one API response body. Reading limit+1 lets do tell a
+// complete body from one the daemon would have cut off mid-JSON.
+const maxResponseBytes = 4 << 20
+
 // do performs one request. API errors surface as "<code>: <message>" (the
-// daemon's error body), so the CLI exits non-zero with the same code the API
-// reported.
+// daemon's §6.2 error envelope decoded), so the CLI exits non-zero with the same
+// code the API reported.
 func (c *apiClient) do(method, path string, body, out any) error {
 	var rd io.Reader
 	if body != nil {
@@ -56,11 +60,27 @@ func (c *apiClient) do(method, path string, body, out any) error {
 		return fmt.Errorf("DAEMON_UNREACHABLE: %w", err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return err
 	}
+	if len(data) > maxResponseBytes {
+		return fmt.Errorf("daemon response exceeds %d MiB and was truncated: narrow the query (limit/filter) and retry", maxResponseBytes>>20)
+	}
 	if resp.StatusCode >= 300 {
+		// The daemon always answers errors with the §6.2 envelope
+		// {"code","message",...}: decode it so the CLI prints "code: message"
+		// instead of the raw JSON.
+		var env struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(data, &env) == nil && env.Code != "" {
+			if env.Message != "" {
+				return fmt.Errorf("%s: %s", env.Code, env.Message)
+			}
+			return fmt.Errorf("%s", env.Code)
+		}
 		msg := strings.TrimSpace(string(data))
 		if msg == "" {
 			msg = resp.Status

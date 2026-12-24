@@ -51,7 +51,12 @@ func (h *DiagnosticsAPI) searchLogs(w http.ResponseWriter, r *http.Request) {
 		fail(w, "INVALID_REQUEST: cursor must be a non-negative integer")
 		return
 	}
-	chunk, err := h.D.SearchLogs(r.Context(), inst.ID, q, cursor)
+	limit, err := queryInt(r, "limit", logLimitDefault, logLimitMax)
+	if err != nil {
+		fail(w, "INVALID_REQUEST: limit must be a positive integer")
+		return
+	}
+	chunk, err := h.D.SearchLogs(r.Context(), inst.ID, q, cursor, limit)
 	if err != nil {
 		writeServiceError(w, err)
 		return

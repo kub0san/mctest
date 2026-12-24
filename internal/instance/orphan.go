@@ -146,45 +146,71 @@ func processImageName(h windows.Handle) (string, error) {
 	}
 }
 
+// unicodeStringHeader is the kernel-written UNICODE_STRING prefix of
+// ProcessCommandLineInformation: the two lengths, then the Buffer pointer at
+// the pointer-aligned offset (8 on 64-bit, 4 on 32-bit).
+type unicodeStringHeader struct {
+	Length        uint16
+	MaximumLength uint16
+	Buffer        *uint16
+}
+
 // processCommandLine reads the process command line via
 // NtQueryInformationProcess(ProcessCommandLineInformation). The kernel writes
-// a UNICODE_STRING header (Length, MaximumLength, Buffer pointer) followed by
-// the UTF-16 string data into the supplied buffer; it requires a buffer large
-// enough for header + data (a 64-byte buffer is sufficient in practice). The
-// result is length-counted, not NUL-terminated: copy exactly Length bytes
-// starting at Buffer; never call UTF16PtrToString on it.
+// a UNICODE_STRING header followed by the UTF-16 string data into the supplied
+// buffer. A real JVM command line is hundreds of bytes, so the buffer starts
+// large and grows with the size the kernel reports on STATUS_INFO_LENGTH_MISMATCH
+// instead of assuming a fixed small size.
 func processCommandLine(h windows.Handle) (string, error) {
-	const bufSize = 64
-	buf := make([]byte, bufSize)
-	var retLen uint32
-	if err := windows.NtQueryInformationProcess(
-		h, windows.ProcessCommandLineInformation,
-		unsafe.Pointer(&buf[0]), bufSize, &retLen); err != nil {
-		return "", fmt.Errorf("ntquery information process: %v", err)
+	bufSize := uint32(32 << 10)
+	const maxBufSize = 1 << 20 // a command line larger than this is not a server
+	for {
+		buf := make([]byte, bufSize)
+		var retLen uint32
+		err := windows.NtQueryInformationProcess(
+			h, windows.ProcessCommandLineInformation,
+			unsafe.Pointer(&buf[0]), bufSize, &retLen)
+		if err != nil {
+			// On STATUS_INFO_LENGTH_MISMATCH retLen is the required size;
+			// double when the kernel did not report one.
+			next := retLen
+			if next <= bufSize {
+				next = bufSize * 2
+			}
+			if next > maxBufSize {
+				return "", fmt.Errorf("ntquery information process: %v", err)
+			}
+			bufSize = next
+			continue
+		}
+		return parseCommandLine(buf, retLen), nil
 	}
-	if retLen < 16 {
-		return "", nil
+}
+
+// parseCommandLine copies the length-counted UTF-16 string out of the
+// UNICODE_STRING the kernel wrote at the start of buf. It is not
+// NUL-terminated, so it never calls UTF16PtrToString.
+func parseCommandLine(buf []byte, retLen uint32) string {
+	headerSize := uint32(unsafe.Sizeof(unicodeStringHeader{}))
+	if retLen < headerSize || uint32(len(buf)) < retLen {
+		return ""
 	}
-	length := uint16(buf[0]) | uint16(buf[1])<<8 // UNICODE_STRING.Length (bytes)
-	if length == 0 {
-		return "", nil
+	us := (*unicodeStringHeader)(unsafe.Pointer(&buf[0]))
+	if us.Length == 0 {
+		return ""
 	}
-	// Buffer pointer (8 bytes on 64-bit) at header offset 8. It points into
-	// buf itself, so compute the offset and slice the byte buffer directly
-	// (avoiding a uintptr -> unsafe.Pointer conversion that vet rejects).
+	// The Buffer pointer points into buf itself: compute the offset and slice
+	// the byte buffer directly (avoiding a uintptr -> unsafe.Pointer
+	// conversion that vet rejects).
 	base := uintptr(unsafe.Pointer(&buf[0]))
-	bufPtr := uintptr(0)
-	for i := 0; i < 8; i++ {
-		bufPtr |= uintptr(buf[8+i]) << (8 * i)
+	offset := uintptr(unsafe.Pointer(us.Buffer)) - base
+	if offset < uintptr(headerSize) || offset+uintptr(us.Length) > uintptr(retLen) {
+		return ""
 	}
-	offset := bufPtr - base
-	if length == 0 || offset+uintptr(length) > uintptr(retLen) {
-		return "", nil
-	}
-	units := make([]uint16, length/2)
+	units := make([]uint16, us.Length/2)
 	for i := range units {
 		ui := uintptr(i)
 		units[i] = uint16(buf[offset+2*ui]) | uint16(buf[offset+2*ui+1])<<8
 	}
-	return string(utf16.Decode(units)), nil
+	return string(utf16.Decode(units))
 }

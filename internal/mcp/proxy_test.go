@@ -19,6 +19,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"mctest/internal/daemon"
 	"mctest/internal/daemon/api"
 	"mctest/internal/daemon/auth"
 	"mctest/internal/daemon/sessions"
@@ -80,7 +81,10 @@ type testDaemon struct {
 	Admin     string
 }
 
-func newTestDaemon(t *testing.T) *testDaemon {
+// daemonOption adjusts the real test daemon before its HTTP handler is built.
+type daemonOption func(*api.Server, *store.Store, string)
+
+func newTestDaemon(t *testing.T, opts ...daemonOption) *testDaemon {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
@@ -97,6 +101,9 @@ func newTestDaemon(t *testing.T) *testDaemon {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Fake processes: never let a real host port (a leftover server on 25567)
+	// decide whether a start succeeds.
+	ports.SetBindCheckForTest(func(int) error { return nil })
 	lc := instance.NewLifecycle(st.DB(), ports, instance.LifecycleConfig{
 		MaxConcurrentInstances: 10,
 		RAMBudgetMB:            64 * 1024,
@@ -116,15 +123,19 @@ func newTestDaemon(t *testing.T) *testDaemon {
 	})
 	ev := ws.NewEventBus(st.DB())
 	srv := &api.Server{
-		Auth:       a,
-		Sessions:   sm,
-		Lifecycle:  lc,
-		Tickets:    ws.NewTicketIssuer(),
-		Events:     ev,
-		ConfigPath: filepath.Join(dir, "config.toml"),
-		DataRoot:   dir,
-		Port:       24817,
-		StartedAt:  time.Now(),
+		Auth:        a,
+		Sessions:    sm,
+		Lifecycle:   lc,
+		Tickets:     ws.NewTicketIssuer(),
+		Events:      ev,
+		Diagnostics: &daemon.Diagnostics{Store: st, DataRoot: dir},
+		ConfigPath:  filepath.Join(dir, "config.toml"),
+		DataRoot:    dir,
+		Port:        24817,
+		StartedAt:   time.Now(),
+	}
+	for _, opt := range opts {
+		opt(srv, st, dir)
 	}
 	d := &testDaemon{
 		t: t, dir: dir, Store: st, Auth: a, Sessions: sm, Lifecycle: lc, Events: ev,
@@ -373,6 +384,31 @@ func TestProxySessionLifecycle(t *testing.T) {
 
 // TestNoAdminToolsExposed: exactly the design §16.3 tools, no admin or shell
 // capability and nothing outside the list.
+// TestHTTPClientRejectsOversizedResponse: a body past the 4 MiB cap must fail
+// with a truncation error, not silently decode a partial payload.
+func TestHTTPClientRejectsOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write(bytes.Repeat([]byte("a"), (4<<20)+1))
+	}))
+	defer srv.Close()
+
+	_, err := NewHTTPClient(srv.URL, nil).Call(context.Background(), http.MethodGet, "/big", nil)
+	if err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("oversized response error = %v, want a truncation error", err)
+	}
+}
+
+// TestWaitTimeoutFitsProxyTimeout (#175): the daemon may hold a maximum wait
+// for waitTimeoutMax, so the proxy's own HTTP timeout must be comfortably
+// larger or the transport aborts the wait before the daemon answers.
+func TestWaitTimeoutFitsProxyTimeout(t *testing.T) {
+	got := NewHTTPClient("http://127.0.0.1:1", nil).httpClient().Timeout
+	maxWait := time.Duration(waitTimeoutMax) * time.Millisecond
+	if got < maxWait+5*time.Second {
+		t.Fatalf("proxy timeout = %s, want at least %s above the %s max wait", got, maxWait+5*time.Second, maxWait)
+	}
+}
+
 func TestNoAdminToolsExposed(t *testing.T) {
 	d := newTestDaemon(t)
 	p := startProxy(t, d, d.mintAgent(t, "tools", false), nil)

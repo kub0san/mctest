@@ -2,6 +2,8 @@ package fsutil
 
 import (
 	"archive/zip"
+	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,6 +77,71 @@ func TestExtractZipRejectsUnsafeEntries(t *testing.T) {
 				t.Fatal("traversal entry escaped the destination")
 			}
 		})
+	}
+}
+
+// TestExtractOneEnforcesActualBytes: the budget is enforced on the bytes the
+// reader actually yields, so a stream that expands past the declared size is
+// still stopped and leaves nothing on disk. A full archive cannot exercise
+// this: archive/zip itself rejects reads past the declared size.
+func TestExtractOneEnforcesActualBytes(t *testing.T) {
+	dir := t.TempDir()
+	read := func(n int) io.Reader { return bytes.NewReader(make([]byte, n)) }
+
+	t.Run("per-entry cap", func(t *testing.T) {
+		target := filepath.Join(dir, "entry.bin")
+		n, err := extractOne("entry.bin", read(2048), target, 1024, 1<<20)
+		if n != 0 || err == nil || !strings.Contains(err.Error(), "ENTRY_TOO_LARGE") {
+			t.Fatalf("n=%d err=%v, want ENTRY_TOO_LARGE", n, err)
+		}
+		if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+			t.Fatalf("oversized entry left on disk: %v", statErr)
+		}
+	})
+
+	t.Run("running expanded budget", func(t *testing.T) {
+		target := filepath.Join(dir, "expanded.bin")
+		n, err := extractOne("expanded.bin", read(900), target, 1024, 500)
+		if n != 0 || err == nil || !strings.Contains(err.Error(), "EXPANDED_TOO_LARGE") {
+			t.Fatalf("n=%d err=%v, want EXPANDED_TOO_LARGE", n, err)
+		}
+		if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+			t.Fatalf("over-budget entry left on disk: %v", statErr)
+		}
+	})
+
+	t.Run("within budget", func(t *testing.T) {
+		target := filepath.Join(dir, "ok.bin")
+		n, err := extractOne("ok.bin", read(300), target, 1024, 500)
+		if err != nil || n != 300 {
+			t.Fatalf("n=%d err=%v, want 300 bytes written", n, err)
+		}
+	})
+}
+
+// TestExtractZipRejectsReservedDeviceNames: a segment that Windows resolves to
+// a device is refused, however it is cased or extended, so an archive can never
+// write to a device.
+func TestExtractZipRejectsReservedDeviceNames(t *testing.T) {
+	lim := ExtractLimits{MaxExpandedBytes: 1 << 20, MaxEntryBytes: 1 << 20}
+	for _, name := range []string{"CON", "con.txt", "aux/config.yml", "world/LPT1/level.dat", "NUL ", "com9.log"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			src := filepath.Join(dir, "in.zip")
+			writeZip(t, src, zipEntry{name: name, content: []byte("x")})
+			err := ExtractZip(src, filepath.Join(dir, "out"), lim)
+			if err == nil || !strings.Contains(err.Error(), "UNSAFE_ENTRY") {
+				t.Fatalf("err = %v, want UNSAFE_ENTRY", err)
+			}
+		})
+	}
+
+	// Look-alikes that are not devices still extract.
+	dir := t.TempDir()
+	src := filepath.Join(dir, "in.zip")
+	writeZip(t, src, zipEntry{name: "console/COM10.txt", content: []byte("ok")})
+	if err := ExtractZip(src, filepath.Join(dir, "out"), lim); err != nil {
+		t.Fatalf("non-device name rejected: %v", err)
 	}
 }
 

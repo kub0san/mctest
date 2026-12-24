@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -88,13 +87,12 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 	}
 	// Bind the singleton BEFORE any recovery: a second daemon must fail here,
 	// before Reconcile can mark a live daemon's operations failed or destroy
-	// its instances, never after.
-	ln, lerr := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.DaemonPort))
-	if lerr != nil {
-		if addrInUse(lerr) {
-			return fmt.Errorf("mctest daemon already running on 127.0.0.1:%d: check GET http://127.0.0.1:%d/api/v1/health", cfg.DaemonPort, cfg.DaemonPort)
-		}
-		return lerr
+	// its instances, never after. This goes through api.Server.Listen, the
+	// same path the tests exercise, so the two cannot drift.
+	bind := &api.Server{Port: cfg.DaemonPort}
+	ln, err := bind.Listen(ctx)
+	if err != nil {
+		return err
 	}
 	defer ln.Close()
 	eu := eula.New(filepath.Join(dataRoot, "eula-acceptance.json"), eula.Text)
@@ -249,10 +247,13 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 			"paper": paperFill,
 			"leaf":  leafFill,
 		},
-		Java:            javaMgr,
-		JavaMinMajor:    21,
-		Catalog:         catalog,
-		Profile:         instance.DefaultProfile(),
+		Java:         javaMgr,
+		JavaMinMajor: 21,
+		Catalog:      catalog,
+		Profile:      instance.DefaultProfile(),
+		// ops.json is generated from the configured identities, never empty
+		// and never the wholesale legacy file (design 11).
+		Ops:             cfg.AllowedPlayerIdentities,
 		Eula:            eu.Status,
 		StartProcess:    startProcess,
 		JarCacheDir:     jarCacheDir,
@@ -273,6 +274,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		DataRoot:            dataRoot,
 		Registry:            project.NewRegistry(cfg.ProjectRegistry).WithOverrides(projectOverrides(cfg.ProjectOverrides)),
 		MaxConcurrentBuilds: cfg.MaxConcurrentBuilds,
+		MaxBuildsPerProject: cfg.RetentionMaxProjectBuilds,
 		Java:                javaMgr,
 		ApprovedRoots:       cfg.ApprovedRoots,
 		CacheDir:            filepath.Join(jarCacheDir, "custom"),
@@ -287,6 +289,11 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 			return err
 		},
 	})
+
+	// WS tickets share one issuer with the daemon so revoke/rotate can also
+	// terminate the credential's live streams (not just block new tickets).
+	tickets := ws.NewTicketIssuer().WithCheck(a.CredentialStillExists)
+	a.OnStreamCancel = tickets.CancelStreams
 
 	srv := &api.Server{
 		Auth:        a,
@@ -307,7 +314,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		Recovery:    rec,
 		Diagnostics: diagnostics,
 		Baselines:   baselines,
-		Tickets:     ws.NewTicketIssuer().WithCheck(a.CredentialStillExists),
+		Tickets:     tickets,
 		Events:      events,
 		ConfigPath:  cfgPath,
 		DataRoot:    dataRoot,
@@ -315,6 +322,7 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		StartedAt:   time.Now(),
 		Eula:        eu,
 		Hub:         diagnostics.Hub,
+		Streams:     ws.NewStreamLimit(ws.DefaultStreamLimit),
 		Shutdown:    func() error { cancel(); return nil },
 	}
 	// Periodic verified backups along the same path the recovery test uses.
@@ -357,15 +365,6 @@ func daemonStopBudget(cfg config.Config) time.Duration {
 	return time.Duration(per)*time.Second + 60*time.Second
 }
 
-func addrInUse(err error) bool {
-	if errors.Is(err, syscall.EADDRINUSE) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "only one usage of each socket address") ||
-		strings.Contains(msg, "address already in use")
-}
-
 func pidFilePath(root string) string { return filepath.Join(root, "daemon.pid") }
 
 // serverProcessSeams is the one supervised launch/stop used by the daemon and
@@ -376,10 +375,7 @@ func serverProcessSeams(dataRoot string, javaMgr *provision.JavaMgr, sup *instan
 	func(context.Context, instance.Process, time.Duration) error,
 ) {
 	start := func(ctx context.Context, inst instance.Instance) (instance.Process, error) {
-		major := 21
-		if max, err := provision.MaxClassMajor(filepath.Join(inst.WorkingDir(dataRoot), "server.jar")); err == nil && max-44 > major {
-			major = max - 44
-		}
+		major := provision.RequiredJavaMajor(filepath.Join(inst.WorkingDir(dataRoot), "server.jar"), 21)
 		rt, err := javaMgr.Resolve(major)
 		if err != nil {
 			return nil, err
@@ -517,19 +513,45 @@ func daemonStart(args []string, stdout io.Writer) error {
 		return err
 	}
 	pid := cmd.Process.Pid
+	// Track the daemon before waiting: a failure after this point must never
+	// leave a running daemon that `daemon stop` cannot find.
 	if err := writePIDFile(root, pid); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		return err
 	}
 	_ = cmd.Process.Release()
-	deadline := time.Now().Add(15 * time.Second)
+	return awaitDaemonHealth(base, pid, root, stdout, daemonStartHealthBudget, daemonUp, processAlive)
+}
+
+// daemonStartHealthBudget bounds waiting for a detached daemon to answer
+// health. A cold start runs recovery over the whole data root first, which can
+// take far longer than the old fixed 15 s on a large root.
+const daemonStartHealthBudget = 60 * time.Second
+
+// daemonStartPoll is the health retry cadence while starting.
+const daemonStartPoll = 100 * time.Millisecond
+
+// awaitDaemonHealth waits for base to answer health, bounded by budget. It is
+// status-aware: an exited process fails immediately (and its pid file is
+// dropped), while a process still alive at the deadline is reported as
+// started-but-not-healthy instead of a failure that would spawn a duplicate.
+func awaitDaemonHealth(base string, pid int, root string, stdout io.Writer, budget time.Duration,
+	up func(string) bool, alive func(int) bool) error {
+	deadline := time.Now().Add(budget)
 	for time.Now().Before(deadline) {
-		if daemonUp(base) {
+		if up(base) {
 			fmt.Fprintf(stdout, "daemon started (pid %d)\n", pid)
 			return nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		if !alive(pid) {
+			_ = os.Remove(pidFilePath(root))
+			return fmt.Errorf("daemon exited before becoming healthy at %s; see %s", base, filepath.Join(root, "logs", "daemon.log"))
+		}
+		time.Sleep(daemonStartPoll)
 	}
-	return fmt.Errorf("daemon did not become healthy at %s", base)
+	fmt.Fprintf(stdout, "daemon started (pid %d) but not yet healthy at %s\n", pid, base)
+	return nil
 }
 
 // processAlive checks a pid without assuming it is our child.
@@ -589,11 +611,14 @@ func readPIDFile(root string) (int, time.Time, error) {
 // every server within the configured per-server timeout, then exit) and waits
 // for the process to go. --force terminates immediately instead, skipping the
 // graceful wait and the documented risk that world data is not flushed.
+// --graceful-only fails instead of terminating when the graceful path cannot
+// complete, so callers such as the desktop restart never kill live servers.
 func daemonStop(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("daemon stop", flag.ContinueOnError)
 	e := &cliEnv{}
 	addGlobalFlags(fs, e)
 	force := fs.Bool("force", false, "terminate immediately instead of the graceful shutdown")
+	gracefulOnly := fs.Bool("graceful-only", false, "fail instead of terminating when a graceful shutdown is impossible")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -627,6 +652,9 @@ func daemonStop(args []string, stdout io.Writer) error {
 	// server and exits. The handler answers 202 immediately.
 	client := &apiClient{base: e.baseURL(root), token: e.resolveToken(root)}
 	if err := client.do(http.MethodPost, "/api/v1/shutdown", nil, nil); err != nil {
+		if *gracefulOnly {
+			return fmt.Errorf("daemon did not shut down gracefully (%w); it was left running so its servers are not killed", err)
+		}
 		// An older daemon without the endpoint: fall back to a hard stop with a
 		// warning instead of leaving it running.
 		fmt.Fprintf(stdout, "daemon shutdown request failed (%v); terminating\n", err)
@@ -640,6 +668,9 @@ func daemonStop(args []string, stdout io.Writer) error {
 	cfg, _ := config.Load(configPath(root)) // defaults when missing/invalid
 	budget := daemonStopBudget(cfg)
 	if err := waitExit(pid, budget); err != nil {
+		if *gracefulOnly {
+			return fmt.Errorf("daemon did not exit within %s (%w); it was left running so its servers are not killed", budget, err)
+		}
 		fmt.Fprintf(stdout, "daemon did not exit within %s; terminating\n", budget)
 		if err := terminate(pid, 10*time.Second); err != nil {
 			return err
@@ -696,8 +727,11 @@ func waitExit(pid int, budget time.Duration) error {
 // the evidence could not be read (e.g. access denied). Both are reported for
 // an admin decision: CheckOrphan never auto-kills or auto-adopts. After a
 // daemon restart the in-memory proc table is empty, so there is nothing to
-// audit until processes are (re)launched; cross-restart detection requires the
-// creation time to be persisted (follow-up).
+// audit until processes are (re)launched.
+// shortcut: cross-restart orphan detection needs the spawn evidence (pid,
+// exe, creation time, command line) persisted in the store; until a persisted
+// ProcRecord lands this audit only sees processes this daemon launched.
+// Upgrade when process records survive a daemon restart.
 func reportStartupOrphans(ctx context.Context, lc *instance.Lifecycle, stdout io.Writer) {
 	insts, err := lc.List(ctx)
 	if err != nil {
@@ -726,7 +760,7 @@ func reportStartupOrphans(ctx context.Context, lc *instance.Lifecycle, stdout io
 			PID:     src.PID(),
 			Exe:     src.Exe(),
 			Created: src.Created(),
-			Cmdline: "server.jar",
+			Cmdline: src.Cmdline(),
 		})
 		switch {
 		case err != nil:

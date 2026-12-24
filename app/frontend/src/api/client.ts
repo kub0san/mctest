@@ -60,9 +60,15 @@ async function apiErrorFrom(resp: Response): Promise<ApiError> {
     const [code, ...rest] = text.split(":");
     payload = { code: code.trim(), message: rest.join(":").trim() };
   }
+  // Some handlers (hub ensure) write {"error": "..."} instead of the envelope.
+  const errorField = (payload as { error?: unknown }).error;
   return new ApiError({
     code: payload.code || CODE_BY_STATUS[resp.status] || `HTTP_${resp.status}`,
-    message: payload.message || text.trim() || `HTTP ${resp.status}`,
+    message:
+      payload.message ||
+      (typeof errorField === "string" ? errorField : "") ||
+      text.trim() ||
+      `HTTP ${resp.status}`,
     status: resp.status,
     retryable: payload.retryable,
     diagnostics: payload.diagnostics,
@@ -99,6 +105,12 @@ function abortError(): Error {
 /** isTerminalOperation mirrors instance.Operation.Terminal on the Go side. */
 export function isTerminalOperation(op: T.Operation): boolean {
   return op.State === "succeeded" || op.State === "failed";
+}
+
+/** operationError is a failed operation's daemon code and message, else null. */
+export function operationError(op: T.Operation): string | null {
+  if (op.State !== "failed") return null;
+  return op.Error ? `${op.Error.Code}: ${op.Error.Message}` : `operation ${op.ID} failed`;
 }
 
 /**
@@ -223,7 +235,7 @@ export function createClient(baseURL: string, token: string) {
           body: { kind } satisfies T.SnapshotRequest,
         }),
       reset: (id: string, req: T.ResetRequest) =>
-        request<T.Operation>("POST", `/instances/${enc(id)}/reset`, { body: req }),
+        request<T.ResetSummary>("POST", `/instances/${enc(id)}/reset`, { body: req }),
     },
 
     provisioning: {
@@ -242,6 +254,7 @@ export function createClient(baseURL: string, token: string) {
     },
 
     baselines: {
+      /** The daemon currently ignores the instance query; pages filter rows. */
       list: (instanceId?: string) =>
         request<T.Baseline[]>("GET", "/baselines", { query: { instance: instanceId } }),
       create: (req: T.BaselineRequest) => request<T.Operation>("POST", "/baselines", { body: req }),
@@ -251,10 +264,11 @@ export function createClient(baseURL: string, token: string) {
     },
 
     projects: {
-      list: () => request<T.Project[]>("GET", "/projects"),
-      build: (id: string) => request<T.Operation>("POST", `/projects/${enc(id)}/build`),
+      list: () => request<T.ProjectsPage>("GET", "/projects"),
+      build: (id: string) => request<T.BuildArtifact>("POST", `/projects/${enc(id)}/build`),
+      // Deploy is synchronous on the daemon and answers 204: nothing to poll.
       deploy: (instanceId: string, jarPath: string) =>
-        request<T.Operation>("POST", `/instances/${enc(instanceId)}/deploy`, {
+        request<void>("POST", `/instances/${enc(instanceId)}/deploy`, {
           body: { jar_path: jarPath },
         }),
     },

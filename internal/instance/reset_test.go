@@ -430,6 +430,43 @@ func TestResetAbortsWhenStateChangesDuringSnapshot(t *testing.T) {
 	mustExist(t, filepath.Join(f.serverDir, "plugins", "Essentials", "userdata", "x.yml"))
 }
 
+// TestWorldResetDoesNotHoldLifecycleLock: the safety snapshot and the deletion
+// run outside the daemon-wide lock, and the instance stays claimed meanwhile so
+// a destroy cannot race the reset's deletion (#167).
+func TestWorldResetDoesNotHoldLifecycleLock(t *testing.T) {
+	f := newResetFixture(t)
+	inSnapshot := make(chan struct{})
+	release := make(chan struct{})
+	f.onSnapshot = func() {
+		close(inSnapshot)
+		<-release
+	}
+	done := make(chan error, 1)
+	go func() { done <- f.r.WorldReset(f.ctx, f.id, false, nil) }()
+	<-inSnapshot
+
+	destroyRes := make(chan error, 1)
+	go func() {
+		_, err := f.lc.Destroy(f.ctx, f.id)
+		destroyRes <- err
+	}()
+	select {
+	case err := <-destroyRes:
+		if got := auth.CodeOf(err); got != "INVALID_STATE" {
+			t.Errorf("destroy during reset: err = %v (code %q), want INVALID_STATE", err, got)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		<-done
+		t.Fatal("destroy blocked behind WorldReset: the daemon-wide lock is held during the safety snapshot")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	mustNotExist(t, filepath.Join(f.serverDir, "world"))
+}
+
 // TestDeleteBoundaryPreservesWorldOnError: a failure before the boundary (the
 // safety snapshot) leaves the world complete; a failure after it reports what
 // was deleted and what remains.

@@ -1,19 +1,20 @@
 // Projects: the registered project builds and their artifacts, plus the
-// deploy control. Rows come from GET /projects; the Go shape is not published
-// yet, so projectRow reads only the fields this page needs and ignores the
-// rest. Builds start an operation through the typed client and poll it.
+// deploy control. GET /projects answers {projects:[{dir,task,jar_glob,
+// timeout_ns}]} - rows carry no id, so it is derived from the directory's base
+// name exactly like project.Entry.ID. Builds return a BuildArtifact (not an
+// operation) and deploy answers 204: neither is polled.
 
 import { useCallback, useEffect, useState } from "react";
-import type { Client } from "../api/client";
-import type { Instance, Project } from "../api/types";
-import {
-  DeployControl,
-  OperationView,
-  useOperationRun,
-  type BuildOutput,
-} from "../components/DeployControl";
+import { FolderKanban } from "lucide-react";
+import { ApiError, type Client } from "../api/client";
+import type { BuildArtifact, Instance, Project } from "../api/types";
+import { DeployControl, type BuildOutput } from "../components/DeployControl";
+import { Button } from "../components/ui/Button";
+import { EmptyState } from "../components/ui/EmptyState";
+import { Panel } from "../components/ui/Panel";
+import { Table, TBody, TD, TH, THead, TR } from "../components/ui/Table";
 import { StateView } from "../ui/StateView";
-import { classifyError, empty, loading, type ViewState } from "../ui/state";
+import { classifyError, loading, type ViewState } from "../ui/state";
 
 /** ProjectRow is the slice of GET /projects this page renders. */
 interface ProjectRow {
@@ -21,42 +22,24 @@ interface ProjectRow {
   dir: string;
   task: string;
   jarGlob: string;
-  outputs: BuildOutput[];
+}
+
+/** projectID mirrors project.Entry.ID: the base name of the directory. */
+export function projectID(dir: string): string {
+  const parts = dir.split(/[\\/]+/).filter(Boolean);
+  return parts[parts.length - 1] ?? dir;
 }
 
 /** projectRow narrows one wire row; unknown fields are ignored. */
 function projectRow(raw: Project): ProjectRow {
   const text = (v: unknown) => (typeof v === "string" ? v : "");
-  const builds = Array.isArray(raw.builds) ? raw.builds : [];
-  const outputs: BuildOutput[] = [];
-  for (const entry of builds) {
-    const row: Record<string, unknown> | null =
-      typeof entry === "string"
-        ? { path: entry }
-        : entry && typeof entry === "object"
-          ? (entry as Record<string, unknown>)
-          : null;
-    if (!row) continue;
-    const path = text(row.path) || text(row.jar_path);
-    // A failed build has no output to deploy.
-    const state = text(row.state) || text(row.status);
-    if (!path || (state && state !== "succeeded")) continue;
-    outputs.push({ path, label: text(row.label) || path });
-  }
+  const dir = text(raw.dir);
   return {
-    id: text(raw.id),
-    dir: text(raw.dir),
+    id: projectID(dir),
+    dir,
     task: text(raw.task),
     jarGlob: text(raw.jar_glob),
-    outputs,
   };
-}
-
-/** uniqueOutputs dedupes artifacts across projects by jar path. */
-function uniqueOutputs(rows: ProjectRow[]): BuildOutput[] {
-  const byPath = new Map<string, BuildOutput>();
-  for (const row of rows) for (const output of row.outputs) byPath.set(output.path, output);
-  return [...byPath.values()];
 }
 
 interface ProjectsData {
@@ -77,19 +60,19 @@ export interface ProjectsProps {
 export function Projects({ client, credentialClass, stale, refreshKey = 0 }: ProjectsProps) {
   const [state, setState] = useState<ViewState<ProjectsData>>(loading());
   const [attempt, setAttempt] = useState(0);
+  // Built artifacts are the only artifact source the wire offers: GET
+  // /projects carries no builds, so they accumulate from build replies.
+  const [artifacts, setArtifacts] = useState<BuildOutput[]>([]);
 
   useEffect(() => {
     let cancelled = false;
     // A refetch keeps the current rows on screen; only the first load is loading.
     setState((prev) => (prev.kind === "ready" ? prev : loading()));
     Promise.all([client.projects.list(), client.instances.list()])
-      .then(([projects, instances]) => {
+      .then(([page, instances]) => {
         if (cancelled) return;
-        if (projects.length === 0) {
-          setState(empty());
-          return;
-        }
-        setState({ kind: "ready", data: { rows: projects.map(projectRow), instances } });
+        const rows = (page.projects ?? []).map(projectRow);
+        setState({ kind: "ready", data: { rows, instances } });
       })
       .catch((err: unknown) => {
         if (!cancelled) setState(classifyError(err));
@@ -100,80 +83,155 @@ export function Projects({ client, credentialClass, stale, refreshKey = 0 }: Pro
   }, [client, refreshKey, attempt]);
 
   const reload = useCallback(() => setAttempt((n) => n + 1), []);
-  const artifacts = state.kind === "ready" ? uniqueOutputs(state.data.rows) : [];
+  const addArtifact = useCallback((artifact: BuildArtifact) => {
+    if (!artifact.path) return;
+    setArtifacts((prev) =>
+      prev.some((a) => a.path === artifact.path)
+        ? prev
+        : [...prev, { path: artifact.path, label: artifact.path }],
+    );
+  }, []);
 
   return (
-    <section>
-      <h2>Projects</h2>
+    <section className="page-stack">
       {stale && <p role="alert">{stale}</p>}
       <StateView state={state} label="projects">
-        {(data) => (
-          <>
-            {data.rows.map((row) => (
-              <ProjectCard
-                key={row.id}
-                client={client}
-                row={row}
-                credentialClass={credentialClass}
-                onBuilt={reload}
+        {(data) =>
+          data.rows.length === 0 ? (
+            <Panel title="Projects">
+              <EmptyState
+                icon={FolderKanban}
+                title="No projects registered"
+                description="Add project directories to the daemon's config to build and deploy them."
               />
-            ))}
-            <DeployControl
-              client={client}
-              artifacts={artifacts}
-              instances={data.instances}
-              credentialClass={credentialClass}
-            />
-          </>
-        )}
+            </Panel>
+          ) : (
+            <>
+              <Panel title="Projects">
+                <Table>
+                  <THead>
+                    <TR>
+                      <TH>Project</TH>
+                      <TH>Directory</TH>
+                      <TH>Task</TH>
+                      <TH>Build</TH>
+                    </TR>
+                  </THead>
+                  <TBody>
+                    {data.rows.map((row) => (
+                      <ProjectRows
+                        key={row.id}
+                        client={client}
+                        row={row}
+                        credentialClass={credentialClass}
+                        onBuilt={addArtifact}
+                        onReload={reload}
+                      />
+                    ))}
+                  </TBody>
+                </Table>
+              </Panel>
+              <DeployControl
+                client={client}
+                artifacts={artifacts}
+                instances={data.instances}
+                credentialClass={credentialClass}
+              />
+            </>
+          )
+        }
       </StateView>
     </section>
   );
 }
 
-function ProjectCard({
+/** errorText keeps the daemon's code visible next to its message. */
+function errorText(err: Error): string {
+  return err instanceof ApiError ? `${err.code}: ${err.message}` : err.message;
+}
+
+function ProjectRows({
   client,
   row,
   credentialClass,
   onBuilt,
+  onReload,
 }: {
   client: Client;
   row: ProjectRow;
   credentialClass: string;
-  onBuilt: () => void;
+  onBuilt: (artifact: BuildArtifact) => void;
+  onReload: () => void;
 }) {
-  const { run, start } = useOperationRun(client);
-  const busy = run.kind === "running";
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+  const [artifact, setArtifact] = useState<BuildArtifact | null>(null);
+
   // Only a scope denial on an agent credential means "needs allow_build";
   // other 4xx (404, 409, ...) are real errors and keep their own message.
   const buildDenied =
-    run.kind === "blocked" &&
-    run.code === "FORBIDDEN_SCOPE" &&
-    run.status === 403 &&
+    error instanceof ApiError &&
+    error.code === "FORBIDDEN_SCOPE" &&
+    error.status === 403 &&
     credentialClass === "agent";
 
   const build = async () => {
-    const done = await start(() => client.projects.build(row.id));
-    if (done?.State === "succeeded") onBuilt();
+    setBusy(true);
+    setError(null);
+    setArtifact(null);
+    try {
+      const built = await client.projects.build(row.id);
+      setArtifact(built);
+      onBuilt(built);
+      onReload();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
-    <article
-      data-testid="project-card"
-      style={{ border: "1px solid #253052", borderRadius: 6, padding: "0.75rem 1rem", margin: "0.5rem 0" }}
-    >
-      <strong data-testid="project-id">{row.id}</strong>
-      <div>{row.dir}</div>
-      <div data-testid="project-task" style={{ color: "#7f8bb5" }}>
-        task {row.task} · {row.jarGlob}
-      </div>
-      <button onClick={() => void build()} disabled={busy} aria-label={`Build ${row.id}`}>
-        Build
-      </button>
-      <OperationView run={run} />
-      {buildDenied && (
-        <p role="status">Builds need allow_build for agent credentials; ask an admin to mint one.</p>
+    <>
+      <TR data-testid="project-card">
+        <TD>
+          <strong data-testid="project-id">{row.id}</strong>
+        </TD>
+        <TD>{row.dir}</TD>
+        <TD data-testid="project-task">
+          {row.task} · {row.jarGlob}
+        </TD>
+        <TD>
+          <Button
+            size="sm"
+            onClick={() => void build()}
+            disabled={busy}
+            loading={busy}
+            aria-label={`Build ${row.id}`}
+          >
+            Build
+          </Button>
+        </TD>
+      </TR>
+      {(busy || error || artifact) && (
+        <TR>
+          <TD colSpan={4}>
+            {busy && <p role="status">Building {row.id}…</p>}
+            {artifact && <p role="status">Built {artifact.path}</p>}
+            {error &&
+              (buildDenied ? (
+                <>
+                  <p role="alert">Access denied: {error.message}</p>
+                  <p role="status">
+                    Builds need allow_build for agent credentials; ask an admin to mint one.
+                  </p>
+                </>
+              ) : (
+                <p role="alert">{errorText(error)}</p>
+              ))}
+          </TD>
+        </TR>
       )}
-    </article>
+    </>
   );
 }

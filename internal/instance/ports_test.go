@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"net"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -199,15 +198,63 @@ func TestForeignClaimPerPort(t *testing.T) {
 	}
 
 	for _, port := range []int{slot.Game, slot.DevMCP, slot.PaperWS} {
-		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-		if err != nil {
-			t.Fatalf("listen %d: %v", port, err)
+		// OccupyStart must consult the bind check per port and name the one that
+		// is taken. A fake check keeps the test off real host ports (a leftover
+		// server on a slot port would otherwise fail the listener, not the test).
+		pm.bind = func(p int) error {
+			if p == port {
+				return fmt.Errorf("address in use")
+			}
+			return nil
 		}
-		err = pm.OccupyStart(ctx, "temp-claim")
-		l.Close()
+		err = pm.OccupyStart(ctx, s.DB(), "temp-claim")
 		if err == nil || !strings.Contains(err.Error(), "PORT_UNAVAILABLE") || !strings.Contains(err.Error(), fmt.Sprint(port)) {
 			t.Fatalf("port %d: err = %v, want PORT_UNAVAILABLE naming it", port, err)
 		}
+	}
+}
+
+// A rolled-back AllocateTx or ReleaseTx must not desync OccupyStart from the
+// ports table: the DB is the only authority.
+func TestOccupyStartFollowsRolledBackTransactions(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	pm, _ := NewPorts(8)
+	pm.bind = func(int) error { return nil } // host ports are irrelevant here
+	ctx := context.Background()
+
+	// Allocate in a transaction that rolls back: no ghost reservation.
+	tx := beginTx(t, s.DB())
+	if _, err := pm.AllocateTx(ctx, tx, "never-committed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := pm.OccupyStart(ctx, s.DB(), "never-committed"); err == nil {
+		t.Fatal("rolled-back allocation left a ghost reservation")
+	}
+
+	// Release in a transaction that rolls back: the DB row still holds it.
+	tx = beginTx(t, s.DB())
+	if _, err := pm.AllocateTx(ctx, tx, "still-held"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	tx = beginTx(t, s.DB())
+	if err := pm.ReleaseTx(ctx, tx, "still-held"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := pm.OccupyStart(ctx, s.DB(), "still-held"); err != nil {
+		t.Fatalf("rolled-back release hid a live reservation: %v", err)
 	}
 }
 

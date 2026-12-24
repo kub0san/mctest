@@ -93,6 +93,12 @@ Section
     
     !insertmacro wails.files
 
+    # The desktop auto-starts the daemon, so the installer must ship it too;
+    # locateDaemon finds it next to the app executable.
+    !ifdef ARG_MCTEST_DAEMON_BINARY
+        File "/oname=mctest.exe" "${ARG_MCTEST_DAEMON_BINARY}"
+    !endif
+
     CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
     CreateShortCut "$DESKTOP\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
 
