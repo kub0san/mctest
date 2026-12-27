@@ -182,10 +182,19 @@ type CreateRequest struct {
 	ExcludePlugins  []string
 	WorldSource     WorldSource
 	CustomJarPath   string
-	Owner           string
-	CredentialID    string
-	SessionID       string
-	Migration       bool
+	// Ops and Whitelist* override the daemon's provisioning profile for one
+	// instance (nil/omitted keeps the daemon defaults).
+	Ops              []string
+	Whitelist        *bool
+	WhitelistPlayers []string
+	Owner            string
+	CredentialID     string
+	SessionID        string
+	Migration        bool
+	// SlotHolder is the instance id whose reserved pool slot this create
+	// adopts instead of allocating a new one. It is only honoured for a
+	// migration create by the internal principal (#37).
+	SlotHolder string
 }
 
 // UnmarshalJSON defaults Autostart to true when the field is omitted, per

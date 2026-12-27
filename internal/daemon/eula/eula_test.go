@@ -1,6 +1,7 @@
 package eula
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -60,5 +61,29 @@ func TestEulaHashComparison(t *testing.T) {
 	}
 	if st.Accepted || st.Reason != "EULA_TEXT_CHANGED" {
 		t.Fatalf("changed EULA text: %+v, want not accepted with EULA_TEXT_CHANGED", st)
+	}
+}
+
+// TestEulaRejectsIncompleteRecord (#79): a matching text hash without
+// accepted_by or accepted_at is not a valid acceptance.
+func TestEulaRejectsIncompleteRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "eula-acceptance.json")
+	e := New(path, Text)
+	hash := e.textHash()
+	for _, body := range []string{
+		`{"accepted_at":"2026-12-16T00:00:00Z","accepted_by":"","eula_text_sha256":"` + hash + `"}`,
+		`{"accepted_at":"0001-01-01T00:00:00Z","accepted_by":"ui","eula_text_sha256":"` + hash + `"}`,
+		`{"accepted_by":"ui","eula_text_sha256":"` + hash + `"}`,
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		st, err := e.Status()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Accepted {
+			t.Fatalf("incomplete acceptance %s was accepted", body)
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 
 	"mctest/internal/daemon/auth"
@@ -29,11 +30,33 @@ func (h *InstancesAPI) RegisterRoutes(mux *http.ServeMux) {
 	}
 }
 
+// InstanceView is the wire shape for GET /instances and GET /instances/{id}:
+// the instance plus its derived game connection details. Slot.Game remains
+// available for compatibility; game_port/address make the connect endpoint
+// discoverable without reading the on-disk mirror.
+type InstanceView struct {
+	instance.Instance
+	GamePort int    `json:"game_port"`
+	Address  string `json:"address"`
+}
+
+func instanceView(in instance.Instance) InstanceView {
+	return InstanceView{
+		Instance: in,
+		GamePort: in.Slot.Game,
+		Address:  fmt.Sprintf("127.0.0.1:%d", in.Slot.Game),
+	}
+}
+
 func (h *InstancesAPI) list(w http.ResponseWriter, r *http.Request) {
-	out, err := h.Lifecycle.List(r.Context())
+	insts, err := h.Lifecycle.List(r.Context())
 	if err != nil {
 		writeServiceError(w, err)
 		return
+	}
+	out := make([]InstanceView, 0, len(insts))
+	for _, in := range insts {
+		out = append(out, instanceView(in))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -66,7 +89,7 @@ func (h *InstancesAPI) get(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, inst)
+	writeJSON(w, http.StatusOK, instanceView(inst))
 }
 
 func (h *InstancesAPI) destroy(w http.ResponseWriter, r *http.Request) {

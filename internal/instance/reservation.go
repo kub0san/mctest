@@ -95,7 +95,7 @@ func (l *Lifecycle) ReserveCreateTx(ctx context.Context, tx *sql.Tx, req CreateR
 		return Reservation{}, err
 	}
 
-	slot, err := l.ports.AllocateTx(ctx, tx, instanceID)
+	slot, err := l.allocateCreateSlotTx(ctx, tx, req, instanceID)
 	if err != nil {
 		return Reservation{}, err
 	}
@@ -134,6 +134,29 @@ func (l *Lifecycle) ReserveCreateTx(ctx context.Context, tx *sql.Tx, req CreateR
 		DiskEstimateBytes: DiskEstimatePerInstanceBytes,
 		Slot:              slot.Index,
 	}, nil
+}
+
+// allocateCreateSlotTx picks the slot of a new create. An ordinary create
+// takes the lowest free pool slot. A migration create (req.SlotHolder) takes
+// over the slot its holder already reserved instead of allocating a second
+// one (#37); the holder is released only here, in the same transaction that
+// creates the instance, so a failure leaves the migration reservation intact.
+func (l *Lifecycle) allocateCreateSlotTx(ctx context.Context, tx *sql.Tx, req CreateRequest, instanceID string) (Slot, error) {
+	if req.SlotHolder == "" {
+		return l.ports.AllocateTx(ctx, tx, instanceID)
+	}
+	if !req.Migration {
+		return Slot{}, auth.Coded("INVALID_REQUEST", "a slot reservation can only be adopted by a migration create")
+	}
+	var index int
+	err := tx.QueryRowContext(ctx, `SELECT slot FROM ports WHERE instance_id = ?`, req.SlotHolder).Scan(&index)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Slot{}, auth.Coded("PORT_UNAVAILABLE", "reserved slot for %s is not held", req.SlotHolder)
+	}
+	if err != nil {
+		return Slot{}, err
+	}
+	return l.ports.ReserveTx(ctx, tx, instanceID, index, req.SlotHolder)
 }
 
 // ReleaseReservationTx frees a reservation and its port slot. It is

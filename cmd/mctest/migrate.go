@@ -68,6 +68,12 @@ func runMigrate(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// The daemon owns the database and the migration slot: never open it
+	// beside a running daemon (#44). The health probe is the same liveness
+	// check the CLI uses elsewhere; a daemon that answers means fail fast.
+	if daemonIsRunning(cfg.DaemonPort) {
+		return fmt.Errorf("migrate: the daemon is running on 127.0.0.1:%d; stop it first (mctest daemon stop) - migration must not run beside a live daemon", cfg.DaemonPort)
+	}
 	st, err := store.Open(filepath.Join(root, "db.sqlite"))
 	if err != nil {
 		return err
@@ -514,3 +520,19 @@ func flattenStrings(raw []byte, out map[string]string) {
 	walk("", v)
 }
 
+
+// daemonIsRunning reports whether a daemon answers its health endpoint on the
+// configured port. Any HTTP response (even an error status) means something is
+// serving there; a connection failure means nothing is.
+func daemonIsRunning(port int) bool {
+	if port == 0 {
+		return false
+	}
+	c := &http.Client{Timeout: 500 * time.Millisecond}
+	resp, err := c.Get("http://127.0.0.1:" + strconv.Itoa(port) + "/api/v1/health")
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return true
+}

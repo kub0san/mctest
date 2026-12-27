@@ -21,6 +21,7 @@ import (
 	"mctest/internal/config"
 	"mctest/internal/daemon/api"
 	"mctest/internal/daemon/auth"
+	"mctest/internal/daemon/eula"
 	"mctest/internal/daemon/sessions"
 	"mctest/internal/daemon/ws"
 	"mctest/internal/instance"
@@ -164,7 +165,16 @@ func TestCLIServerCommands(t *testing.T) {
 	if out := d.run(t, append(append([]string{"server", "logs"}, base...), id)...); !strings.Contains(out, "cursor") {
 		t.Fatalf("logs output = %q", out)
 	}
-	if out := d.run(t, append(append([]string{"server", "destroy"}, base...), id)...); !strings.Contains(out, "operation") {
+	if out := d.run(t, append(append([]string{"server", "get"}, base...), id)...); !strings.Contains(out, "game_port") || !strings.Contains(out, "address") {
+		t.Fatalf("get output = %q, want game_port and address", out)
+	}
+	if out := d.run(t, append(append([]string{"server", "logs"}, base...), "--limit", "2", id)...); !strings.Contains(out, "cursor") {
+		t.Fatalf("logs with trailing flags output = %q", out)
+	}
+	if err := run(append(append([]string{"server", "destroy"}, base...), id), io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "--confirm") {
+		t.Fatalf("destroy without --confirm = %v, want confirmation error", err)
+	}
+	if out := d.run(t, append(append([]string{"server", "destroy", "--confirm"}, base...), id)...); !strings.Contains(out, "operation") {
 		t.Fatalf("destroy output = %q", out)
 	}
 }
@@ -195,6 +205,8 @@ func TestCLIEulaShow(t *testing.T) {
 	if !strings.Contains(out.String(), "not accepted") {
 		t.Fatalf("eula show = %q", out.String())
 	}
+	// A record with an incomplete payload or the wrong text hash is not an
+	// acceptance, matching the real daemon gate (#79).
 	if err := os.WriteFile(filepath.Join(dir, "eula-acceptance.json"), []byte(`{"accepted_at":"2026-12-16"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -202,8 +214,31 @@ func TestCLIEulaShow(t *testing.T) {
 	if err := run([]string{"eula", "show", "--data-root", dir}, &out, &errOut); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "accepted") {
+	if !strings.Contains(out.String(), "not accepted") {
+		t.Fatalf("eula show with incomplete record = %q", out.String())
+	}
+	e := eula.New(filepath.Join(dir, "eula-acceptance.json"), eula.Text)
+	if _, err := e.Accept(auth.Credential{ID: "ui", Class: "admin"}); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{"eula", "show", "--data-root", dir}, &out, &errOut); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "accepted") || strings.Contains(out.String(), "not accepted") {
 		t.Fatalf("eula show after acceptance = %q", out.String())
+	}
+	// Same record after the EULA text changed: the gate refuses it, so show
+	// must agree instead of printing accepted.
+	if err := os.WriteFile(filepath.Join(dir, "eula-acceptance.json"), []byte(`{"accepted_at":"2026-12-16T00:00:00Z","accepted_by":"ui","eula_text_sha256":"deadbeef"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{"eula", "show", "--data-root", dir}, &out, &errOut); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "not accepted") {
+		t.Fatalf("eula show with stale text hash = %q", out.String())
 	}
 }
 

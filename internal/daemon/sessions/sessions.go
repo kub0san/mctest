@@ -93,6 +93,20 @@ func (m *SessionManager) Close(id string) error {
 	return err
 }
 
+// closeExpired closes an open session only if its lease still lies before the
+// sweep's cutoff. Touch renews lease_expires_at under the same database, so the
+// sweeper cannot close a session renewed after its SELECT (#160).
+func (m *SessionManager) closeExpired(id string, cutoff time.Time) (bool, error) {
+	res, err := m.db.Exec(`UPDATE sessions SET closed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+		WHERE id = ? AND closed_at IS NULL AND lease_expires_at < ?`,
+		id, cutoff.UTC().Format(tsFormat))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // Get returns the session row as recorded, including closed or expired ones:
 // callers that enforce ownership (touch/close) must see the row even after its
 // lease ended.
@@ -147,8 +161,9 @@ func (m *SessionManager) Validate(id string) (Session, error) {
 // ExpireSweep closes and returns every open session whose lease has passed.
 // Callers apply each instance's cleanup policy to the returned owners.
 func (m *SessionManager) ExpireSweep() ([]Session, error) {
+	cutoff := time.Now()
 	rows, err := m.db.Query(`SELECT id, credential_id, COALESCE(external_id,''), owner, lease_expires_at
-		FROM sessions WHERE closed_at IS NULL AND lease_expires_at < ?`, time.Now().UTC().Format(tsFormat))
+		FROM sessions WHERE closed_at IS NULL AND lease_expires_at < ?`, cutoff.UTC().Format(tsFormat))
 	if err != nil {
 		return nil, err
 	}
@@ -164,12 +179,17 @@ func (m *SessionManager) ExpireSweep() ([]Session, error) {
 		out = append(out, s)
 	}
 	rows.Close()
+	closed := make([]Session, 0, len(out))
 	for _, s := range out {
-		if err := m.Close(s.ID); err != nil {
+		ok, err := m.closeExpired(s.ID, cutoff)
+		if err != nil {
 			return nil, err
 		}
+		if ok {
+			closed = append(closed, s)
+		}
 	}
-	return out, nil
+	return closed, nil
 }
 
 // List returns session rows, open and closed, ordered by id. A non-empty

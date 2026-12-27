@@ -3,19 +3,25 @@ package baseline
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"mctest/internal/daemon/auth"
 	"mctest/internal/fsutil"
 )
 
-// UsercacheEntry is one usercache.json record: a player name and its UUID.
+// UsercacheEntry is one usercache.json record: a player name, its UUID and
+// (when present) the vanilla expiresOn timestamp. Vanilla can keep several
+// records for one name; expiresOn is how the current one is identified (#58).
 type UsercacheEntry struct {
-	Name string `json:"name"`
-	UUID string `json:"uuid"`
+	Name      string `json:"name"`
+	UUID      string `json:"uuid"`
+	ExpiresOn string `json:"expiresOn,omitempty"`
 }
 
 // UsercacheReader is the injected source of name->UUID entries. Tests provide
@@ -94,10 +100,31 @@ func playerFileUUID(name string) string {
 	return normUUID(base)
 }
 
+// parseExpiresOn parses a vanilla usercache expiresOn timestamp. An empty
+// value means the entry carries no expiry (common in fixtures and hand-edited
+// caches); a non-empty unparseable value fails closed.
+func parseExpiresOn(s string) (time.Time, bool, error) {
+	if strings.TrimSpace(s) == "" {
+		return time.Time{}, false, nil
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05 -0700 MST",
+		"2006-01-02 15:04:05 -0700",
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true, nil
+		}
+	}
+	return time.Time{}, false, fmt.Errorf("unparseable expiresOn %q", s)
+}
+
 // resolveAllowed maps requested identities to their current UUIDs. It fails
-// closed: any requested name that the usercache cannot resolve aborts before
-// anything is deleted. Duplicate UUIDs and names whose UUID changed are
-// resolved to the current (last) entry and counted for the report.
+// closed: any requested name that the usercache cannot unambiguously resolve
+// aborts before anything is deleted. With multiple entries for a name, the
+// newest expiresOn wins (not array order, #58); ties with different UUIDs,
+// expired entries and malformed UUIDs all abort.
 func resolveAllowed(allowed []Identity, uc UsercacheReader) ([]Identity, int, int, error) {
 	if len(allowed) == 0 {
 		return nil, 0, 0, nil
@@ -106,30 +133,63 @@ func resolveAllowed(allowed []Identity, uc UsercacheReader) ([]Identity, int, in
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	byName := map[string][]string{}
+	byName := map[string][]UsercacheEntry{}
 	for _, e := range entries {
-		byName[strings.ToLower(e.Name)] = append(byName[strings.ToLower(e.Name)], e.UUID)
+		key := strings.ToLower(e.Name)
+		byName[key] = append(byName[key], e)
 	}
 	resolved := make([]Identity, 0, len(allowed))
 	changed := 0
 	seen := map[string]int{}
 	dup := 0
+	now := time.Now().UTC()
 	for _, id := range allowed {
-		uuids := byName[strings.ToLower(id.Name)]
-		if len(uuids) == 0 {
+		es := byName[strings.ToLower(id.Name)]
+		if len(es) == 0 {
 			return nil, 0, 0, auth.Coded("UNRESOLVABLE_IDENTITY",
 				"identity %q is not in usercache.json; refusing to capture", id.Name)
 		}
-		cur := uuids[len(uuids)-1]
-		// A usercache entry is untrusted: an empty or malformed uuid must
-		// abort, never resolve to keep[""] and delete the real player data.
-		if !validUUID(cur) {
-			return nil, 0, 0, auth.Coded("UNRESOLVABLE_IDENTITY",
-				"identity %q has an empty or malformed UUID in usercache.json; refusing to capture", id.Name)
+		// An untrusted cache entry with an empty or malformed uuid must
+		// abort, never resolve to keep[""] and delete real player data.
+		var best UsercacheEntry
+		var bestExp time.Time
+		hasBest := false
+		ambiguous := false
+		for _, e := range es {
+			if !validUUID(e.UUID) {
+				return nil, 0, 0, auth.Coded("UNRESOLVABLE_IDENTITY",
+					"identity %q has an empty or malformed UUID in usercache.json; refusing to capture", id.Name)
+			}
+			exp, hasExp, err := parseExpiresOn(e.ExpiresOn)
+			if err != nil {
+				return nil, 0, 0, auth.Coded("UNRESOLVABLE_IDENTITY",
+					"identity %q has %v in usercache.json; refusing to capture", id.Name, err)
+			}
+			// An expired entry is never the current identity: ignoring it
+			// makes the newest live entry win, and an all-expired name
+			// fails closed below (#58).
+			if hasExp && !exp.After(now) {
+				continue
+			}
+			if !hasBest || exp.After(bestExp) {
+				best, bestExp, hasBest = e, exp, true
+				ambiguous = false
+			} else if exp.Equal(bestExp) && normUUID(e.UUID) != normUUID(best.UUID) {
+				ambiguous = true
+			}
 		}
-		if len(uuids) > 1 {
+		if !hasBest {
+			return nil, 0, 0, auth.Coded("UNRESOLVABLE_IDENTITY",
+				"identity %q has an expired usercache entry; refusing to capture", id.Name)
+		}
+		if ambiguous {
+			return nil, 0, 0, auth.Coded("UNRESOLVABLE_IDENTITY",
+				"identity %q has conflicting usercache entries with the same expiresOn; refusing to capture", id.Name)
+		}
+		if len(es) > 1 {
 			changed++
 		}
+		cur := best.UUID
 		seen[normUUID(cur)]++
 		if seen[normUUID(cur)] == 2 {
 			dup++
@@ -144,7 +204,7 @@ func resolveAllowed(allowed []Identity, uc UsercacheReader) ([]Identity, int, in
 // operates on serverRoot (the staged copy in a capture), never the live tree.
 // worldDirs and pluginDataDirs are explicit include roots.
 func SanitizeServer(serverRoot string, worldDirs, pluginDataDirs []string, allowed []Identity, usercache UsercacheReader) (SanitizeReport, error) {
-	rep := SanitizeReport{Sanitized: len(allowed) > 0}
+	rep := SanitizeReport{}
 	resolved, changed, dup, err := resolveAllowed(allowed, usercache)
 	if err != nil {
 		return rep, err
@@ -171,24 +231,33 @@ func SanitizeServer(serverRoot string, worldDirs, pluginDataDirs []string, allow
 			}
 			for _, cat := range vanillaPlayerDirs {
 				dir := filepath.Join(world, cat)
-				entries, err := os.ReadDir(dir)
-				if errors.Is(err, os.ErrNotExist) {
+				if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 					continue
-				}
-				if err != nil {
+				} else if err != nil {
 					return rep, err
 				}
-				for _, e := range entries {
-					if e.IsDir() {
-						continue
+				// Walk nested directories too: player data kept in a
+				// subdirectory of playerdata/stats/advancements is still
+				// player data and must be removed (#59).
+				err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+					if err != nil {
+						return err
 					}
-					if keep[playerFileUUID(e.Name())] {
-						continue
+					if d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
+						return nil
 					}
-					if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
-						return rep, err
+					uuid := playerFileUUID(d.Name())
+					if !validUUID(uuid) || keep[uuid] {
+						return nil
+					}
+					if err := os.Remove(path); err != nil {
+						return err
 					}
 					rep.RemovedPlayerFiles++
+					return nil
+				})
+				if err != nil {
+					return rep, err
 				}
 				sanitized[cat] = true
 			}
@@ -198,6 +267,15 @@ func SanitizeServer(serverRoot string, worldDirs, pluginDataDirs []string, allow
 		if sanitized[cat] {
 			rep.SanitizedCategories = append(rep.SanitizedCategories, cat)
 		}
+	}
+
+	// Zero-other-player-files rule (#59): a UUID-named player file anywhere
+	// else in the tree (level.dat-adjacent world files, plugin layouts, ...)
+	// cannot be safely removed generically, so it is reported as unsanitized
+	// and the baseline is never labeled fully sanitized.
+	if len(allowed) > 0 {
+		other := otherPlayerFileAreas(root, worldDirs, keep)
+		rep.UnsanitizedCategories = append(rep.UnsanitizedCategories, other...)
 	}
 
 	// Plugin data cannot be sanitized generically: every non-empty area is
@@ -218,8 +296,62 @@ func SanitizeServer(serverRoot string, worldDirs, pluginDataDirs []string, allow
 		}
 	}
 	sort.Strings(rep.UnsanitizedCategories)
+	rep.UnsanitizedCategories = uniqueStrings(rep.UnsanitizedCategories)
 	rep.PartiallySanitized = len(rep.UnsanitizedCategories) > 0
+	rep.Sanitized = len(allowed) > 0 && !rep.PartiallySanitized
 	return rep, nil
+}
+
+// otherPlayerFileAreas reports first path components holding UUID-named files
+// outside the vanilla player directories, as "other-player-files:<component>".
+func otherPlayerFileAreas(root string, worldDirs []string, keep map[string]bool) []string {
+	vanilla := map[string]bool{}
+	for _, w := range worldDirs {
+		rel, err := filepath.Rel(root, w)
+		if err != nil {
+			continue
+		}
+		for _, cat := range vanillaPlayerDirs {
+			vanilla[filepath.ToSlash(filepath.Join(rel, cat))] = true
+		}
+	}
+	areas := map[string]bool{}
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return nil
+		}
+		slash := filepath.ToSlash(rel)
+		parts := strings.Split(slash, "/")
+		if len(parts) > 2 && vanilla[strings.Join(parts[:2], "/")] {
+			return nil
+		}
+		uuid := playerFileUUID(d.Name())
+		if !validUUID(uuid) || keep[uuid] {
+			return nil
+		}
+		areas["other-player-files:"+parts[0]] = true
+		return nil
+	})
+	out := make([]string, 0, len(areas))
+	for a := range areas {
+		out = append(out, a)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func uniqueStrings(in []string) []string {
+	out := make([]string, 0, len(in))
+	for i, s := range in {
+		if i == 0 || s != in[i-1] {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // checkInside refuses include roots that escape the server root.

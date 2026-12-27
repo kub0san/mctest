@@ -302,6 +302,23 @@ func TestRetentionPurgeModes(t *testing.T) {
 		}
 	})
 
+	t.Run("refuses a persistent stopped instance's baseline (#57)", func(t *testing.T) {
+		b, db := newBaselineStore(t)
+		seedRetentionInstance(t, db, "p1", instance.STOPPED, instance.Persistent, filepath.Join(t.TempDir(), "instances", "p1"))
+		seedRetentionBaseline(t, b, db, "bl1", now.Add(-2*time.Hour), "p1", 10)
+		seedRetentionBaseline(t, b, db, "bl2", now.Add(-time.Hour), "", 10)
+		r := &Retention{Baselines: b, Now: fixedClock(now)}
+		for _, opts := range []PurgeOptions{{All: true}, {OlderThan: time.Minute}} {
+			err := r.Purge(ctx, opts)
+			if auth.CodeOf(err) != "INVALID_STATE" {
+				t.Fatalf("Purge(%+v) err = %v, want INVALID_STATE", opts, err)
+			}
+			if n := countRows(t, db, `SELECT COUNT(*) FROM baselines`); n != 2 {
+				t.Errorf("baselines = %d after Purge(%+v), want 2: a refused purge deletes nothing", n, opts)
+			}
+		}
+	})
+
 	t.Run("all but keep", func(t *testing.T) {
 		b, db := newBaselineStore(t)
 		for i, id := range []string{"bl1", "bl2", "bl3"} {

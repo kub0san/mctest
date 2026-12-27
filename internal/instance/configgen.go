@@ -107,6 +107,33 @@ func GenerateOpsJSON(profile []string, src []byte) ([]byte, error) {
 	return append(out, '\n'), nil
 }
 
+type whitelistEntry struct {
+	UUID string `json:"uuid"`
+	Name string `json:"name"`
+}
+
+// GenerateWhitelistJSON builds whitelist.json from the configured names using
+// the same offline-mode UUID derivation as GenerateOpsJSON. It never copies a
+// legacy whitelist wholesale.
+func GenerateWhitelistJSON(names []string) ([]byte, error) {
+	seen := make(map[string]bool, len(names))
+	kept := make([]whitelistEntry, 0, len(names))
+	for _, name := range names {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		kept = append(kept, whitelistEntry{UUID: offlineUUID(name), Name: name})
+	}
+	sort.Slice(kept, func(i, j int) bool { return kept[i].Name < kept[j].Name })
+	out, err := json.MarshalIndent(kept, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
+}
+
 // offlineUUID is the UUID a server in online-mode=false assigns to a name:
 // Java's UUID.nameUUIDFromBytes("OfflinePlayer:<name>") (MD5, version 3,
 // RFC 4122 variant).

@@ -85,6 +85,14 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 			return err
 		}
 	}
+	// The CLI's `server deploy <id> <jar>` imports local jars through this
+	// mctest-owned directory, so arbitrary local paths never have to be added
+	// to the user's approved_roots trust boundary.
+	importDir := filepath.Join(dataRoot, "imports")
+	if err := os.MkdirAll(importDir, 0o700); err != nil {
+		return err
+	}
+	cfg.ApprovedRoots = append(append([]string{}, cfg.ApprovedRoots...), importDir)
 	// Bind the singleton BEFORE any recovery: a second daemon must fail here,
 	// before Reconcile can mark a live daemon's operations failed or destroy
 	// its instances, never after. This goes through api.Server.Listen, the
@@ -241,6 +249,20 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 			Client:         httpClient,
 		})
 	})
+	if err := catalog.ValidateSeed(ctx); err != nil {
+		return err
+	}
+	opsIdentities := cfg.OpsIdentities
+	if opsIdentities == nil {
+		// Pre-existing configs only had allowed_player_identities; keep the
+		// historical op provisioning default while making the two roles
+		// independently configurable.
+		opsIdentities = cfg.AllowedPlayerIdentities
+	}
+	whitelistIdentities := cfg.WhitelistIdentities
+	if cfg.WhitelistEnabled && whitelistIdentities == nil {
+		whitelistIdentities = cfg.AllowedPlayerIdentities
+	}
 	prov := instance.NewProvisioner(lc, instance.ProvisionConfig{
 		DataRoot: dataRoot,
 		Providers: map[string]instance.SoftwareSource{
@@ -251,14 +273,16 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		JavaMinMajor: 21,
 		Catalog:      catalog,
 		Profile:      instance.DefaultProfile(),
-		// ops.json is generated from the configured identities, never empty
-		// and never the wholesale legacy file (design 11).
-		Ops:             cfg.AllowedPlayerIdentities,
-		Eula:            eu.Status,
-		StartProcess:    startProcess,
-		JarCacheDir:     jarCacheDir,
-		ApprovedRoots:   cfg.ApprovedRoots,
-		CraftwireHubURL: craftwireHubURL,
+		// ops.json and whitelist.json are generated from explicit identity
+		// lists, never copied wholesale from a legacy server (design 11).
+		Ops:              opsIdentities,
+		Whitelist:        cfg.WhitelistEnabled,
+		WhitelistPlayers: whitelistIdentities,
+		Eula:             eu.Status,
+		StartProcess:     startProcess,
+		JarCacheDir:      jarCacheDir,
+		ApprovedRoots:    cfg.ApprovedRoots,
+		CraftwireHubURL:  craftwireHubURL,
 		Readiness: instance.ReadinessConfig{
 			StartupTimeout: time.Duration(cfg.StartupTimeoutSeconds) * time.Second,
 			Stabilization:  time.Duration(cfg.StabilizationSeconds) * time.Second,
@@ -349,6 +373,13 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		defer stopCancel()
 		if err := lc.Shutdown(stopCtx); err != nil {
 			fmt.Fprintf(stdout, "daemon shutdown: %v\n", err)
+		}
+		// Graceful stop takes a final verified backup (#43) before the store
+		// closes: the periodic timer never marks "last known good" at exit.
+		if cfg.DBBackupIntervalHours > 0 {
+			if _, err := st.Backup(filepath.Join(dataRoot, "backups")); err != nil {
+				fmt.Fprintf(stdout, "daemon shutdown backup: %v\n", err)
+			}
 		}
 	}()
 	return srv.Serve(ctx, ln)
@@ -808,6 +839,11 @@ func recoverBaselineDirs(ctx context.Context, b *baseline.Baselines) error {
 		return err
 	}
 	if err := b.DiscardStaging(); err != nil {
+		return err
+	}
+	// A kill between a capture's rename and its row transaction leaves an
+	// unregistered final baseline dir; sweep it before serving (#54).
+	if err := b.RecoverOrphanDirs(); err != nil {
 		return err
 	}
 	return b.ReconcileDeleting(ctx)

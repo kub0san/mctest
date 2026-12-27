@@ -139,13 +139,50 @@ func TestChecksumChangeInvalidatesVerification(t *testing.T) {
 	}
 }
 
-func TestDuplicateAndConflictRejected(t *testing.T) {
+func TestDefaultVersionPromotionAndConflictRejected(t *testing.T) {
 	c, _ := newTestCatalog(t)
-	put(t, c, Entry{Name: "dup", Version: "1"})
-	put(t, c, Entry{Name: "dup", Version: "2"})
-	err := c.ValidateSeed(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "dup") {
-		t.Fatalf("ValidateSeed err = %v, want duplicate named", err)
+	ctx := context.Background()
+	put(t, c, Entry{Name: "dup", Version: "1.9", SHA256: "a"})
+	put(t, c, Entry{Name: "dup", Version: "1.10", SHA256: "b"})
+	e, err := c.Entry(ctx, "DUP")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Version != "1.10" || e.SHA256 != "b" {
+		t.Fatalf("Entry(dup) = %+v, want newest default 1.10", e)
+	}
+	if err := c.ValidateSeed(ctx); err != nil {
+		t.Fatalf("ValidateSeed with one default: %v", err)
+	}
+	// A hand-edited seed with two defaults must still be rejected.
+	if _, err := c.db.Exec(`UPDATE plugin_catalog SET is_default=1 WHERE name='dup' AND version='1.9'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ValidateSeed(ctx); err == nil || !strings.Contains(err.Error(), "dup") {
+		t.Fatalf("ValidateSeed err = %v, want duplicate default named", err)
+	}
+}
+
+// TestResolveSetIncludeExcludeCaseInsensitive (#199): the same plugin must not
+// appear twice under different casings, and excludes must match any casing.
+func TestResolveSetIncludeExcludeCaseInsensitive(t *testing.T) {
+	c, _ := newTestCatalog(t)
+	ctx := context.Background()
+	put(t, c, Entry{Name: "WorldEdit", Version: "1", PluginSet: "core", Compatibility: map[string]string{"26.4": CompatVerified}})
+	put(t, c, Entry{Name: "Essentials", Version: "1", PluginSet: "core", Compatibility: map[string]string{"26.4": CompatVerified}})
+	rs, err := c.ResolveSet(ctx, "26.4", []string{"core"}, []string{"worldedit"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := names(rs.Included); fmt.Sprint(got) != "[Essentials WorldEdit]" {
+		t.Fatalf("included = %v, want deduped [Essentials WorldEdit]", got)
+	}
+	rs, err = c.ResolveSet(ctx, "26.4", []string{"core"}, nil, []string{"WORLDEDIT"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rs.Included) != 1 || rs.Included[0].Name != "Essentials" {
+		t.Fatalf("included after exclude = %+v, want exactly Essentials", rs.Included)
 	}
 }
 

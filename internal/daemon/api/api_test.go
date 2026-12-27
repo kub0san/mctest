@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -248,19 +250,42 @@ func TestAgentRequiresSessionHeader(t *testing.T) {
 // the v1 server behind an httptest listener.
 
 type fakeProc struct {
-	mu     sync.Mutex
-	lines  []string
-	killed bool
+	mu       sync.Mutex
+	lines    []string
+	killed   bool
+	block    bool
+	done     chan struct{}
+	writeLog func(line string)
 }
 
-func (p *fakeProc) PID() uint32                  { return 4242 }
-func (p *fakeProc) WaitExit(time.Duration) error { return nil }
+func (p *fakeProc) PID() uint32 { return 4242 }
+func (p *fakeProc) WaitExit(timeout time.Duration) error {
+	p.mu.Lock()
+	block := p.block
+	done := p.done
+	p.mu.Unlock()
+	if !block {
+		return nil
+	}
+	if timeout == 0 {
+		return errors.New("running")
+	}
+	if done == nil {
+		return nil
+	}
+	<-done
+	return nil
+}
 func (p *fakeProc) KillJob() error               { p.mu.Lock(); p.killed = true; p.mu.Unlock(); return nil }
 func (p *fakeProc) Close()                       {}
 func (p *fakeProc) ConsoleWrite(line string) error {
 	p.mu.Lock()
+	hook := p.writeLog
 	p.lines = append(p.lines, line)
 	p.mu.Unlock()
+	if hook != nil {
+		hook(line)
+	}
 	return nil
 }
 
@@ -568,6 +593,12 @@ func TestShutdownEndpoint(t *testing.T) {
 	if rr := d.request(t, http.MethodPost, "/api/v1/shutdown", d.Admin, "", nil); rr.Code != http.StatusAccepted {
 		t.Fatalf("shutdown = %d %s, want 202", rr.Code, rr.Body)
 	}
+	// The callback runs in a goroutine after the 202: wait for it instead of
+	// racing the scheduler.
+	deadline := time.Now().Add(2 * time.Second)
+	for !called.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if !called.Load() {
 		t.Fatal("shutdown callback did not run")
 	}
@@ -755,6 +786,79 @@ func TestActivityOwnerFilterIsLiteral(t *testing.T) {
 	}
 }
 
+// TestLogsAPIHoldsPartialLinesAndDetectsRotation (#112): a partial trailing
+// line is not returned as a full line or consumed by the cursor, and a rotated
+// log resets the cursor when the client passes the previous file_id.
+func TestLogsAPIHoldsPartialLinesAndDetectsRotation(t *testing.T) {
+	d := newAPIDaemon(t)
+	id := d.createInstance(t, d.Admin, "")
+	logPath := filepath.Join(d.DataRoot, "instances", id, "server", "logs", "latest.log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("line-1\npartial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	read := func(cursor int64, fileID string) LogChunk {
+		path := fmt.Sprintf("/api/v1/instances/%s/logs?cursor=%d", id, cursor)
+		if fileID != "" {
+			path += "&file_id=" + url.QueryEscape(fileID)
+		}
+		rr := d.request(t, http.MethodGet, path, d.Admin, "", nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET logs: %d %s", rr.Code, rr.Body)
+		}
+		var chunk LogChunk
+		if err := json.Unmarshal(rr.Body.Bytes(), &chunk); err != nil {
+			t.Fatal(err)
+		}
+		return chunk
+	}
+	first := read(0, "")
+	if len(first.Lines) != 1 || first.Lines[0] != "line-1" || first.Cursor != int64(len("line-1\n")) {
+		t.Fatalf("first chunk = %+v, want only line-1 and cursor before partial", first)
+	}
+	if first.FileID == "" {
+		t.Fatal("file_id missing from log chunk")
+	}
+	// Complete the partial line: the next call must return it exactly once.
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("-done\n")
+	f.Close()
+	second := read(first.Cursor, first.FileID)
+	if len(second.Lines) != 1 || second.Lines[0] != "partial-done" {
+		t.Fatalf("second chunk = %+v, want the completed partial line", second)
+	}
+	// Rotate the log and grow it beyond the previous cursor's offset.
+	if err := os.Rename(logPath, logPath+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("rotated-1\nrotated-2\nrotated-3\nrotated-4\nrotated-5\nrotated-6\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rotated := read(second.Cursor, second.FileID)
+	if len(rotated.Lines) == 0 || rotated.Lines[0] != "rotated-1" {
+		t.Fatalf("after rotation = %+v, want lines from the new file", rotated)
+	}
+	if rotated.FileID == second.FileID {
+		t.Fatal("rotated file_id did not change")
+	}
+}
+
+func TestHTTPServerBoundsSlowClients(t *testing.T) {
+	srv := (&Server{}).httpServer()
+	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.IdleTimeout <= 0 {
+		t.Fatalf("timeouts not all set: header=%v read=%v idle=%v",
+			srv.ReadHeaderTimeout, srv.ReadTimeout, srv.IdleTimeout)
+	}
+	if srv.WriteTimeout != 0 {
+		t.Fatalf("WriteTimeout = %v, want 0 so streaming handlers are not cut off", srv.WriteTimeout)
+	}
+}
+
 func TestJavaRouteMounted(t *testing.T) {
 	d := newAPIDaemon(t)
 	rr := d.request(t, http.MethodGet, "/api/v1/java", d.Admin, "", nil)
@@ -768,5 +872,67 @@ func TestRestoreRouteRequiresInstance(t *testing.T) {
 	rr := d.request(t, http.MethodPost, "/api/v1/baselines/bl-1/restore", d.Admin, "", map[string]any{"instance_id": "no-such-instance"})
 	if rr.Code != http.StatusNotFound || !strings.Contains(rr.Body.String(), "NOT_FOUND") {
 		t.Fatalf("restore unknown instance: %d %s, want 404 NOT_FOUND (route mounted)", rr.Code, rr.Body)
+	}
+}
+
+// TestConsoleExecReturnsResponseLines (#256): the response lines the server
+// appends to latest.log are returned in output, excluding the command echo.
+func TestConsoleExecReturnsResponseLines(t *testing.T) {
+	d := newAPIDaemon(t)
+	id := d.createInstance(t, d.Admin, "")
+	logPath := filepath.Join(d.DataRoot, "instances", id, "server", "logs", "latest.log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("[12:00:00] [Server thread/INFO]: Done (3.2s)!\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	proc := d.Proc
+	proc.block = true
+	proc.done = make(chan struct{})
+	t.Cleanup(func() { close(proc.done) })
+	if rr := d.request(t, http.MethodPost, "/api/v1/instances/"+id+"/start", d.Admin, "", nil); rr.Code != http.StatusAccepted {
+		t.Fatalf("start: %d %s", rr.Code, rr.Body)
+	}
+	proc.writeLog = func(line string) {
+		f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		_, _ = fmt.Fprintf(f, "> %s\nThere are 1 of a max of 20 players online: qcart\n", line)
+	}
+
+	rr := d.request(t, http.MethodPost, "/api/v1/instances/"+id+"/console", d.Admin, "", map[string]string{"command": "list"})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("console: %d %s", rr.Code, rr.Body)
+	}
+	var out ConsoleResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Output != "There are 1 of a max of 20 players online: qcart" {
+		t.Fatalf("output = %q, want the server's list response", out.Output)
+	}
+	if out.Cursor <= int64(len("[12:00:00] [Server thread/INFO]: Done (3.2s)!\n")) {
+		t.Fatalf("cursor = %d did not advance past the response", out.Cursor)
+	}
+}
+
+// TestInstanceViewExposesGamePort (#257): GET /instances and /instances/{id}
+// carry game_port and address alongside the nested Slot.
+func TestInstanceViewExposesGamePort(t *testing.T) {
+	d := newAPIDaemon(t)
+	id := d.createInstance(t, d.Admin, "")
+	rr := d.request(t, http.MethodGet, "/api/v1/instances/"+id, d.Admin, "", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("get: %d %s", rr.Code, rr.Body)
+	}
+	var view InstanceView
+	if err := json.Unmarshal(rr.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.GamePort == 0 || view.GamePort != view.Slot.Game || view.Address != fmt.Sprintf("127.0.0.1:%d", view.GamePort) {
+		t.Fatalf("game_port/address = %d/%q, slot game = %d", view.GamePort, view.Address, view.Slot.Game)
 	}
 }

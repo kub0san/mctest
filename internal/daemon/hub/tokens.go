@@ -2,7 +2,11 @@ package hub
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,18 +79,24 @@ type AgentHubTokens struct {
 	// the same token cannot interleave their hub and file writes.
 	// shortcut: one lock for every name; per-name locking when token ops become frequent.
 	mu sync.Mutex
+	// claimKey makes this instance's pending claim hash unique.
+	claimKey [32]byte
 }
 
 // NewAgentHubTokens builds the production instance: tokens are minted through
 // the craftwire CLI and stored under dataRoot/credentials/hub/agents.
 func NewAgentHubTokens(db *sql.DB, dataRoot, endpoint string) *AgentHubTokens {
-	return &AgentHubTokens{
+	a := &AgentHubTokens{
 		DB:         db,
 		DataRoot:   dataRoot,
 		Endpoint:   endpoint,
 		Mint:       CLIMint,
 		Invalidate: CLIInvalidate,
 	}
+	if _, err := rand.Read(a.claimKey[:]); err != nil {
+		panic("hub: cannot seed the token claim key: " + err.Error())
+	}
+	return a
 }
 
 // TokenFile is the per-agent token file path. The name is a single path
@@ -138,7 +148,52 @@ func (a *AgentHubTokens) discard(ctx context.Context, name string, cause error) 
 	return cause
 }
 
+// isUniqueViolation recognizes the SQLite driver's duplicate-key errors so
+// concurrent Issue calls answer CONFLICT instead of a bare error (#39).
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint") ||
+		strings.Contains(msg, "sqlite_constraint_unique") ||
+		strings.Contains(msg, "primary key must be unique")
+}
+
+// lock takes the in-process token operation mutex, giving up when ctx ends so
+// a revoked agent request is not wedged behind another token operation.
+func (a *AgentHubTokens) lock(ctx context.Context) error {
+	if !a.mu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+			a.mu.Lock()
+			return nil
+		}
+	}
+	return nil
+}
+
+// pendingHash is the token_sha256 placeholder of an in-flight Issue claim.
+// It is an HMAC over the name with a process-local random key, so a concurrent
+// Issue can tell its own claim apart from another in-flight claim (which
+// fails with CONFLICT, not a failed rollback) without any stored state. Two
+// processes both see the row as a live claim; one INSERT wins the UNIQUE key.
+func (a *AgentHubTokens) pendingHash(name string) string {
+	mac := hmac.New(sha256.New, a.claimKey[:])
+	mac.Write([]byte(name))
+	return "pending:" + hex.EncodeToString(mac.Sum(nil))
+}
+
 // Issue mints one agent token, writes its file and records the metadata.
+//
+// The name is claimed in SQLite before anything is minted: the row's UNIQUE
+// key is the atomic reservation that makes concurrent Issue calls for one
+// agent race-safe (#39). A loser fails with CONFLICT and never reaches the
+// hub, so it cannot invalidate or delete a token the winner just installed.
+// A failure after the claim rolls the claim back and discards the minted
+// token, never leaving a ghost row that would block a retry.
 func (a *AgentHubTokens) Issue(ctx context.Context, cred auth.Credential, role string, tools []string) (Issued, error) {
 	if cred.Class != "agent" || cred.Name == "" {
 		return Issued{}, auth.Coded("INVALID_REQUEST", "hub tokens belong to agent credentials")
@@ -154,31 +209,61 @@ func (a *AgentHubTokens) Issue(ctx context.Context, cred auth.Credential, role s
 			return Issued{}, auth.Coded("INVALID_REQUEST", "unknown hub tool group %q", g)
 		}
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	name := cred.Name
-	var exists int
-	if err := a.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM hub_agent_tokens WHERE name=?`, name).Scan(&exists); err != nil {
+	if err := a.lock(ctx); err != nil {
 		return Issued{}, err
 	}
-	if exists > 0 {
-		return Issued{}, auth.Coded("CONFLICT", "hub token for %s already exists: rotate it", name)
+	defer a.mu.Unlock()
+	name := cred.Name
+	path := a.TokenFile(name)
+
+	// Reserve the name before minting: the UNIQUE key is the atomic claim, so
+	// a concurrent Issue loses at this INSERT and never reaches the hub. The
+	// placeholder is this instance's own claim hash, which can never match a
+	// real token hash and lets cleanup touch only this Issue's claim.
+	claim := a.pendingHash(name)
+	_, err := a.DB.ExecContext(ctx, `INSERT INTO hub_agent_tokens
+		(name, credential_id, role, tools, token_sha256, file_path, created_at)
+		VALUES (?,?,?,?,?,?,?)`,
+		name, cred.ID, role, marshalTools(tools), claim, path,
+		time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		if isUniqueViolation(err) {
+			return Issued{}, auth.Coded("CONFLICT", "hub token for %s already exists: rotate it", name)
+		}
+		return Issued{}, err
+	}
+	// Roll this Issue's claim back. The WHERE clause keeps the delete from
+	// ever removing a row another operation has since replaced or committed.
+	releaseClaim := func() {
+		_, _ = a.DB.ExecContext(context.Background(),
+			`DELETE FROM hub_agent_tokens WHERE name=? AND token_sha256=?`, name, claim)
 	}
 
 	token, err := a.mint(ctx, name, role, tools)
 	if err != nil {
+		releaseClaim()
 		return Issued{}, err
 	}
-	path := a.TokenFile(name)
 	if err := writeTokenFile(path, token); err != nil {
+		// The mint already happened, so the hub holds a token nobody can
+		// use: discard it. The file is left alone because a failed write may
+		// have been a permissions failure on a file that was already there.
+		releaseClaim()
 		return Issued{}, a.discard(ctx, name, err)
 	}
-	if _, err := a.DB.ExecContext(ctx, `INSERT INTO hub_agent_tokens(name, credential_id, role, tools, token_sha256, file_path, created_at)
-		VALUES (?,?,?,?,?,?,?)`,
-		name, cred.ID, role, marshalTools(tools), auth.HashToken(token), path,
-		time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-		os.Remove(path)
+	res, err := a.DB.ExecContext(ctx, `UPDATE hub_agent_tokens SET token_sha256=? WHERE name=? AND token_sha256=?`,
+		auth.HashToken(token), name, claim)
+	if err != nil {
+		_ = os.Remove(path)
+		releaseClaim()
 		return Issued{}, a.discard(ctx, name, err)
+	}
+	// Zero rows means the claim was spent by another writer while this mint
+	// was in flight: this token is not the one the row describes, so it must
+	// not be handed out or left at the hub.
+	if n, _ := res.RowsAffected(); n == 0 {
+		_ = os.Remove(path)
+		return Issued{}, a.discard(ctx, name, fmt.Errorf("HUB_TOKEN_MINT: the reservation for %s was lost before the token could be recorded", name))
 	}
 	return Issued{Name: name, Token: token, Path: path, Role: role, Tools: tools}, nil
 }

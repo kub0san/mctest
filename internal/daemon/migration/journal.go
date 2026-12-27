@@ -108,6 +108,10 @@ type sagaRow struct {
 	OldStoppedAt      string
 	DeleteStartedAt   string
 	DeleteCommittedAt string
+	// Provisioned is true when NewInstanceID was provisioned by this saga
+	// (not supplied by the operator via --instance), so an abort may clean it
+	// up together with its slot and disk (#35).
+	Provisioned bool
 
 	inst instance.Instance
 }
@@ -123,19 +127,21 @@ func (s *Saga) loadRow(ctx context.Context, id string) (*sagaRow, error) {
 	var r sagaRow
 	var decisions string
 	var gates, confirm int
+	var provisions int
 	err := s.cfg.DB.QueryRowContext(ctx, `SELECT id, state, step, pending_step, direction, gates_ok,
 			confirm_delete, old_root, new_instance_id, old_craftwire_name, baseline_id,
 			bridge_result_json, decisions_json, COALESCE(old_stopped_at,''),
-			COALESCE(delete_started_at,''), COALESCE(delete_committed_at,'')
+			COALESCE(delete_started_at,''), COALESCE(delete_committed_at,''), provisioned
 		FROM migration_saga WHERE id = ?`, id).
 		Scan(&r.ID, &r.State, &r.Step, &r.PendingStep, &r.Direction, &gates, &confirm,
 			&r.OldRoot, &r.NewInstanceID, &r.OldCraftwireName, &r.BaselineID,
-			&r.BridgeResultJSON, &decisions, &r.OldStoppedAt, &r.DeleteStartedAt, &r.DeleteCommittedAt)
+			&r.BridgeResultJSON, &decisions, &r.OldStoppedAt, &r.DeleteStartedAt, &r.DeleteCommittedAt, &provisions)
 	if err != nil {
 		return nil, err
 	}
 	r.GatesOK = gates != 0
 	r.ConfirmDelete = confirm != 0
+	r.Provisioned = provisions != 0
 	r.Decisions = map[Step]Decision{}
 	if decisions != "" && decisions != "{}" {
 		if err := json.Unmarshal([]byte(decisions), &r.Decisions); err != nil {
@@ -236,11 +242,17 @@ func (s *Saga) createRow(ctx context.Context, opts RunOptions) (*sagaRow, error)
 		Decisions:     map[Step]Decision{},
 		inst:          opts.NewInstance,
 	}
+	// INSERT is a single atomic statement: the partial unique index on the
+	// active states makes a concurrent second driver fail here instead of
+	// creating a parallel saga (#44).
 	_, err = s.cfg.DB.ExecContext(ctx, `INSERT INTO migration_saga(id, state, direction, gates_ok,
 			confirm_delete, old_root, new_instance_id, decisions_json)
 		VALUES (?,?,?,?,?,?,?, '{}')`,
 		r.ID, r.State, r.Direction, boolInt(r.GatesOK), boolInt(r.ConfirmDelete), r.OldRoot, r.NewInstanceID)
 	if err != nil {
+		if isSingleActiveViolation(err) {
+			return nil, fmt.Errorf("migration: another cutover driver already has an active saga: %w", err)
+		}
 		return nil, err
 	}
 	return r, nil
@@ -263,6 +275,36 @@ func (s *Saga) record(ctx context.Context, q execer, r *sagaRow, step Step, phas
 
 // intentDetail is the durable marker of a planned external action.
 func intentDetail(action string) string { return `{"action":"` + action + `"}` }
+
+// abortIntent is the marker written before a pre-commit failure is turned into
+// an abort. A failure to stop, capture or provision is not a crash mid-step:
+// the saga has chosen its outcome, and a resume must finish the abort
+// (restore the old server, destroy the provisioned instance, free the slot)
+// instead of re-driving the failed forward step and continuing to cutover
+// over a half-cleaned state (#35).
+const abortIntent = `{"action":"abort"}`
+
+// recordAbortIntent persists the abort outcome. The step is the one that
+// failed (r.Step, the last completed step) or, when the failure happened
+// inside that step, the step being executed.
+func (s *Saga) recordAbortIntent(ctx context.Context, r *sagaRow) error {
+	step := r.Step
+	if step == "" {
+		step = StepPreflight
+	}
+	return s.record(ctx, s.cfg.DB, r, step, "before", abortIntent)
+}
+
+// abortIntentRecorded reports whether the saga already chose to abort.
+func (s *Saga) abortIntentRecorded(ctx context.Context, r *sagaRow) (bool, error) {
+	var n int
+	err := s.cfg.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM migration_journal
+		WHERE saga_id = ? AND phase = 'before' AND detail = ?`, r.ID, abortIntent).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
 
 // recordIntent persists that an external action is about to be attempted, so a
 // crash can never leave "maybe it happened" untracked.
@@ -436,12 +478,47 @@ func (s *Saga) setOldCraftwireName(ctx context.Context, r *sagaRow, name string)
 }
 
 func (s *Saga) setNewInstance(ctx context.Context, r *sagaRow, id string) error {
-	if _, err := s.cfg.DB.ExecContext(ctx, `UPDATE migration_saga SET new_instance_id = ?, updated_at = ? WHERE id = ?`,
-		id, sagaTS(), r.ID); err != nil {
+	_, err := s.cfg.DB.ExecContext(ctx, `UPDATE migration_saga SET new_instance_id = ?, updated_at = ? WHERE id = ?`,
+		id, sagaTS(), r.ID)
+	if err != nil {
 		return err
 	}
 	r.NewInstanceID = id
 	return nil
+}
+
+// setProvisioned records that the saga provisioned the new global itself, so
+// an abort may clean up the instance, its slot and disk (#35). The instance
+// id and the ownership flag are written in one statement so a crash can never
+// observe an id without knowing the saga owns it.
+func (s *Saga) setProvisioned(ctx context.Context, r *sagaRow, id string) error {
+	_, err := s.cfg.DB.ExecContext(ctx, `UPDATE migration_saga SET new_instance_id = ?, provisioned = 1, updated_at = ? WHERE id = ?`,
+		id, sagaTS(), r.ID)
+	if err != nil {
+		return err
+	}
+	r.NewInstanceID = id
+	r.Provisioned = true
+	return nil
+}
+
+// clearNewInstance forgets an instance that was cleaned up by an abort.
+func (s *Saga) clearNewInstance(ctx context.Context, r *sagaRow) error {
+	_, err := s.cfg.DB.ExecContext(ctx, `UPDATE migration_saga SET new_instance_id = '', provisioned = 0, updated_at = ? WHERE id = ?`,
+		sagaTS(), r.ID)
+	if err != nil {
+		return err
+	}
+	r.NewInstanceID = ""
+	r.Provisioned = false
+	r.inst = instance.Instance{}
+	return nil
+}
+
+// destroyInstance is the saga-local name for destroying a provisioned
+// instance that never reached cutover.
+func (s *Saga) destroyInstance(ctx context.Context, id string) error {
+	return s.destroyMigrationInstance(ctx, id)
 }
 
 // deleteStarted is the durable marker written just before the old folder is

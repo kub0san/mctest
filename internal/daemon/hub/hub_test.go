@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -336,5 +337,143 @@ func TestOwnershipRequiresFullIdentity(t *testing.T) {
 	current.CreationTime = time.Unix(400, 0) // same PID and exe, different process
 	if st := h.Status(context.Background()); st.Owned {
 		t.Fatalf("status = %+v, want not owned for a different creation time", st)
+	}
+}
+
+// TestEnsureCrossProcessGuard: two daemons sharing a hub port serialize Ensure
+// through the cross-process lock, so only one hub is ever spawned and the
+// loser adopts the winner's compatible hub (#34).
+func TestEnsureCrossProcessGuard(t *testing.T) {
+	lock := filepath.Join(t.TempDir(), "hub-7777.ensure.lock")
+	var healthy, spawns int32
+	releaseSpawn := make(chan struct{})
+	h := newTestHub()
+	h.EnsureLockPath = lock
+	h.Probe = func(context.Context, string) (Health, error) {
+		if atomic.LoadInt32(&healthy) == 0 {
+			return Health{}, ErrNotListening
+		}
+		return Health{Version: "0.11.2"}, nil
+	}
+	h.Spawn = func(context.Context) (Process, error) {
+		atomic.AddInt32(&spawns, 1)
+		<-releaseSpawn // hold the cross-process lock while "spawning"
+		atomic.StoreInt32(&healthy, 1)
+		return &fakeProc{}, nil
+	}
+
+	first := make(chan error, 1)
+	go func() {
+		_, err := h.Ensure(context.Background())
+		first <- err
+	}()
+	// Wait until the first Ensure is holding the lock inside Spawn.
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(&spawns) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("first Ensure never reached Spawn")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// A second Hub (what a second daemon would hold) races for the same lock.
+	second := newTestHub()
+	second.EnsureLockPath = lock
+	second.Probe = h.Probe
+	second.Spawn = func(context.Context) (Process, error) {
+		t.Error("the loser of the cross-process lock must never spawn a hub")
+		return &fakeProc{}, nil
+	}
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := second.Ensure(context.Background())
+		secondDone <- err
+	}()
+
+	close(releaseSpawn)
+	if err := <-first; err != nil {
+		t.Fatalf("first Ensure: %v", err)
+	}
+	if err := <-secondDone; err != nil {
+		t.Fatalf("second Ensure: %v", err)
+	}
+	if got := atomic.LoadInt32(&spawns); got != 1 {
+		t.Fatalf("spawns = %d, want exactly 1 across both Ensures", got)
+	}
+}
+
+// TestEnsureLockRespectsContext: a daemon stuck behind another's Ensure (lock
+// held) stops waiting at its own context deadline, never spawning a second
+// hub.
+func TestEnsureLockRespectsContext(t *testing.T) {
+	lock := filepath.Join(t.TempDir(), "hub-7777.ensure.lock")
+	// Simulate the winner holding the lock while it spawns and waits.
+	release, err := lockHubFile(lock)
+	if err != nil {
+		t.Fatalf("take lock: %v", err)
+	}
+	defer release()
+
+	h := newTestHub()
+	h.EnsureLockPath = lock
+	h.Sleep = func(d time.Duration) { time.Sleep(d) }
+	h.Probe = func(context.Context, string) (Health, error) { return Health{}, ErrNotListening }
+	spawned := false
+	h.Spawn = func(context.Context) (Process, error) { spawned = true; return &fakeProc{}, nil }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = h.Ensure(ctx)
+	if err == nil || !strings.Contains(err.Error(), "CRAFTWIRE_HUB_STARTUP") {
+		t.Fatalf("Ensure = %v, want a startup error", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Ensure waited %s behind the lock, want its own deadline", elapsed)
+	}
+	if spawned {
+		t.Fatal("Ensure spawned while another process held the singleton lock")
+	}
+}
+
+// TestEnsureAdoptsHubStartedBehindLock: when the singleton lock is busy but
+// the other process's hub comes up, the waiter adopts it (never spawns a
+// second hub, never reports it as owned).
+func TestEnsureAdoptsHubStartedBehindLock(t *testing.T) {
+	lock := filepath.Join(t.TempDir(), "hub-7777.ensure.lock")
+	release, err := lockHubFile(lock)
+	if err != nil {
+		t.Fatalf("take lock: %v", err)
+	}
+
+	h := newTestHub()
+	h.EnsureLockPath = lock
+	h.Sleep = func(d time.Duration) { time.Sleep(d) }
+	var probes int32
+	h.Probe = func(context.Context, string) (Health, error) {
+		if atomic.AddInt32(&probes, 1) < 2 {
+			return Health{}, ErrNotListening
+		}
+		return Health{Version: "0.11.2", Instances: []string{"1-abc"}}, nil
+	}
+	spawned := false
+	h.Spawn = func(context.Context) (Process, error) { spawned = true; return &fakeProc{}, nil }
+
+	done := make(chan struct{})
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		release()
+		close(done)
+	}()
+	st, err := h.Ensure(context.Background())
+	<-done
+	if err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+	if spawned {
+		t.Fatal("Ensure spawned although another process held the singleton lock")
+	}
+	if !st.Compatible || st.Owned || st.Spawned {
+		t.Fatalf("status = %+v, want an adopted compatible hub", st)
 	}
 }

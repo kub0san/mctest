@@ -49,6 +49,11 @@ func (f *cutoverFakeLifecycle) Stop(ctx context.Context, id string) (instance.Op
 	return instance.Operation{ID: "op-stop", State: instance.OpSucceeded}, nil
 }
 
+func (f *cutoverFakeLifecycle) Destroy(ctx context.Context, id string) (instance.Operation, error) {
+	f.running = false
+	return instance.Operation{ID: "op-destroy", State: instance.OpSucceeded}, nil
+}
+
 type cutoverFakeOldServer struct {
 	running bool
 	stops   int

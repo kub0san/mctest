@@ -88,19 +88,23 @@ Lifecycle (each returns an operation id the header tracks):
 - **Start** — `POST /api/v1/instances/<id>/start`
 - **Stop** — `POST /api/v1/instances/<id>/stop` (graceful; console `stop` within `server_stop_timeout_seconds`)
 - **Restart** — stop then start
-- **Destroy** — `DELETE /api/v1/instances/<id>` (confirmation required in UI)
+- **Destroy** — `DELETE /api/v1/instances/<id>` (confirmation required in UI and `--confirm` in CLI)
 
 ### CLI equivalent
 
 ```powershell
-mctest server list
+mctest server list                 # includes game_port (connect to 127.0.0.1:<game_port>)
+mctest server get <id>             # game_port and address
 mctest server start <id>
 mctest server stop <id>
 mctest server restart <id>
-mctest server destroy <id>        # confirmation required in UI; CLI mirrors the op
+mctest server destroy <id> --confirm
+mctest server deploy <id> C:\path\to\MyPlugin.jar
 mctest server logs <id> --limit 200 --cursor 0
-mctest server console <id> list   # print console output
+mctest server console <id> list    # prints the server's response lines
 ```
+
+To turn on a whitelist and grant operator rights, either set `ops_identities`, `whitelist_enabled` and `whitelist_identities` in `config.toml` before creating the instance, or pass `--op <name> --whitelist --whitelist-player <name>` to `server create`. `allowed_player_identities` is the baseline-capture filter; it is only the default source for ops/whitelist when the dedicated settings are unset.
 
 ## 5. Projects
 
@@ -218,7 +222,10 @@ Commonly changed:
 | default_heap_mb | 1024 | default server heap (MB) |
 | retention_max_baselines | 12 | max baselines kept |
 | retention_max_project_builds | 20 | max build records per project |
-| allowed_player_identities | ["AgentView","qcart"] | console `list` identity filter |
+| allowed_player_identities | ["AgentView","qcart"] | baseline-capture identity filter |
+| ops_identities | (unset = allowed_player_identities) | level-4 ops in generated `ops.json` |
+| whitelist_enabled | false | enable `white-list` in `server.properties` |
+| whitelist_identities | (unset = allowed_player_identities) | identities in generated `whitelist.json` |
 | java_search_paths | ["C:\Tools\Java"] | JDK roots |
 | session_lease_minutes | 10 | agent session lease |
 | agent_credential_ttl_days | 0 | agent credential expiry (0 = never) |

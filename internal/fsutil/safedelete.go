@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -24,10 +25,17 @@ func (e *PartialDeleteError) Unwrap() error { return e.Err }
 
 // preDeleteHook runs immediately before each entry is removed (tests only).
 var preDeleteHook func(path string)
+// preWalkHook runs immediately before a directory's canonical revalidation
+// and ReadDir (tests only).
+var preWalkHook func(path string)
 
 // SetPreDeleteHookForTest installs a hook called right before deleting an
 // entry; production code never sets it.
 func SetPreDeleteHookForTest(f func(path string)) { preDeleteHook = f }
+
+// SetPreWalkHookForTest installs a hook called right before a directory is
+// revalidated and enumerated; production code never sets it.
+func SetPreWalkHookForTest(f func(path string)) { preWalkHook = f }
 
 // SafeDeleteTree deletes target, which must be strictly inside root.
 // Paths are compared by canonical components (case-insensitive on Windows,
@@ -87,12 +95,20 @@ func canonical(path string) (string, error) {
 	p := abs
 	var rest []string
 	for {
-		if _, err := os.Lstat(p); err == nil {
-			// Resolution can still fail mid-chain; only accept success,
-			// otherwise keep walking up to a resolvable ancestor.
-			if real, err := resolveExisting(p); err == nil {
-				return filepath.Join(append([]string{real}, rest...)...), nil
+		_, lerr := os.Lstat(p)
+		if lerr == nil {
+			// An existing component whose handle cannot be resolved (sharing
+			// violation, ACL, long path) must fail closed: silently appending
+			// it lexically can approve a path whose remainder crosses a
+			// junction (#74).
+			real, err := resolveExisting(p)
+			if err != nil {
+				return "", err
 			}
+			return filepath.Join(append([]string{real}, rest...)...), nil
+		}
+		if !os.IsNotExist(lerr) {
+			return "", lerr
 		}
 		parent := filepath.Dir(p)
 		if parent == p {
@@ -132,13 +148,28 @@ func (d *deleter) entry(path string) {
 		return
 	}
 	if fi.IsDir() {
-		entries, err := os.ReadDir(path)
+		// Revalidate the ancestor immediately before walking it: a directory
+		// swapped for a junction between Lstat and ReadDir would otherwise be
+		// traversed outside root (#74).
+		if preWalkHook != nil {
+			preWalkHook(path)
+		}
+		cur, err := canonical(path)
+		if err != nil {
+			d.fail(path, err)
+			return
+		}
+		if !sameCanonicalPath(cur, path) {
+			d.fail(path, fmt.Errorf("PATH_ESCAPE: %q changed during delete", path))
+			return
+		}
+		entries, err := os.ReadDir(cur)
 		if err != nil {
 			d.fail(path, err)
 			return
 		}
 		for _, e := range entries {
-			d.entry(filepath.Join(path, e.Name()))
+			d.entry(filepath.Join(cur, e.Name()))
 		}
 	}
 	d.remove(path)
@@ -163,6 +194,13 @@ func (d *deleter) remove(path string) {
 		return
 	}
 	d.deleted = append(d.deleted, path)
+}
+
+func sameCanonicalPath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 var _ = errors.Is

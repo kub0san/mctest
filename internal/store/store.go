@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -104,6 +105,32 @@ func open(path string, refuseMissing bool) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
+	// Concurrent openers (daemon + CLI, or a start race) can briefly leave a
+	// fresh connection unable to write while another connection is creating
+	// or recovering the WAL files; SQLite reports SQLITE_READONLY and the
+	// connection stays read-only, so discard the handle and retry with a new
+	// one instead of reusing the broken pool (#40).
+	const attempts = 20
+	delay := 5 * time.Millisecond
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		s, err := openOnce(path, marker)
+		if err == nil {
+			return s, nil
+		}
+		lastErr = err
+		if !isRetryableSQLiteError(err) {
+			return nil, err
+		}
+		time.Sleep(delay)
+		if delay < 200*time.Millisecond {
+			delay *= 2
+		}
+	}
+	return nil, lastErr
+}
+
+func openOnce(path, marker string) (*Store, error) {
 	db, err := sql.Open("sqlite", SQLiteDSN(path))
 	if err != nil {
 		return nil, err
@@ -114,6 +141,13 @@ func open(path string, refuseMissing bool) (*Store, error) {
 		path:            path,
 		backupDir:       filepath.Join(filepath.Dir(path), "backups"),
 		backupRetention: 10,
+	}
+	// A verified backup is taken BEFORE any pending migration runs (#43): a
+	// bad migration is then recoverable from the pre-upgrade copy instead of
+	// leaving the database unrecoverable by design.
+	if err := s.backupBeforeMigrations(path); err != nil {
+		db.Close()
+		return nil, err
 	}
 	if err := s.migrate(); err != nil {
 		db.Close()

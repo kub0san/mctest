@@ -26,14 +26,14 @@ func usage(w io.Writer) {
 
 usage:
   mctest daemon run|start|stop|status [flags]
-  mctest server create|list|start|stop|restart|logs|console|destroy [flags]
+  mctest server create|list|get|start|stop|restart|deploy|logs|console|destroy [flags]
   mctest auth create-agent|revoke|rotate [flags]
   mctest eula show [flags]
   mctest migrate provision|abort|gates|cutover|delete-old [flags]
   mctest mcp --credential-file <agent token file> [flags]
   mctest hub status|ensure [flags]
 
-global flags: --data-root <dir> --server <url> --token <token>
+global flags: --data-root <dir> (MCTEST_DATA_ROOT) --server <url> (MCTEST_DAEMON_URL) --token <token> (MCTEST_TOKEN)
 `)
 }
 
@@ -101,10 +101,14 @@ func daemonPort(dataRoot string) int {
 	return cfg.DaemonPort
 }
 
-// baseURL is --server or the loopback address at daemon_port.
+// baseURL is --server, then MCTEST_DAEMON_URL (the documented MCP setup
+// variable), then the loopback address at daemon_port.
 func (e *cliEnv) baseURL(dataRoot string) string {
 	if e.server != "" {
 		return strings.TrimRight(e.server, "/")
+	}
+	if v := strings.TrimSpace(os.Getenv("MCTEST_DAEMON_URL")); v != "" {
+		return strings.TrimRight(v, "/")
 	}
 	return "http://127.0.0.1:" + strconv.Itoa(daemonPort(dataRoot))
 }

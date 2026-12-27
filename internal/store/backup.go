@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -42,6 +43,51 @@ func (s *Store) ConfigureBackups(destDir string, retention int) {
 // renameFile is os.Rename; a test replaces it to force a failure at one step.
 var renameFile = os.Rename
 
+// backupBeforeMigrations writes a verified backup when the database exists and
+// a migration is pending (#43). It never runs for a brand-new database (there
+// is nothing to protect) and a failure to back up aborts the upgrade rather
+// than applying migrations without a recoverable copy.
+func (s *Store) backupBeforeMigrations(path string) error {
+	fi, err := os.Stat(path)
+	if err != nil || fi.Size() == 0 {
+		return nil // new or empty: nothing to back up
+	}
+	pending, err := s.pendingMigrations()
+	if err != nil || !pending {
+		return err
+	}
+	_, err = s.Backup(s.backupDir)
+	return err
+}
+
+// pendingMigrations reports whether the embedded migrations go beyond the
+// recorded schema_migrations version.
+func (s *Store) pendingMigrations() (bool, error) {
+	var has int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'").Scan(&has); err != nil {
+		return false, err
+	}
+	if has == 0 {
+		return true, nil
+	}
+	var current int
+	if err := s.db.QueryRow("SELECT COALESCE(MAX(version),0) FROM schema_migrations").Scan(&current); err != nil {
+		return false, err
+	}
+	entries, err := fs.ReadDir(migrations, "migrations")
+	if err != nil {
+		return false, err
+	}
+	latest := 0
+	for _, e := range entries {
+		var v int
+		if _, err := fmt.Sscanf(e.Name(), "%04d_", &v); err == nil && v > latest {
+			latest = v
+		}
+	}
+	return latest > current, nil
+}
+
 // Backup writes a verified point-in-time copy of the database into destDir:
 // VACUUM INTO a unique .tmp name, PRAGMA integrity_check on the copy, a
 // .sha256 sidecar, then an atomic rename. Old backups beyond the retention
@@ -70,11 +116,22 @@ func (s *Store) Backup(destDir string) (BackupInfo, error) {
 	}
 
 	// VACUUM INTO takes an expression; the path is a literal with quotes doubled.
+	// Run it on a dedicated connection instead of the pool's single
+	// connection: copying the whole database can take seconds, and the
+	// daemon's queries must not queue behind it (#33).
 	lit := "'" + strings.ReplaceAll(filepath.ToSlash(tmp), "'", "''") + "'"
-	if _, err := s.db.Exec("VACUUM INTO " + lit); err != nil {
+	bdb, err := sql.Open("sqlite", SQLiteDSN(s.path))
+	if err != nil {
+		cleanup()
+		return BackupInfo{}, err
+	}
+	bdb.SetMaxOpenConns(1)
+	if _, err := bdb.Exec("VACUUM INTO " + lit); err != nil {
+		bdb.Close()
 		cleanup()
 		return BackupInfo{}, fmt.Errorf("vacuum into backup: %w", err)
 	}
+	bdb.Close()
 
 	if err := verifySQLiteFile(tmp); err != nil {
 		cleanup()

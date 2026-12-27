@@ -732,9 +732,13 @@ func (r *Recovery) reconcileOperations(ctx context.Context) {
 	for _, inst := range insts {
 		switch instance.State(inst.state) {
 		case instance.PROVISIONING:
-			// The provisioning flow never finished: fail it and flag the
-			// half-built directory for cleanup instead of trusting it.
+			// The provisioning flow never finished: fail it and release the
+			// quota it was holding (a crashed create otherwise leaks its slot
+			// and RAM/disk reservation until an explicit destroy, #42).
 			r.markInstance(ctx, inst.id, instance.FAILED, "daemon_restarted")
+			if err := r.releaseQuotaFor(ctx, inst.id); err != nil {
+				r.errf("release quota for failed provisioning %s: %v", inst.id, err)
+			}
 			r.result.OrphanDirs = append(r.result.OrphanDirs,
 				instance.InstanceRoot(r.cfg.DataRoot, inst.id, inst.dir))
 		case instance.CLEANUP:
@@ -814,6 +818,12 @@ func (r *Recovery) markInstance(ctx context.Context, id string, state instance.S
 		string(state), reason, r.now().Format(tsLayout), id); err != nil {
 		r.errf("mark instance %s %s: %v", id, state, err)
 	}
+}
+
+// releaseQuotaFor frees the port slot and marks the instance's reservation
+// released through the lifecycle's idempotent helper (#42).
+func (r *Recovery) releaseQuotaFor(ctx context.Context, id string) error {
+	return r.lc.ReleaseQuota(ctx, id)
 }
 
 // rehydratePorts re-bind-tests every reserved port. A held port becomes a

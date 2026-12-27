@@ -83,16 +83,25 @@ func New(cfg Config) *Migrator {
 	return &Migrator{cfg: cfg}
 }
 
-// ProvisionGlobal locks the migration slot, provisions the new global instance
-// (Paper 26.3 latest-stable, Java 25, bridges+utility sets, the old server's
-// profile, whitelist off, trimmed ops) and returns it. The slot stays locked,
-// so a second migration can never race an ordinary create; on failure it is
-// released and safe to retry.
+// ProvisionGlobal locks the migration slot and provisions the new global
+// instance on it (Paper 26.3 latest-stable, Java 25, bridges+utility sets, the
+// old server's profile, whitelist off, trimmed ops). The create adopts the
+// reserved slot itself instead of allocating a second one (#37), so during
+// the migration the pool holds exactly one slot for the new global, owned by
+// the instance and freed by the cutover. On failure the slot is released and
+// safe to retry.
 func (m *Migrator) ProvisionGlobal(ctx context.Context) (instance.Instance, error) {
 	if m.cfg.DB == nil || m.cfg.Ports == nil || m.cfg.Lifecycle == nil {
 		return instance.Instance{}, fmt.Errorf("migration: database, port manager and lifecycle are required")
 	}
 	profile, err := m.oldProfile()
+	if err != nil {
+		return instance.Instance{}, err
+	}
+	// Read and trim the ops source before reserving anything: a missing or
+	// unreadable legacy ops.json must fail the provision before it creates an
+	// instance, not after.
+	oldOps, err := m.readOldOps()
 	if err != nil {
 		return instance.Instance{}, err
 	}
@@ -125,6 +134,7 @@ func (m *Migrator) ProvisionGlobal(ctx context.Context) (instance.Instance, erro
 		Category:   instance.Persistent,
 		PluginSets: []string{"bridges", "utility"},
 		Migration:  true,
+		SlotHolder: MigrationLockID,
 	})
 	if err != nil {
 		return instance.Instance{}, err
@@ -138,9 +148,18 @@ func (m *Migrator) ProvisionGlobal(ctx context.Context) (instance.Instance, erro
 
 	inst, err := m.cfg.Lifecycle.Get(ctx, op.InstanceID)
 	if err != nil {
+		// The instance exists (the create succeeded); a failed read must not
+		// release a slot the instance now owns. Leave it in place for the
+		// operator to inspect or destroy.
+		locked = false
 		return instance.Instance{}, err
 	}
-	if err := m.writeOps(inst); err != nil {
+	if err := m.writeOps(inst, oldOps); err != nil {
+		// The provisioned instance is now the migration's new global and owns
+		// the migration slot, so the reservation is no longer a separate row:
+		// keep the instance (and its slot) rather than releasing the slot out
+		// from under it. The error tells the operator the tree is incomplete.
+		locked = false
 		return instance.Instance{}, err
 	}
 	locked = false
@@ -234,13 +253,18 @@ func ProfileFromProperties(base instance.Profile, data []byte) instance.Profile 
 	return p
 }
 
-// writeOps trims the old ops.json to the configured identities. A missing old
-// file yields the empty list, never the wholesale legacy file.
-func (m *Migrator) writeOps(inst instance.Instance) error {
+// readOldOps reads the legacy ops.json, if any. A missing file yields nil.
+func (m *Migrator) readOldOps() ([]byte, error) {
 	src, err := os.ReadFile(filepath.Join(m.cfg.OldServerDir, "ops.json"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return nil, err
 	}
+	return src, nil
+}
+
+// writeOps trims the legacy ops source to the configured identities. A missing
+// old file yields the empty list, never the wholesale legacy file.
+func (m *Migrator) writeOps(inst instance.Instance, src []byte) error {
 	trimmed, err := instance.GenerateOpsJSON(m.cfg.AllowedOps, src)
 	if err != nil {
 		return err

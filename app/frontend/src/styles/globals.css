@@ -32,8 +32,12 @@ body {
   overflow: hidden;
 }
 
-/* The window chrome is draggable; interactive regions opt out below. */
-body {
+/* Only the topbar is window chrome: it is the drag region, nothing else is.
+   Scoping drag to .app-topbar (instead of body with opt-outs) means the
+   sidebar, content and any dialog can never inherit a drag region that
+   swallows clicks in the Wails webview (#86); controls inside the topbar
+   still opt out so buttons/inputs keep working. */
+.app-topbar {
   --wails-draggable: drag;
 }
 
@@ -43,9 +47,7 @@ input,
 select,
 textarea,
 [role="button"],
-[role="dialog"],
-.app-sidebar,
-.app-content {
+[role="dialog"] {
   --wails-draggable: no-drag;
 }
 

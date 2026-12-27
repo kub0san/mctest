@@ -14,6 +14,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"mctest/internal/instance/winproc"
 )
 
 // OrphanVerdict is the result of checking whether a recorded process is still
@@ -113,18 +115,10 @@ func FiletimeEqual(ft windows.Filetime, t time.Time) bool {
 	return FiletimeToTime(ft).Equal(t)
 }
 
-const filetimeEpochSeconds = 11644473600 // seconds from 1601-01-01 to 1970-01-01
-const hundredsNanosPerSecond = 10000000  // 100-ns intervals in one second
-
-// FiletimeToTime converts a Windows FILETIME (100-ns intervals since 1601)
-// to a time.Time. The epoch subtraction happens in seconds before scaling to
-// nanoseconds, so present dates do not overflow int64.
+// FiletimeToTime is the single conversion used by orphan and launch evidence;
+// it delegates to winproc so the epoch arithmetic lives in one place (#195).
 func FiletimeToTime(ft windows.Filetime) time.Time {
-	intervals := int64(ft.HighDateTime)<<32 | int64(ft.LowDateTime) // 100-ns since 1601
-	sec := intervals / hundredsNanosPerSecond                        // seconds since 1601
-	nsec := (intervals % hundredsNanosPerSecond) * 100               // ns within the second
-	sec -= filetimeEpochSeconds                                      // seconds since 1970
-	return time.Unix(sec, nsec).UTC()
+	return winproc.FiletimeToTime(ft)
 }
 
 // processImageName returns the full path of the process's executable.

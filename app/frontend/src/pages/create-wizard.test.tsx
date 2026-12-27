@@ -6,8 +6,8 @@ import type { Build, Operation } from "../api/types";
 import { CreateWizard } from "./CreateWizard";
 
 const BUILDS: Build[] = [
-  { id: 10, channel: "STABLE", Name: "paper-10", URL: "https://example/10", SHA256: "a", Size: 1 },
-  { id: 11, channel: "ALPHA", Name: "paper-11", URL: "https://example/11", SHA256: "b", Size: 2 },
+  { id: 10, channel: "STABLE", sha256: "aaaaaaaaaaaa", size: 1 },
+  { id: 11, channel: "ALPHA", sha256: "bbbbbbbbbbbb", size: 2 },
 ];
 
 function operation(over: Partial<Operation> = {}): Operation {
@@ -185,8 +185,8 @@ describe("CreateWizard", () => {
 
     const buildSelect = (await screen.findByTestId("build-select")) as HTMLSelectElement;
     expect([...buildSelect.options].map((o) => o.textContent)).toEqual([
-      "#10 · STABLE · paper-10",
-      "#11 · ALPHA · paper-11",
+      "#10 · STABLE · aaaaaaaaaaaa",
+      "#11 · ALPHA · bbbbbbbbbbbb",
     ]);
     expect(screen.queryByTestId("alpha-warning")).toBeNull();
 

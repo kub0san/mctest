@@ -464,3 +464,61 @@ func TestDeployVerifyCannotVerify(t *testing.T) {
 		t.Fatalf("no fresh evidence: code = %q, err = %v", auth.CodeOf(err), err)
 	}
 }
+
+// TestAgentWithoutAllowBuildCannotDeployCustomJar (#63): the custom-JAR route
+// is admin / allow_build territory; an agent without allow_build may only
+// deploy recorded build artifacts.
+func TestAgentWithoutAllowBuildCannotDeployCustomJar(t *testing.T) {
+	p, db, _, _ := newDeployEnv(t)
+	approved := t.TempDir()
+	p.ApprovedRoots = []string{approved}
+	p.CacheDir = filepath.Join(t.TempDir(), "cache")
+	custom := filepath.Join(approved, "custom.jar")
+	writeClassJar(t, custom, 61, "")
+
+	agentDir := filepath.Join(t.TempDir(), "instances", "agent1")
+	seedInstance(t, db, "agent1", instance.STOPPED, instance.Temporary, "agent:c1:s1", agentDir)
+	agent := auth.WithPrincipal(context.Background(), auth.Principal{Class: "agent", CredentialID: "c1", SessionID: "s1"})
+	if err := p.Deploy(agent, "agent1", custom); auth.CodeOf(err) != "FORBIDDEN_SCOPE" {
+		t.Fatalf("agent without allow_build custom jar: code = %q, err = %v", auth.CodeOf(err), err)
+	}
+	if _, err := os.Stat(filepath.Join(agentDir, "server", "plugins", "custom.jar")); err == nil {
+		t.Fatal("refused custom jar was installed")
+	}
+
+	builder := auth.WithPrincipal(context.Background(), auth.Principal{Class: "agent", CredentialID: "c1", SessionID: "s1", AllowBuild: true})
+	if err := p.Deploy(builder, "agent1", custom); err != nil {
+		t.Fatalf("agent with allow_build custom jar: %v", err)
+	}
+
+	recorded := filepath.Join(t.TempDir(), "built.jar")
+	writeClassJar(t, recorded, 61, "built")
+	recordJar(t, p, recorded)
+	if err := p.Deploy(agent, "agent1", recorded); err != nil {
+		t.Fatalf("agent without allow_build recorded artifact: %v", err)
+	}
+}
+
+// TestDeployRejectsSwappedSourceJar (#66): the bytes that are installed must
+// be the bytes that were verified; a swap after provenance resolution is
+// refused before anything reaches the plugins dir.
+func TestDeployRejectsSwappedSourceJar(t *testing.T) {
+	p, _, inst, instDir := newDeployEnv(t)
+	jar := filepath.Join(t.TempDir(), "myplugin.jar")
+	writeClassJar(t, jar, 61, "original")
+	recordJar(t, p, jar)
+
+	afterResolveDeployJar = func() {
+		writeClassJar(t, jar, 61, "swapped")
+	}
+	t.Cleanup(func() { afterResolveDeployJar = nil })
+
+	err := p.Deploy(adminCtx(), inst.ID, jar)
+	if auth.CodeOf(err) != "FORBIDDEN_PATH" {
+		t.Fatalf("swapped jar: code = %q, err = %v", auth.CodeOf(err), err)
+	}
+	entries, _ := os.ReadDir(filepath.Join(instDir, "server", "plugins"))
+	if len(entries) != 0 {
+		t.Fatalf("swapped jar left files behind: %v", entries)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"mctest/internal/mcp"
 )
@@ -26,6 +27,9 @@ func runMCP(args []string, stdout io.Writer) error {
 	}
 	client := mcp.NewHTTPClient(e.baseURL(root), nil)
 	cred := *credFile
+	if cred == "" {
+		cred = strings.TrimSpace(os.Getenv("MCTEST_CREDENTIAL_FILE"))
+	}
 	// MCP runs with agent credentials only: never fall back to the admin
 	// cli.token file the daemon created on first run.
 	token := ""
@@ -38,7 +42,7 @@ func runMCP(args []string, stdout io.Writer) error {
 		client.Authenticate(token)
 		cred = ""
 	} else if cred == "" {
-		return fmt.Errorf("mcp: agent credential required (--credential-file, --token or MCTEST_TOKEN)")
+		return fmt.Errorf("mcp: agent credential required (--credential-file, MCTEST_CREDENTIAL_FILE, --token or MCTEST_TOKEN)")
 	}
 	return mcp.Run(context.Background(), os.Stdin, stdout, client, cred)
 }

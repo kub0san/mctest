@@ -663,6 +663,46 @@ func TestTemporaryInstancesSurviveRestart(t *testing.T) {
 	}
 }
 
+// TestInterruptedProvisioningReleasesQuota (#42): a create interrupted by a
+// daemon crash leaves the instance PROVISIONING; startup reconciliation fails
+// it and frees its port slot and held reservation, otherwise repeated crashes
+// exhaust the pool and the RAM budget.
+func TestInterruptedProvisioningReleasesQuota(t *testing.T) {
+	h := newHarness(t)
+	id := h.create(instance.CreateRequest{Category: instance.Temporary, Autostart: false, HeapMB: 512})
+
+	// The create reserved a slot and a held reservation; the provisioner died
+	// before finishing, so the row is still PROVISIONING.
+	if held := h.count(`SELECT COUNT(*) FROM reservations WHERE instance_id = ? AND released_at IS NULL`, id); held != 1 {
+		t.Fatalf("held reservations before crash = %d, want 1", held)
+	}
+	if slots := h.count(`SELECT COUNT(*) FROM ports WHERE instance_id = ?`, id); slots != 1 {
+		t.Fatalf("port slots before crash = %d, want 1", slots)
+	}
+	if _, err := h.st.DB().Exec(`UPDATE instances SET state = 'PROVISIONING' WHERE id = ?`, id); err != nil {
+		t.Fatal(err)
+	}
+
+	h.restart()
+
+	if state, _ := h.instanceState(id); state != string(instance.FAILED) {
+		t.Fatalf("interrupted PROVISIONING = %s, want FAILED", state)
+	}
+	if held := h.count(`SELECT COUNT(*) FROM reservations WHERE instance_id = ? AND released_at IS NULL`, id); held != 0 {
+		t.Fatalf("held reservations after recovery = %d, want 0 (quota leaked)", held)
+	}
+	if slots := h.count(`SELECT COUNT(*) FROM ports WHERE instance_id = ?`, id); slots != 0 {
+		t.Fatalf("port slots after recovery = %d, want 0 (slot leaked)", slots)
+	}
+	// Releasing is idempotent: the instance stays usable for inspection.
+	if _, err := h.lc.Destroy(h.ctx, id); err != nil {
+		t.Fatalf("destroy after recovered FAILED: %v", err)
+	}
+	if held := h.count(`SELECT COUNT(*) FROM reservations WHERE instance_id = ? AND released_at IS NULL`, id); held != 0 {
+		t.Fatalf("held reservations after destroy = %d, want 0", held)
+	}
+}
+
 func TestInterruptedOperationsReconciled(t *testing.T) {
 	h := newHarness(t)
 	provisioning := h.create(instance.CreateRequest{Category: instance.Temporary})

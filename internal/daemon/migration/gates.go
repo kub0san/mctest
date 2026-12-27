@@ -308,7 +308,10 @@ func pluginOutcome(outcomes []instance.Outcome, name string) (instance.Outcome, 
 		if !ok {
 			continue
 		}
-		if got == want || strings.HasPrefix(got, want+"-") || strings.HasPrefix(want, got+"-") {
+		// NormalizePluginName already folds bracketed names and version
+		// suffixes. Bidirectional prefix matching accepted a shorter plugin
+		// for a longer expected one (#191), producing false-green gates.
+		if instance.NormalizePluginName(got) == want {
 			return o, true
 		}
 	}
@@ -352,8 +355,7 @@ func (g *Gates) capabilityGate() GateResult {
 func (g *Gates) jarExpected(name string) bool {
 	want := instance.NormalizePluginName(name)
 	for _, jar := range g.cfg.Jars {
-		got := instance.NormalizePluginName(jar)
-		if got == want || strings.HasPrefix(got, want+"-") || strings.HasPrefix(want, got+"-") {
+		if instance.NormalizePluginName(jar) == want {
 			return true
 		}
 	}

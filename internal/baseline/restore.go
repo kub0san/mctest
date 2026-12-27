@@ -176,31 +176,32 @@ func (b *Baselines) RestoreTo(ctx context.Context, baselineID, instanceID string
 	}
 
 	// Swap: the old target aside, the verified staging in, the old target
-	// deleted only after the swap is committed.
+	// deleted only after the swap is committed. moveDir falls back to a
+	// copy when the baseline volume differs from the instance volume (#60).
 	aside := target + ".restore-old-" + restoreID
 	hadTarget := false
 	if _, err := os.Stat(target); err == nil {
-		if err := os.Rename(target, aside); err != nil {
+		if err := moveDir(target, aside); err != nil {
 			return err
 		}
 		hadTarget = true
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.Rename(staging, target); err != nil {
+	if err := moveDir(staging, target); err != nil {
 		if hadTarget {
-			_ = os.Rename(aside, target)
+			_ = moveDir(aside, target)
 		}
 		return err
 	}
 	swapped = true
 	undo := func() error {
 		failed := target + ".restore-failed-" + restoreID
-		if err := os.Rename(target, failed); err != nil {
+		if err := moveDir(target, failed); err != nil {
 			return err
 		}
 		if hadTarget {
-			if err := os.Rename(aside, target); err != nil {
+			if err := moveDir(aside, target); err != nil {
 				return err
 			}
 		}

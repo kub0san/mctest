@@ -3,10 +3,13 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 )
 
@@ -273,5 +276,86 @@ func TestRestoreDropsSidecarsAndReopens(t *testing.T) {
 	defer s2.Close()
 	if err := s2.IntegrityCheck(); err != nil {
 		t.Fatalf("integrity after restore: %v", err)
+	}
+}
+
+// TestPendingMigrationTakesBackupBeforeUpgrade (#43): when an existing
+// database has embedded migrations that have not been applied, Open writes a
+// verified backup first. A database already at the latest version and a brand
+// new database produce no pre-migration backup.
+func TestPendingMigrationTakesBackupBeforeUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db.sqlite")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A fresh database has nothing to protect.
+	if backups, _ := filepath.Glob(filepath.Join(s.backupDir, "db-*.sqlite")); len(backups) != 0 {
+		t.Fatalf("new database produced a pre-migration backup: %v", backups)
+	}
+	s.Close()
+
+	// Simulate an older release: the database is at the latest embedded
+	// version, but the binaries carry one extra pending migration.
+	origFS := migrations
+	t.Cleanup(func() { migrations = origFS })
+	entries, err := fs.ReadDir(origFS, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	latest := 0
+	for _, e := range entries {
+		var v int
+		if _, err := fmt.Sscanf(e.Name(), "%04d_", &v); err == nil && v > latest {
+			latest = v
+		}
+	}
+	synth := fstest.MapFS{}
+	for _, e := range entries {
+		data, err := fs.ReadFile(origFS, "migrations/"+e.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		synth["migrations/"+e.Name()] = &fstest.MapFile{Data: data}
+	}
+	synth[fmt.Sprintf("migrations/%04d_pending_test.sql", latest+1)] = &fstest.MapFile{
+		Data: []byte("ALTER TABLE instances ADD COLUMN pending_test_flag INTEGER NOT NULL DEFAULT 0;"),
+	}
+
+	migrations = synth
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open with a pending migration: %v", err)
+	}
+	defer s2.Close()
+	backups, _ := filepath.Glob(filepath.Join(s2.backupDir, "db-*.sqlite"))
+	if len(backups) != 1 {
+		t.Fatalf("pre-migration backups = %d, want exactly 1", len(backups))
+	}
+	if _, err := os.Stat(backups[0] + ".sha256"); err != nil {
+		t.Fatalf("pre-migration backup has no checksum sidecar: %v", err)
+	}
+	var applied int
+	if err := s2.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, latest+1).Scan(&applied); err != nil {
+		t.Fatal(err)
+	}
+	if applied != 1 {
+		t.Fatalf("pending migration %d was not applied", latest+1)
+	}
+
+	// Reopening at the latest version takes no further backup.
+	backupCount := func() int {
+		after, _ := filepath.Glob(filepath.Join(s2.backupDir, "db-*.sqlite"))
+		return len(after)
+	}
+	s2.Close()
+	s3, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s3.Close()
+	if n := backupCount(); n != 1 {
+		t.Fatalf("backups after an up-to-date reopen = %d, want 1", n)
 	}
 }

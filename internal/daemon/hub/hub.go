@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -114,6 +115,12 @@ type Hub struct {
 	// PollInterval is the retry cadence inside that bound.
 	PollInterval time.Duration
 
+	// EnsureLockPath is the cross-process singleton lock serializing Ensure
+	// across daemons that share the same hub port. Empty disables the
+	// cross-process guard (tests, and callers that never spawn). New fills
+	// the default under the user's platform data dir for the port.
+	EnsureLockPath string
+
 	mu    sync.Mutex
 	owned *ProcessInfo
 	// spawnedPID/spawnedAt describe the process this Hub started in the
@@ -128,7 +135,20 @@ func New(port int) *Hub {
 	h.Probe = func(ctx context.Context, endpoint string) (Health, error) {
 		return mcpHandshake(ctx, endpoint, h.Token)
 	}
+	h.EnsureLockPath = defaultEnsureLockPath(port)
 	return h
+}
+
+// defaultEnsureLockPath returns the per-port lock file shared by every
+// daemon on this machine. It lives under the user's platform data dir so a
+// daemon with a custom data root still shares the hub port with users who
+// run the default root.
+func defaultEnsureLockPath(port int) string {
+	base, err := os.UserConfigDir()
+	if err != nil || base == "" {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "mctest", fmt.Sprintf("hub-%d.ensure.lock", port))
 }
 
 // Endpoint is the hub's base URL.
@@ -271,11 +291,28 @@ func (h *Hub) statusLocked(ctx context.Context) Status {
 // before anything is spawned. A compatible hub already on the port is adopted
 // (a singleton is never duplicated). An incompatible or unknown listener is
 // reported with the identity that could be gathered and left running.
+//
+// The in-process mutex only orders callers of one Hub. Ensure also takes a
+// cross-process lock for the hub port before the re-check, so two daemons on
+// the same machine cannot both observe a free port and spawn competing hubs
+// (#34). The loser waits for the winner's Ensure (spawn + bounded handshake
+// wait) and then adopts the hub the winner started.
 func (h *Hub) Ensure(ctx context.Context) (Status, error) {
 	if !h.lock(ctx) {
 		return h.busyStatus(ctx), fmt.Errorf("CRAFTWIRE_HUB_STARTUP: %w", ctx.Err())
 	}
 	defer h.mu.Unlock()
+
+	if h.EnsureLockPath != "" {
+		release, err := lockHubFile(h.EnsureLockPath)
+		if err != nil {
+			if errors.Is(err, errSingletonBusy) {
+				return h.waitForCompatibleHub(ctx)
+			}
+			return h.busyStatus(ctx), fmt.Errorf("CRAFTWIRE_HUB_STARTUP: hub singleton lock: %w", err)
+		}
+		defer release()
+	}
 
 	st := h.statusLocked(ctx)
 	if st.Listening {
@@ -338,6 +375,37 @@ func (h *Hub) Ensure(ctx context.Context) (Status, error) {
 				fmt.Errorf("CRAFTWIRE_HUB_STARTUP: hub did not answer the version handshake within %s (last error: %v)", h.startTimeout(), lastErr)
 		}
 		h.sleep(h.pollInterval())
+	}
+}
+
+// waitForCompatibleHub waits, bounded by ctx, for a hub another process owns
+// (or is starting behind the singleton lock) to answer the handshake. It
+// reports the adopted hub once Compatible. A different version, an unknown
+// listener, or a port that never answers is returned as a conflict: this
+// process never spawned it and never replaces it.
+func (h *Hub) waitForCompatibleHub(ctx context.Context) (Status, error) {
+	st := Status{Port: h.port(), Endpoint: h.Endpoint(), Version: h.version()}
+	for {
+		// One bounded handshake attempt per poll so ctx also ends a probe
+		// stuck on a wedged listener.
+		probeCtx, cancel := context.WithTimeout(ctx, h.pollInterval()+2*time.Second)
+		st = h.statusLocked(probeCtx)
+		cancel()
+		if st.Listening {
+			if st.Compatible {
+				return st, nil
+			}
+			return st, fmt.Errorf("CRAFTWIRE_HUB_CONFLICT: port %d is held by %s (hub version %q, want %q): refusing to spawn a second hub or stop it",
+				st.Port, processLabel(st.Process), st.Version, h.version())
+		}
+		if ctx.Err() != nil {
+			return st, fmt.Errorf("CRAFTWIRE_HUB_STARTUP: another process is ensuring the hub on port %d; %w", h.port(), ctx.Err())
+		}
+		select {
+		case <-ctx.Done():
+			return st, fmt.Errorf("CRAFTWIRE_HUB_STARTUP: another process is ensuring the hub on port %d; %w", h.port(), ctx.Err())
+		case <-time.After(h.pollInterval()):
+		}
 	}
 }
 
@@ -442,6 +510,18 @@ func mcpHandshake(ctx context.Context, endpoint, token string) (Health, error) {
 	}
 	h.Instances = parseInstanceNames(text.String())
 	return h, nil
+}
+
+// ListInstances runs the exact MCP initialize + tools/call list_instances
+// handshake against endpoint and returns the reported instance names. It is
+// shared with readiness so the probe uses the same handshake as the hub
+// health check instead of a substring match (#77).
+func ListInstances(ctx context.Context, endpoint, token string) ([]string, error) {
+	h, err := mcpHandshake(ctx, endpoint, token)
+	if err != nil {
+		return nil, err
+	}
+	return h.Instances, nil
 }
 
 // RPCPost sends one MCP JSON-RPC message over HTTP and returns the result of

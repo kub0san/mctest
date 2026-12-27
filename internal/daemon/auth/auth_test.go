@@ -111,6 +111,20 @@ func TestMintAgentRejectsUnsafeNames(t *testing.T) {
 	}
 }
 
+func TestMintAgentDuplicateNameIsConflict(t *testing.T) {
+	a := newTestDaemon(t).Auth
+	if _, err := a.MintAgent("dup", false); err != nil {
+		t.Fatal(err)
+	}
+	_, err := a.MintAgent("dup", false)
+	if CodeOf(err) != "CONFLICT" {
+		t.Fatalf("duplicate agent error = %v, want CONFLICT (409)", err)
+	}
+	if StatusForCode(CodeOf(err)) != 409 {
+		t.Fatalf("duplicate agent status = %d, want 409", StatusForCode(CodeOf(err)))
+	}
+}
+
 func TestRevokeRemovesAgentTokenFile(t *testing.T) {
 	a := newTestDaemon(t).Auth
 	_, err := a.MintAgent("gone", false)

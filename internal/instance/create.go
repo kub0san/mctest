@@ -48,6 +48,10 @@ type ProvisionConfig struct {
 	Profile      Profile
 	// Ops lists identities kept in the generated ops.json.
 	Ops []string
+	// Whitelist enables white-list in server.properties and writes
+	// whitelist.json for WhitelistPlayers.
+	Whitelist        bool
+	WhitelistPlayers []string
 	// Eula reports the recorded acceptance; eula.txt is generated only from it.
 	Eula func() (eula.Status, error)
 	// StartProcess launches the server. Nil falls back to the lifecycle's.
@@ -177,11 +181,11 @@ func (p *Provisioner) failProvision(ctx context.Context, inst Instance, op Opera
 
 	// Nor does it hold quota: the slot and the reservation are released. The
 	// FAILED row stays for inspection and destroy (releasing again is a no-op).
-	if tx, err := l.db.BeginTx(ctx, nil); err == nil {
-		_ = l.ports.ReleaseTx(ctx, tx, inst.ID)
-		_, _ = tx.ExecContext(ctx, `UPDATE reservations SET state = 'released', released_at = ?
-			WHERE instance_id = ? AND released_at IS NULL`, nowTS(), inst.ID)
-		_ = tx.Commit()
+	// This is the same idempotent helper cleanup and startup reconciliation
+	// use (#42); a failure to release is surfaced on the operation instead of
+	// being silently swallowed.
+	if err := l.releaseQuota(ctx, inst.ID); err != nil {
+		cause = fmt.Errorf("%w; releasing quota failed: %v", cause, err)
 	}
 
 	code := auth.CodeOf(cause)
@@ -361,14 +365,34 @@ func (p *Provisioner) provisionFiles(ctx context.Context, inst Instance, req Cre
 
 	profile := p.cfg.Profile
 	profile.ServerPort = inst.Slot.Game
+	opsNames := p.cfg.Ops
+	if req.Ops != nil {
+		opsNames = req.Ops
+	}
+	whitelist := p.cfg.Whitelist
+	if req.Whitelist != nil {
+		whitelist = *req.Whitelist
+	}
+	whitelistNames := p.cfg.WhitelistPlayers
+	if req.WhitelistPlayers != nil {
+		whitelistNames = req.WhitelistPlayers
+	}
+	profile.Whitelist = whitelist
 	if err := os.WriteFile(filepath.Join(serverDir, "server.properties"), []byte(GenerateServerProperties(profile)), 0o644); err != nil {
 		return run, err
 	}
-	ops, err := GenerateOpsJSON(p.cfg.Ops, nil)
+	ops, err := GenerateOpsJSON(opsNames, nil)
 	if err != nil {
 		return run, err
 	}
 	if err := os.WriteFile(filepath.Join(serverDir, "ops.json"), ops, 0o644); err != nil {
+		return run, err
+	}
+	wl, err := GenerateWhitelistJSON(whitelistNames)
+	if err != nil {
+		return run, err
+	}
+	if err := os.WriteFile(filepath.Join(serverDir, "whitelist.json"), wl, 0o644); err != nil {
 		return run, err
 	}
 	if err := os.WriteFile(filepath.Join(serverDir, "eula.txt"), []byte(eula.GenerateEulaTxt(*eu.Acceptance)), 0o644); err != nil {
@@ -659,7 +683,7 @@ func (p *Provisioner) launch(ctx context.Context, inst Instance, op Operation, r
 	}
 	// Watch the READY process from here: an early exit before this point is
 	// already covered by readiness (Alive), and a late exit must not stay READY.
-	go l.watchProcess(inst.ID, proc)
+	go l.watchProcess(inst.ID, proc, Operation{})
 	if err := setOpState(ctx, l.db, op.ID, OpSucceeded, nil); err != nil {
 		return Operation{}, err
 	}

@@ -28,7 +28,7 @@ func (h *SnapshotsAPI) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The copy runs as a detached operation: a client timeout must not cancel it.
-	op, err := h.Lifecycle.RunDetached(r.Context(), id, "snapshot_capture", func(ctx context.Context) error {
+	op, err := h.Lifecycle.RunDetachedLocked(r.Context(), id, "snapshot_capture", func(ctx context.Context) error {
 		_, err := h.Baselines.CaptureStopped(ctx, id, baseline.KindSnapshot)
 		return err
 	})

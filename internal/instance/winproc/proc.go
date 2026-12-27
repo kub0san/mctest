@@ -112,14 +112,14 @@ func (p *Proc) Close() {
 	})
 }
 
-// filetimeToTime converts a Windows FILETIME (100-ns intervals since 1601)
+// FiletimeToTime converts a Windows FILETIME (100-ns intervals since 1601)
 // to a time.Time. The epoch subtraction happens in seconds before scaling to
 // nanoseconds, so present dates do not overflow int64. It lives here (not in
 // the instance package) to avoid an import cycle: instance imports winproc.
 const winprocFiletimeEpochSeconds = 11644473600 // seconds from 1601 to 1970
 const winprocHundredsNanosPerSecond = 10000000  // 100-ns intervals in one second
 
-func winprocFiletimeToTime(ft windows.Filetime) time.Time {
+func FiletimeToTime(ft windows.Filetime) time.Time {
 	intervals := int64(ft.HighDateTime)<<32 | int64(ft.LowDateTime)
 	sec := intervals / winprocHundredsNanosPerSecond
 	nsec := (intervals % winprocHundredsNanosPerSecond) * 100

@@ -48,7 +48,7 @@ Agents should:
 
 ## 4. Operations (async model)
 
-Capture/restore/snapshot and lifecycle mutations return `202 + operation { id, state, instance_id }`. Agents poll `/api/v1/operations/<id>` (desktop follows these automatically) until `state` is `done`/`failed`. Never assume a create/restore finished synchronously.
+Capture/restore/snapshot and lifecycle mutations return `202 + operation { id, state, instance_id }`. Agents poll `/api/v1/operations/<id>` (desktop follows these automatically) until `state` is `succeeded`/`failed` (the real terminal states emitted by the daemon). Never assume a create/restore finished synchronously.
 
 ## 5. What agents can do (MCP tool set)
 
@@ -82,7 +82,7 @@ The CLI decodes this and exits non-zero with `code: message`.
 2. mctest mcp --credential-file <file>   # stdio MCP server
 3. call mcp tool "instances.list"        # enumerate
 4. call "instances.start" for target     # returns operation id
-5. poll "operations.get" until done
+5. poll "operations.get" until succeeded or failed
 6. call "console.send" / "logs.read"     # operate
 7. on shutdown: session ends; maintenance sweeps
 ```

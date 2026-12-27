@@ -21,10 +21,12 @@ const (
 type LogsAPI struct{ S *Server }
 
 // LogChunk is GET /instances/{id}/logs's body. Cursor is the byte offset to
-// pass to the next call.
+// pass to the next call; FileID identifies the underlying log file so clients
+// can detect rotation and reset the cursor to 0 (#112).
 type LogChunk struct {
 	Lines  []string `json:"lines"`
 	Cursor int64    `json:"cursor"`
+	FileID string   `json:"file_id,omitempty"`
 }
 
 // RegisterRoutes mounts the log endpoint.
@@ -62,6 +64,21 @@ func (h *LogsAPI) read(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	fileID := ws.FileID(f)
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	// Reset the cursor on rotation (client supplied a different file_id) or
+	// in-place truncation (cursor beyond EOF). Otherwise a rotated/shrunk log
+	// silently returns nothing or skips the start of the new file (#112).
+	if pastFileID := r.URL.Query().Get("file_id"); pastFileID != "" && fileID != "" && pastFileID != fileID {
+		cursor = 0
+	}
+	if cursor > size {
+		cursor = 0
+	}
 	// cursor 0 is the tail: start at the last limit lines instead of byte 0,
 	// so a default read returns recent output and the cursor continues from it.
 	start := cursor
@@ -76,19 +93,18 @@ func (h *LogsAPI) read(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	out := LogChunk{Lines: []string{}, Cursor: start}
+	out := LogChunk{Lines: []string{}, Cursor: start, FileID: fileID}
 
 	br := bufio.NewReaderSize(f, 64*1024)
 	for len(out.Lines) < limit {
 		line, n, err := ws.ReadBoundedLine(br, ws.MaxLogLineBytes)
-		if n == 0 && err != nil {
+		if err != nil {
+			// Hold back trailing partial lines: advancing the cursor past
+			// them would make the remainder appear as a new line next call.
 			break
 		}
 		out.Lines = append(out.Lines, line)
 		out.Cursor += n
-		if err != nil {
-			break
-		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }

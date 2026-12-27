@@ -20,10 +20,16 @@ func Launch(o LaunchOpts) (*Proc, error) {
 	}
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
+		stdinR.Close()
+		stdinW.Close()
 		return nil, err
 	}
 	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
+		stdinR.Close()
+		stdinW.Close()
+		stdoutR.Close()
+		stdoutW.Close()
 		return nil, err
 	}
 	closeAll := func() {
@@ -112,7 +118,7 @@ func Launch(o LaunchOpts) (*Proc, error) {
 	var creation, exit, kernel, user windows.Filetime
 	created := time.Time{}
 	if err := windows.GetProcessTimes(pi.Process, &creation, &exit, &kernel, &user); err == nil {
-		created = winprocFiletimeToTime(creation)
+		created = FiletimeToTime(creation)
 	}
 
 	return &Proc{

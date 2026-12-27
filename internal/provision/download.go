@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"time"
 )
 
@@ -64,7 +63,7 @@ func DownloadFile(ctx context.Context, o DownloadOpts) (string, error) {
 		return "", fmt.Errorf("INVALID_REQUEST: expected sha256 %q is not 64 hex chars", o.ExpectedSHA256)
 	}
 
-	final := filepath.Join(o.DestDir, o.ExpectedSHA256+".jar")
+	final := CachePath(o.DestDir, o.ExpectedSHA256)
 	if fi, err := os.Stat(final); err == nil && fi.Mode().IsRegular() {
 		if sum, herr := fileSHA256Hex(final); herr == nil && sum == o.ExpectedSHA256 {
 			return final, nil // content-addressed cache hit, verified
@@ -91,6 +90,18 @@ func DownloadFile(ctx context.Context, o DownloadOpts) (string, error) {
 		base = &http.Client{}
 	}
 	client := *base
+	if o.HeaderTimeout > 0 {
+		// ResponseHeaderTimeout bounds the wait for response headers without
+		// cutting off a long body stream (#53).
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		if base.Transport != nil {
+			if cloned, ok := base.Transport.(*http.Transport); ok {
+				tr = cloned.Clone()
+			}
+		}
+		tr.ResponseHeaderTimeout = o.HeaderTimeout
+		client.Transport = tr
+	}
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errRedirectDenied
