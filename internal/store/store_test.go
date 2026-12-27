@@ -2,10 +2,13 @@ package store
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"testing/fstest"
 )
 
 func TestDSNEscapesWindowsPaths(t *testing.T) {
@@ -49,7 +52,7 @@ func TestWALAndMigrations(t *testing.T) {
 	if err := s.DB().QueryRow("SELECT COALESCE(MAX(version),0) FROM schema_migrations").Scan(&max); err != nil {
 		t.Fatal(err)
 	}
-	entries, err := migrationsFS.ReadDir("migrations")
+	entries, err := fs.ReadDir(migrations, "migrations")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,5 +244,78 @@ func TestTruncatedExistingDBRequiresRecovery(t *testing.T) {
 	defer s2.Close()
 	if err := s2.IntegrityCheck(); err != nil {
 		t.Fatalf("rebuilt DB integrity: %v", err)
+	}
+}
+
+// TestConcurrentOpenMigratesOnce (#40): two processes opening the same
+// database at the same moment must not both run a migration. The loser waits
+// on the write lock, sees the version recorded inside its own transaction and
+// skips it instead of dying on a duplicate column/table.
+func TestConcurrentOpenMigratesOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db.sqlite")
+	seed, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed.Close()
+
+	// Simulate an older release with one pending migration: every opener has
+	// to race to apply it.
+	orig := migrations
+	t.Cleanup(func() { migrations = orig })
+	synth := fstest.MapFS{}
+	entries, err := fs.ReadDir(orig, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		data, err := fs.ReadFile(orig, "migrations/"+e.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		synth["migrations/"+e.Name()] = &fstest.MapFile{Data: data}
+	}
+	const pending = 9999
+	synth["migrations/9999_concurrent_open_test.sql"] = &fstest.MapFile{
+		Data: []byte("CREATE TABLE IF NOT EXISTS concurrent_open_marker (id INTEGER PRIMARY KEY);"),
+	}
+	migrations = synth
+
+	const openers = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, openers)
+	start := make(chan struct{})
+	for i := 0; i < openers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			s, err := Open(path)
+			if err == nil {
+				err = s.Close()
+			}
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Open failed: %v", err)
+		}
+	}
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var n int
+	if err := s.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, pending).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("pending migration recorded %d times, want 1", n)
 	}
 }

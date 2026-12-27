@@ -6,11 +6,16 @@ import (
 	"embed"
 	"encoding/hex"
 	"fmt"
+	"io/fs"
 	"sort"
 )
 
 //go:embed migrations/*.sql
-var migrationsFS embed.FS
+var embeddedMigrations embed.FS
+
+// migrations is the migration source in production. Tests replace it to
+// exercise pending-upgrade paths without editing the embedded files.
+var migrations fs.FS = embeddedMigrations
 
 // migrate applies every embedded migration above the recorded schema version,
 // each inside its own transaction. Every applied migration's sha256 is recorded
@@ -32,7 +37,7 @@ func (s *Store) migrate() error {
 		return err
 	}
 
-	entries, err := migrationsFS.ReadDir("migrations")
+	entries, err := fs.ReadDir(migrations, "migrations")
 	if err != nil {
 		return err
 	}
@@ -59,7 +64,7 @@ func (s *Store) migrate() error {
 		if _, err := fmt.Sscanf(name, "%04d_", &version); err != nil {
 			return fmt.Errorf("migration %q: bad name: %w", name, err)
 		}
-		body, err := migrationsFS.ReadFile("migrations/" + name)
+		body, err := fs.ReadFile(migrations, "migrations/"+name)
 		if err != nil {
 			return err
 		}

@@ -626,6 +626,76 @@ func TestDestroyIntentSurvivesCrash(t *testing.T) {
 	}
 }
 
+// TestDestroyDoesNotHoldWriteTxDuringRemoval (#33): removing a whole server
+// tree can take minutes, and the store has one writer connection. While the
+// instance directory is being removed, the port slot and reservation must
+// already be released and another writer transaction must commit promptly
+// instead of blocking behind the deletion.
+func TestDestroyDoesNotHoldWriteTxDuringRemoval(t *testing.T) {
+	db, root := newTestDB(t)
+	ctx := internalCtx()
+	id := "inst-remove"
+	dir := filepath.Join(root, "instances", id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedInstance(t, db, id, STOPPED, Temporary, "user", Immediate, dir)
+	seedOperation(t, db, "op-seed", "create", id, OpSucceeded, "none")
+	seedOperation(t, db, "op-destroy", "destroy", id, OpRunning, "destroy")
+	if _, err := db.Exec(`INSERT INTO ports(instance_id, slot, game, devmcp, paperws) VALUES (?,1,25567,25375,25576)`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO reservations(id, instance_id, operation_id, heap_mb, non_heap_mb, disk_estimate_bytes, slot)
+		VALUES ('res-1', ?, 'op-seed', 1024, 256, 100, 1)`, id); err != nil {
+		t.Fatal(err)
+	}
+
+	var releasedBefore, slotsBefore int
+	var concurrentErr error
+	cfg := LifecycleConfig{RemoveInstanceDir: func(path string) error {
+		// Any other writer must get through while the deletion runs.
+		done := make(chan error, 1)
+		go func() {
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				done <- err
+				return
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE operations SET updated_at = updated_at WHERE id = 'op-seed'`); err != nil {
+				_ = tx.Rollback()
+				done <- err
+				return
+			}
+			done <- tx.Commit()
+		}()
+		select {
+		case concurrentErr = <-done:
+		case <-time.After(2 * time.Second):
+			concurrentErr = errors.New("a writer was blocked while the instance directory was being removed")
+		}
+		releasedBefore = countRows(t, db, `SELECT COUNT(*) FROM reservations WHERE instance_id = ? AND released_at IS NULL`, id)
+		slotsBefore = countRows(t, db, `SELECT COUNT(*) FROM ports WHERE instance_id = ?`, id)
+		return os.RemoveAll(path)
+	}}
+	l := testLifecycle(t, db, cfg)
+	op, err := l.ResumeDestroy(ctx, id)
+	if err != nil {
+		t.Fatalf("ResumeDestroy: %v", err)
+	}
+	if op.State != OpSucceeded {
+		t.Fatalf("destroy operation = %+v, want succeeded", op)
+	}
+	if concurrentErr != nil {
+		t.Fatalf("writer during removal: %v", concurrentErr)
+	}
+	if releasedBefore != 0 || slotsBefore != 0 {
+		t.Fatalf("during removal: held reservations=%d, port slots=%d; want quota already released", releasedBefore, slotsBefore)
+	}
+	if got := instanceState(t, db, id); got != DELETED {
+		t.Fatalf("state = %s, want DELETED", got)
+	}
+}
+
 func TestRestartNeverRunsSessionCleanup(t *testing.T) {
 	db, root := newTestDB(t)
 	dir := filepath.Join(root, "instances", "inst-1")
