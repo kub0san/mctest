@@ -579,7 +579,7 @@ func TestRecordActivityResetsIdleClock(t *testing.T) {
 	}
 }
 
-func TestIdleClockIsInitializedAtCreateAndStart(t *testing.T) {
+func TestIdleClockIsInitializedAtCreateAndNotResetByStart(t *testing.T) {
 	db, _ := newTestDB(t)
 	l := testLifecycle(t, db, LifecycleConfig{})
 	seedCredential(t, db, "agent-1", "agent")
@@ -593,11 +593,13 @@ func TestIdleClockIsInitializedAtCreateAndStart(t *testing.T) {
 		t.Fatal("create left last_activity_at unset: idle timeout can never fire on a fresh instance")
 	}
 
-	// Start resets the idle clock even after a long stop.
-	seedExpiry(t, db, op.InstanceID, time.Time{}, time.Now().Add(-time.Hour))
+	// Start must not reset the idle clock: only console exec or player
+	// presence may touch it (#90), so restarting cannot postpone idle cleanup.
+	old := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	seedExpiry(t, db, op.InstanceID, time.Time{}, old)
 	startInstance(t, l, db, op.InstanceID)
-	if got := lastActivity(t, db, op.InstanceID); time.Since(got) > time.Minute {
-		t.Fatalf("start did not reset the idle clock: %v", got)
+	if got := lastActivity(t, db, op.InstanceID); !got.Equal(old) {
+		t.Fatalf("start changed the idle clock: got %v, want %v", got, old)
 	}
 }
 

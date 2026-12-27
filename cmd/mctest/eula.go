@@ -1,14 +1,14 @@
 package main
 
 import (
-	"errors"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
-	"strings"
+
+	"mctest/internal/daemon/eula"
 )
 
 // runEula shows the EULA status from the data root. Accepting is admin-only and
@@ -31,14 +31,17 @@ func runEula(args []string, stdout io.Writer) error {
 	}
 	switch sub {
 	case "show":
-		status := "not accepted"
-		b, err := os.ReadFile(filepath.Join(root, "eula-acceptance.json"))
-		switch {
-		case err == nil:
-			status = "accepted " + strings.TrimSpace(string(b))
-		case errors.Is(err, os.ErrNotExist):
-		default:
+		e := eula.New(filepath.Join(root, "eula-acceptance.json"), eula.Text)
+		st, err := e.Status()
+		if err != nil {
 			return err
+		}
+		status := "not accepted"
+		if st.Accepted && st.Acceptance != nil {
+			b, _ := json.Marshal(st.Acceptance)
+			status = "accepted " + string(b)
+		} else if st.Reason != "" {
+			status = "not accepted (" + st.Reason + ")"
 		}
 		fmt.Fprintf(stdout, "Minecraft EULA: https://aka.ms/MinecraftEULA\nstatus: %s\n", status)
 		return nil

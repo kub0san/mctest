@@ -63,6 +63,10 @@ func (e *Eula) Status() (Status, error) {
 	if acc.EulaTextSHA256 != e.textHash() {
 		return Status{Reason: "EULA_TEXT_CHANGED", Acceptance: &acc}, nil
 	}
+	// A record missing who accepted or when is not a valid acceptance (#79).
+	if acc.AcceptedBy == "" || acc.AcceptedAt.IsZero() {
+		return Status{Reason: "EULA_NOT_ACCEPTED"}, nil
+	}
 	return Status{Accepted: true, Acceptance: &acc}, nil
 }
 
@@ -87,10 +91,28 @@ func (e *Eula) Accept(cred auth.Credential) (Acceptance, error) {
 		return Acceptance{}, err
 	}
 	tmp := e.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return Acceptance{}, err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return Acceptance{}, err
+	}
+	// Fsync before the atomic rename so a power loss cannot lose the
+	// acceptance record after the caller was told it was accepted (#79).
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return Acceptance{}, err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
 		return Acceptance{}, err
 	}
 	if err := os.Rename(tmp, e.path); err != nil {
+		os.Remove(tmp)
 		return Acceptance{}, err
 	}
 	return acc, nil

@@ -423,3 +423,165 @@ func TestEnableEvidenceExactAndCountLine(t *testing.T) {
 		t.Fatal("prefix matching credited the sibling pvp-core-api for pvp-core")
 	}
 }
+
+// TestLogTailDetectsTruncateAndRegrow (#75): a file truncated in place and
+// regrown past the old offset must re-read from 0 instead of skipping the new
+// leading lines.
+func TestLogTailDetectsTruncateAndRegrow(t *testing.T) {
+	_, logPath := readinessInstance(t)
+	appendLog(t, logPath, "old line one\n")
+	mark := mustMark(t, logPath)
+	tail := newLogTail(logPath, mark)
+	appendLog(t, logPath, "second\n")
+	lines, err := tail.poll()
+	if err != nil || len(lines) != 1 || lines[0] != "second" {
+		t.Fatalf("first poll = %v, %v; want [second]", lines, err)
+	}
+	if err := os.WriteFile(logPath, []byte("brand new first line\n"+strings.Repeat("x", 120)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lines, err = tail.poll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) == 0 || lines[0] != "brand new first line" {
+		t.Fatalf("truncate+regrow lines = %v, want the new first line from offset 0", lines)
+	}
+}
+
+// TestWebSocketBridgeProbeAcceptsConnection (#76): an authenticated bridge
+// that rejects the anonymous upgrade is still listening and must pass.
+func TestWebSocketBridgeProbeAcceptsConnection(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Write([]byte("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"))
+			c.Close()
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+	inst, logPath := readinessInstance(t)
+	mark := mustMark(t, logPath)
+	appendLog(t, logPath, testDoneLine+"\n")
+	r := newTestReadiness(ReadinessConfig{
+		Stabilization: 0,
+		Bridges: []BridgeSpec{
+			{Name: "PaperWS", Category: Required, Enabled: true, Port: port, Kind: "websocket"},
+		},
+	})
+	out, err := r.Assess(context.Background(), inst, mark)
+	if err != nil || !Ready(out) {
+		t.Fatalf("auth-rejecting websocket bridge must still pass: ready=%v err=%v outcomes=%+v", Ready(out), err, out)
+	}
+	if o, ok := findOutcome(out, "bridge:PaperWS"); !ok || o.Status != StatusPass {
+		t.Fatalf("bridge outcome = %+v, want pass", o)
+	}
+}
+
+// TestListReplyBeforeQueryDoesNotCreditResponsive (#76): a list-looking line
+// already in the log before the console query was sent is not a reply.
+func TestListReplyBeforeQueryDoesNotCreditResponsive(t *testing.T) {
+	inst, logPath := readinessInstance(t)
+	appendLog(t, logPath, testDoneLine+"\n")
+	appendLog(t, logPath, "[12:00:05] [Server thread/INFO]: There are 0 of a max of 20 players online:/n")
+	mark := mustMark(t, logPath)
+	// Move the mark before the lines by creating a fresh log sequence: mark
+	// at offset 0 of a file containing the lines, with the console attached.
+	mark = LogMark{Name: logPath}
+	r := newTestReadiness(ReadinessConfig{Stabilization: 0})
+	r.Console = func(string) error { return nil }
+	out, err := r.Assess(context.Background(), inst, mark)
+	if err != nil || !Ready(out) {
+		t.Fatalf("booted server with stale list line must stay READY: ready=%v err=%v", Ready(out), err)
+	}
+	if o, ok := findOutcome(out, "responsive"); !ok || o.Status == StatusPass {
+		t.Fatalf("stale list line credited responsive: %+v", o)
+	}
+}
+
+// TestDependencyOutsideConfigAndLaterEnable (#77): a dependency not listed in
+// cfg.Plugins is satisfied by its enable line, and a later successful enable
+// clears a dependency failure.
+func TestDependencyOutsideConfigAndLaterEnable(t *testing.T) {
+	t.Run("dependency outside config", func(t *testing.T) {
+		inst, logPath := readinessInstance(t)
+		mark := mustMark(t, logPath)
+		appendLog(t, logPath, testDoneLine+"\n")
+		appendLog(t, logPath, "[12:00:01] [Server thread/INFO]: [Bravo] Enabling Bravo v1.0\n")
+		appendLog(t, logPath, "[12:00:02] [Server thread/INFO]: [Alpha] Enabling Alpha v1.0\n")
+		r := newTestReadiness(ReadinessConfig{
+			StartupTimeout: time.Second,
+			Stabilization:  20 * time.Millisecond,
+			Plugins:        []PluginSpec{{Name: "Alpha", Category: Required, Depends: []string{"Bravo"}}},
+		})
+		out, err := r.Assess(context.Background(), inst, mark)
+		if err != nil || !Ready(out) {
+			t.Fatalf("dependency outside config must be satisfiable: ready=%v err=%v outcomes=%+v", Ready(out), err, out)
+		}
+	})
+
+	t.Run("later enable clears failure", func(t *testing.T) {
+		inst, logPath := readinessInstance(t)
+		mark := mustMark(t, logPath)
+		appendLog(t, logPath, testDoneLine+"\n")
+		appendLog(t, logPath, "[12:00:01] [Server thread/INFO]: [Alpha] Enabling Alpha v1.0\n")
+		appendLog(t, logPath, "[12:00:02] [Server thread/INFO]: [Bravo] Enabling Bravo v1.0\n")
+		appendLog(t, logPath, "[12:00:03] [Server thread/INFO]: [Alpha] Enabling Alpha v1.0\n")
+		r := newTestReadiness(ReadinessConfig{
+			StartupTimeout: time.Second,
+			Stabilization:  20 * time.Millisecond,
+			Plugins: []PluginSpec{
+				{Name: "Alpha", Category: Required, Depends: []string{"Bravo"}},
+				{Name: "Bravo", Category: Required},
+			},
+		})
+		out, err := r.Assess(context.Background(), inst, mark)
+		if err != nil || !Ready(out) {
+			t.Fatalf("later enable must clear dependency failure: ready=%v err=%v outcomes=%+v", Ready(out), err, out)
+		}
+	})
+}
+
+// TestConsolePluginsQueryCreditsEnabled (#78): the console plugins response is
+// level-1 evidence even when no enable log line matches.
+func TestConsolePluginsQueryCreditsEnabled(t *testing.T) {
+	inst, logPath := readinessInstance(t)
+	mark := mustMark(t, logPath)
+	appendLog(t, logPath, testDoneLine+"\n")
+	r := newTestReadiness(ReadinessConfig{
+		Stabilization: 0,
+		Plugins:       []PluginSpec{{Name: "Essentials", Category: Required}},
+	})
+	var sent []string
+	r.Console = func(cmd string) error {
+		sent = append(sent, cmd)
+		if cmd == "plugins" {
+			appendLog(t, logPath, "[12:00:05] [Server thread/INFO]: Plugins (1): Essentials\n")
+		}
+		return nil
+	}
+	out, err := r.Assess(context.Background(), inst, mark)
+	if err != nil || !Ready(out) {
+		t.Fatalf("console plugins response must prove enable: ready=%v err=%v outcomes=%+v", Ready(out), err, out)
+	}
+	if o, ok := findOutcome(out, "plugin:essentials"); !ok || o.Status != StatusPass {
+		t.Fatalf("plugin outcome = %+v, want pass", o)
+	}
+	found := false
+	for _, c := range sent {
+		if c == "plugins" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("console commands = %v, want a plugins query", sent)
+	}
+}

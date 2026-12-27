@@ -1,11 +1,8 @@
 package instance
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +15,7 @@ import (
 	"time"
 
 	"mctest/internal/daemon/auth"
+	"mctest/internal/daemon/hub"
 )
 
 // CheckCategory classifies a readiness check: a Required failure blocks
@@ -185,38 +183,80 @@ type logTail struct {
 	path    string
 	mark    LogMark
 	pending []byte
+	// prefix is the first bytes of the file at the last poll; a change means
+	// the file was truncated in place and regrew past the old offset (#75).
+	prefix []byte
+}
+
+// logPrefixBytes is how much of the file start is kept for truncation checks.
+const logPrefixBytes = 64
+
+func readLogPrefix(f *os.File, size int64) []byte {
+	n := int64(logPrefixBytes)
+	if size < n {
+		n = size
+	}
+	if n <= 0 {
+		return nil
+	}
+	buf := make([]byte, n)
+	if _, err := f.ReadAt(buf, 0); err != nil && !errors.Is(err, io.EOF) {
+		return nil
+	}
+	return buf
 }
 
 func newLogTail(path string, mark LogMark) *logTail { return &logTail{path: path, mark: mark} }
 
 func (t *logTail) poll() ([]string, error) {
-	st, err := os.Stat(t.path)
+	// Open BEFORE stat so the identity and size belong to the handle being
+	// read: rotation between stat and open cannot make us read the new file
+	// at the old offset (#75).
+	f, err := os.Open(t.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if t.mark.info != nil && !os.SameFile(t.mark.info, st) {
-		// Rotation: latest.log is a brand-new file; old bytes are history.
-		t.mark = LogMark{Name: t.mark.Name, Offset: 0, info: st}
-		t.pending = nil
-	} else if st.Size() < t.mark.Offset {
-		// Truncated in place.
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	reset := false
+	if t.mark.info != nil {
+		switch {
+		case !os.SameFile(t.mark.info, st):
+			// Rotation: latest.log is a brand-new file; old bytes are history.
+			reset = true
+		case st.Size() < t.mark.Offset:
+			// Truncated in place.
+			reset = true
+		case len(t.prefix) > 0:
+			// Truncated and regrown past the old offset: the leading bytes
+			// changed even though the size did not shrink.
+			cur := readLogPrefix(f, st.Size())
+			if len(cur) < len(t.prefix) || !bytes.Equal(cur[:len(t.prefix)], t.prefix) {
+				reset = true
+			}
+		}
+	}
+	if reset {
 		t.mark.Offset = 0
 		t.pending = nil
+		t.prefix = nil
 	}
-	if t.mark.info == nil {
-		t.mark.info = st
+	t.mark.info = st
+	if st.Size() > 0 {
+		cur := readLogPrefix(f, st.Size())
+		if len(t.prefix) == 0 || (len(t.prefix) < logPrefixBytes && len(cur) >= len(t.prefix)) {
+			t.prefix = cur
+		}
 	}
 	if st.Size() == t.mark.Offset {
 		return nil, nil
 	}
-	f, err := os.Open(t.path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
 	if _, err := f.Seek(t.mark.Offset, io.SeekStart); err != nil {
 		return nil, err
 	}
@@ -246,14 +286,15 @@ var (
 	bracketRe = regexp.MustCompile(`\[([^\]]+)\]`)
 	enableRe  = regexp.MustCompile(`(?:Enabling|Loading|Enabled|Loaded)\s+(?:server plugin\s+)?([A-Za-z0-9_.\-]+)`)
 	// "Loaded 5 recipes/characters" is a count, not a plugin enable line.
-	loadedCountRe   = regexp.MustCompile(`Loaded \d+`)
-	disableRe       = regexp.MustCompile(`(?:Disabling|Unloading)\s+(?:plugin\s+)?([A-Za-z0-9_.\-]+)`)
-	couldNotLoadRe  = regexp.MustCompile(`Could not load plugin ['"]([^'"]+)['"]`)
-	errorEnablingRe = regexp.MustCompile(`(?:Error occurred while enabling|Failed to enable)\s+([A-Za-z0-9_.\-]+)`)
-	severityRe      = regexp.MustCompile(`\b(SEVERE|ERROR|FATAL)\b`)
-	fullDoneRe      = regexp.MustCompile(`Done \(\d+(?:\.\d+)?s\)!`)
-	listResponseRe  = regexp.MustCompile(`There are (\d+) of a max of (\d+) players online:?\s*(.*)`)
-	versionSuffixRe = regexp.MustCompile(`(?i)^(.*?)[-_ ]v?\d+(?:[._-].*)?$`)
+	loadedCountRe     = regexp.MustCompile(`Loaded \d+`)
+	disableRe         = regexp.MustCompile(`(?:Disabling|Unloading)\s+(?:plugin\s+)?([A-Za-z0-9_.\-]+)`)
+	couldNotLoadRe    = regexp.MustCompile(`Could not load plugin ['"]([^'"]+)['"]`)
+	errorEnablingRe   = regexp.MustCompile(`(?:Error occurred while enabling|Failed to enable)\s+([A-Za-z0-9_.\-]+)`)
+	severityRe        = regexp.MustCompile(`\b(SEVERE|ERROR|FATAL)\b`)
+	fullDoneRe        = regexp.MustCompile(`(?:^|\]:\s*)Done \(\d+(?:\.\d+)?s\)!`)
+	listResponseRe    = regexp.MustCompile(`(?:^|\]:\s*)There are (\d+) of a max of (\d+) players online:?\s*(.*)`)
+	pluginsResponseRe = regexp.MustCompile(`(?i)(?:^|\]:\s*)(?:Server )?Plugins \(\d+\):\s*(.*)$`)
+	versionSuffixRe   = regexp.MustCompile(`(?i)^(.*?)[-_ ]v?\d+(?:[._-].*)?$`)
 )
 
 // NormalizePluginName folds [Essentials], Essentials and essentials-2.19 to
@@ -327,8 +368,10 @@ func (r *Readiness) Assess(ctx context.Context, inst Instance, spawn LogMark) ([
 
 		now := r.now()
 		if run.booted && !run.listSent && r.Console != nil {
-			// Liveness beyond Done (: the console must answer a list query.
+			// Liveness beyond Done (: the console must answer a list query,
+			// and the plugins query gives the enabled list evidence (#78).
 			_ = r.Console("list")
+			_ = r.Console("plugins")
 			run.listSent = true
 			run.listSentAt = now
 		}
@@ -382,8 +425,21 @@ func (r *Readiness) ingest(run *readinessState, line string) {
 			run.ambiguous = line // bare "Done (" is not proof: never guess READY
 		}
 	}
-	if listResponseRe.MatchString(line) {
+	// A list reply only proves the console answered if the query had been
+	// sent before the line arrived (#76); anchored to the server's reply.
+	if run.listSent && listResponseRe.MatchString(line) {
 		run.responsive = true
+	}
+	if m := pluginsResponseRe.FindStringSubmatch(line); m != nil {
+		// Console plugins response (level 1 evidence, #78): mark every listed
+		// plugin enabled, keeping log regexes as fallback for plugins whose
+		// enable line is not recognized.
+		for _, name := range strings.Split(m[1], ",") {
+			name = strings.TrimSpace(name)
+			if name != "" {
+				r.enable(run, name)
+			}
+		}
 	}
 
 	// Bracket names are the log framework's plugin tag ([Essentials] ...).
@@ -427,14 +483,21 @@ func (r *Readiness) ingest(run *readinessState, line string) {
 
 func (r *Readiness) enable(run *readinessState, raw string) {
 	sp, ok := r.specFor(raw)
+	n := NormalizePluginName(raw)
+	if ok {
+		n = NormalizePluginName(sp.Name)
+	}
+	if _, seen := run.enabled[n]; seen && run.failed[n] == "" {
+		return
+	}
+	// Record the enable even for a plugin outside cfg.Plugins so a configured
+	// plugin's dependency on it can be satisfied (#77), and re-evaluate when a
+	// later enable arrives after a dependency failure instead of deduping it.
+	run.enabled[n] = r.now()
+	delete(run.failed, n)
 	if !ok {
 		return
 	}
-	n := NormalizePluginName(sp.Name)
-	if _, seen := run.enabled[n]; seen {
-		return
-	}
-	run.enabled[n] = r.now()
 	for _, dep := range sp.Depends {
 		dn := NormalizePluginName(dep)
 		if dsp, ok := r.specFor(dep); ok {
@@ -481,7 +544,8 @@ func (r *Readiness) evaluate(run *readinessState, exited bool, code int, codeKno
 	if !run.booted {
 		resp.Status, resp.Detail = StatusFail, "server has not booted"
 	} else if r.Console == nil {
-		resp.Detail = "console not attached: no list query possible"
+		resp.Category = Optional
+		resp.Status, resp.Detail = StatusWarn, "console not attached: responsiveness unproven"
 	} else if !run.responsive {
 		// The list round-trip proves the console channel, not that the server is
 		// healthy: a server whose log reached Done ( is booted and alive even if
@@ -579,32 +643,16 @@ func (r *Readiness) probeHTTP(port int) error {
 	return nil
 }
 
-// probeWebSocket requires a real 101 handshake: a plain TCP accept or an HTTP
-// 404 is not a WebSocket bridge.
+// probeWebSocket checks that the bridge port accepts a connection. Design 15
+// requires only port-accepts-connection: an authenticated bridge that rejects
+// an anonymous handshake is still listening (#76).
 func (r *Readiness) probeWebSocket(port int) error {
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	conn, err := net.DialTimeout("tcp", addr, r.cfg.ProbeTimeout)
 	if err != nil {
 		return fmt.Errorf("websocket dial %s: %w", addr, err)
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(r.cfg.ProbeTimeout))
-	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return err
-	}
-	key := base64.StdEncoding.EncodeToString(nonce[:])
-	if _, err := fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
-		"Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", addr, key); err != nil {
-		return err
-	}
-	status, err := bufio.NewReader(conn).ReadString('\n')
-	if err != nil {
-		return fmt.Errorf("no websocket handshake response within %s: %w", r.cfg.ProbeTimeout, err)
-	}
-	if !strings.Contains(status, "101") {
-		return fmt.Errorf("websocket handshake refused: %s", strings.TrimSpace(status))
-	}
+	_ = conn.Close()
 	return nil
 }
 
@@ -617,17 +665,27 @@ func (r *Readiness) craftwireOutcome() Outcome {
 		o.Status, o.Detail = StatusWarn, "craftwire hub disabled"
 		return o
 	}
-	// shortcut: hub route names are VERIFY-IN-P4; any reachable hub that lists
-	// the instance name passes, and an unknown route stays a warning.
-	client := &http.Client{Timeout: r.cfg.ProbeTimeout}
-	resp, err := client.Get(strings.TrimRight(cw.HubURL, "/") + "/instances")
-	if err != nil {
-		o.Status, o.Detail = StatusWarn, "hub unreachable: "+err.Error()
+	if cw.InstanceName == "" {
+		o.Status, o.Detail = StatusWarn, "craftwire instance name is empty"
 		return o
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if cw.InstanceName != "" && !strings.Contains(string(body), cw.InstanceName) {
+	// Reuse the exact MCP list_instances handshake instead of a substring
+	// match: "1-ab" must not be satisfied by "1-abc" (#77).
+	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.ProbeTimeout)
+	defer cancel()
+	names, err := hub.ListInstances(ctx, cw.HubURL, "")
+	if err != nil {
+		o.Status, o.Detail = StatusWarn, "hub handshake failed: "+err.Error()
+		return o
+	}
+	listed := false
+	for _, n := range names {
+		if n == cw.InstanceName {
+			listed = true
+			break
+		}
+	}
+	if !listed {
 		o.Status, o.Detail = StatusWarn, "instance "+cw.InstanceName+" not listed by the hub"
 		return o
 	}

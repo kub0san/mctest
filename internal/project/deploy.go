@@ -30,44 +30,61 @@ func (p *Projects) Deploy(ctx context.Context, instanceID, jarPath string) error
 		return err
 	}
 
-	jar, err := p.resolveDeployJar(ctx, jarPath)
+	jar, wantSHA, err := p.resolveDeployJar(ctx, jarPath)
 	if err != nil {
 		return err
+	}
+	if afterResolveDeployJar != nil {
+		afterResolveDeployJar()
 	}
 
 	major, err := p.instanceRuntimeMajor(inst)
 	if err != nil {
 		return err
 	}
-	maxMajor, err := provision.EffectiveMaxClassMajor(jar, major)
-	if err != nil {
-		return auth.Coded("BYTECODE_INCOMPATIBLE", "scan %s: %v", jar, err)
-	}
-	if !provision.Compatible(maxMajor, major) {
-		return auth.Coded("BYTECODE_INCOMPATIBLE",
-			"jar %s needs class major %d, Java %d supports at most %d", jar, maxMajor, major, major+44)
-	}
 
 	pluginsDir := filepath.Join(inst.WorkingDir(p.DataRoot), "plugins")
 	if err := os.MkdirAll(pluginsDir, 0o755); err != nil {
 		return err
 	}
+	// Copy once into a temp file and verify + scan THOSE bytes (#66): hashing,
+	// scanning and installing three separate opens of jarPath let a writer swap
+	// the file after verification and bypass both provenance and the floor.
+	tmp := filepath.Join(pluginsDir, ".deploy-"+newID()+".tmp")
+	if err := copyFileSync(jar, tmp); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	gotSHA, err := fileSHA256(tmp)
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if gotSHA != wantSHA {
+		os.Remove(tmp)
+		return auth.Coded("FORBIDDEN_PATH", "jar %s changed during deploy (sha256 %s, expected %s)", jarPath, gotSHA, wantSHA)
+	}
+	maxMajor, err := provision.EffectiveMaxClassMajor(tmp, major)
+	if err != nil {
+		os.Remove(tmp)
+		return auth.Coded("BYTECODE_INCOMPATIBLE", "scan %s: %v", jar, err)
+	}
+	if !provision.Compatible(maxMajor, major) {
+		os.Remove(tmp)
+		return auth.Coded("BYTECODE_INCOMPATIBLE",
+			"jar %s needs class major %d, Java %d supports at most %d", jar, maxMajor, major, major+44)
+	}
+
 	// The plugin name comes from the jar's plugin.yml/paper-plugin.yml, never
 	// the file name (custom jars are cached as <sha256>.jar). The target is
 	// <plugin>.jar so deploys replace the existing plugin instead of adding a
-	// content-addressed copy.
-	pluginName := jarPluginName(jar)
+	// content-addressed copy. Read it from the verified temp copy.
+	pluginName := jarPluginName(tmp)
 	if pluginName == "" {
 		pluginName = strings.TrimSuffix(filepath.Base(jar), filepath.Ext(jar))
 	}
 	target := pluginTarget(pluginsDir, pluginName+".jar")
 	bak := target + ".bak"
-	tmp := target + ".tmp-" + newID()
-
-	if err := copyFileSync(jar, tmp); err != nil {
-		os.Remove(tmp)
-		return err
-	}
 
 	bakRefID := instanceID + "/" + filepath.Base(target)
 	hadPrev := false
@@ -113,36 +130,47 @@ func (p *Projects) Deploy(ctx context.Context, instanceID, jarPath string) error
 	return p.releaseRef("plugin_bak", bakRefID)
 }
 
+// afterResolveDeployJar is a test seam to swap the source jar between
+// provenance resolution and the single verified copy (#66). Nil in production.
+var afterResolveDeployJar func()
+
 // resolveDeployJar accepts only a jar whose sha256 is a recorded build output,
-// or one the approved custom-JAR route copies into the cache.
-func (p *Projects) resolveDeployJar(ctx context.Context, jarPath string) (string, error) {
+// or one the approved custom-JAR route copies into the cache. It returns the
+// path to copy and the verified sha256 the copied bytes must still match (#66).
+// Agents without allow_build may only deploy recorded build artifacts, not an
+// arbitrary jar under an approved root (#63).
+func (p *Projects) resolveDeployJar(ctx context.Context, jarPath string) (string, string, error) {
 	canon, err := fsutil.CanonicalPath(jarPath)
 	if err != nil {
-		return "", auth.Coded("FORBIDDEN_PATH", "%v", err)
+		return "", "", auth.Coded("FORBIDDEN_PATH", "%v", err)
 	}
 	if fi, err := os.Stat(canon); err != nil || fi.IsDir() {
-		return "", auth.Coded("FORBIDDEN_PATH", "%s is not a readable file", jarPath)
+		return "", "", auth.Coded("FORBIDDEN_PATH", "%s is not a readable file", jarPath)
 	}
 	sum, err := fileSHA256(canon)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	ok, err := p.artifactRecorded(ctx, sum)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if ok {
-		return canon, nil
+		return canon, sum, nil
+	}
+	if principal, has := auth.PrincipalFrom(ctx); has && !principal.Internal && principal.Class == "agent" && !principal.AllowBuild {
+		return "", "", auth.Coded("FORBIDDEN_SCOPE",
+			"agent %s cannot deploy a custom jar while allow_build is false; only recorded build artifacts may be deployed", principal.CredentialID)
 	}
 	if p.CacheDir != "" && len(p.ApprovedRoots) > 0 {
 		resolved, rerr := provision.ResolveCustomJar(canon, p.ApprovedRoots, p.CacheDir)
 		if rerr != nil {
-			return "", auth.Coded("FORBIDDEN_PATH",
+			return "", "", auth.Coded("FORBIDDEN_PATH",
 				"jar %s is not a recorded build output and the custom-JAR route rejected it: %v", canon, rerr)
 		}
-		return resolved, nil
+		return resolved, sum, nil
 	}
-	return "", auth.Coded("FORBIDDEN_PATH", "jar %s (sha256 %s) was not produced by a registered build", canon, sum)
+	return "", "", auth.Coded("FORBIDDEN_PATH", "jar %s (sha256 %s) was not produced by a registered build", canon, sum)
 }
 
 // jarPluginName reads the plugin's declared name from plugin.yml or

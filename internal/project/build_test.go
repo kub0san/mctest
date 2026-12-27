@@ -673,3 +673,81 @@ func TestBuildKillFailureIsReported(t *testing.T) {
 		t.Fatal("Build hung after KillJob failed")
 	}
 }
+
+// TestDefaultCommandDisablesGradleDaemon (#65): the build must not reuse an
+// external Gradle daemon that would outlive the Job Object kill on timeout.
+func TestDefaultCommandDisablesGradleDaemon(t *testing.T) {
+	dir := t.TempDir()
+	_, args := defaultCommand(Entry{Dir: dir, Task: "clean build"})
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--no-daemon") {
+		t.Fatalf("default command args = %q, want --no-daemon", joined)
+	}
+	if !strings.Contains(joined, "clean build") {
+		t.Fatalf("default command args = %q, want the entry task", joined)
+	}
+}
+
+// TestJarGlobContainedAndStructured (#71): parent escapes are refused before
+// hashing outside files, and malformed patterns return a coded error.
+func TestJarGlobContainedAndStructured(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "proj")
+	if err := os.MkdirAll(filepath.Join(root, "build", "libs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "secret.jar"), []byte("outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := snapshotJars(root, "../outside/*.jar"); auth.CodeOf(err) != "FORBIDDEN_PATH" {
+		t.Fatalf("escaping glob: code = %q, err = %v", auth.CodeOf(err), err)
+	}
+	if _, err := snapshotJars(root, "["); auth.CodeOf(err) != "INVALID_REQUEST" {
+		t.Fatalf("malformed glob: code = %q, err = %v", auth.CodeOf(err), err)
+	}
+	if _, err := snapshotJars(root, filepath.Join(outside, "*.jar")); auth.CodeOf(err) != "FORBIDDEN_PATH" {
+		t.Fatalf("absolute glob: code = %q, err = %v", auth.CodeOf(err), err)
+	}
+}
+
+// TestBuildRedactsFileSourcedAndBoundarySecrets (#72): secrets from
+// gradle.properties/local.properties are redacted, and a token straddling the
+// 1 MiB log cap is redacted before truncation.
+func TestBuildRedactsFileSourcedAndBoundarySecrets(t *testing.T) {
+	dir := projectDir(t, "pvp-core")
+	p := newProjects(t, dir)
+	secret := "file-sourced-secret-value"
+	if err := os.WriteFile(filepath.Join(dir, "local.properties"), []byte("signing.password="+secret+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+	jar := filepath.Join(dir, "build", "libs", "a.jar")
+	p.Launch = func(winproc.LaunchOpts) (BuildProcess, error) {
+		proc := newFakeProc()
+		go func() {
+			io.WriteString(proc.stdoutW, strings.Repeat("x", maxBuildLogBytes-10))
+			io.WriteString(proc.stdoutW, token+"\nlocal="+secret+"\n")
+			os.WriteFile(jar, []byte("jar"), 0o644)
+			proc.finish(0)
+		}()
+		return proc, nil
+	}
+	art, err := p.Build(adminCtx(), "pvp-core")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(art.Log) > maxBuildLogBytes {
+		t.Fatalf("log is %d bytes, cap is %d", len(art.Log), maxBuildLogBytes)
+	}
+	if strings.Contains(art.Log, token) || strings.Contains(art.Log, secret) {
+		t.Fatal("secret leaked into the operation log")
+	}
+	if !strings.Contains(art.Log, "[REDACTED]") {
+		t.Fatal("no redaction marker in the log")
+	}
+}

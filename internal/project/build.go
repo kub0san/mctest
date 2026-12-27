@@ -241,7 +241,9 @@ func (p *Projects) runBuild(ctx context.Context, entry Entry) (string, error) {
 	}
 
 	var ring logRing
-	ring.max = maxBuildLogBytes
+	// Keep a small overlap beyond the recorded cap so a secret split by the
+	// 1 MiB boundary is still whole when redaction runs (#72).
+	ring.max = maxBuildLogBytes + redactOverlap
 	var wg sync.WaitGroup
 	copyStream := func(r io.ReadCloser) {
 		defer wg.Done()
@@ -310,7 +312,7 @@ func (p *Projects) runBuild(ctx context.Context, entry Entry) (string, error) {
 	case <-drained:
 	case <-time.After(killWaitTimeout):
 	}
-	logText := redactLog(ring.String())
+	logText := trimLog(redactLog(ring.String(), entry.Dir), maxBuildLogBytes)
 
 	if killed {
 		if killErr != nil {
@@ -341,7 +343,10 @@ func defaultCommand(e Entry) (string, []string) {
 		comspec = "cmd.exe"
 	}
 	gradlew := filepath.Join(e.Dir, "gradlew.bat")
-	return comspec, append([]string{"/c", gradlew}, strings.Fields(e.Task)...)
+	// --no-daemon keeps Gradle inside this build's Job Object: a reused
+	// external daemon would survive the timeout kill and a per-build daemon
+	// would be killed when the job closes anyway (#65).
+	return comspec, append(append([]string{"/c", gradlew}, strings.Fields(e.Task)...), "--no-daemon")
 }
 
 // jarCandidate is one jar's identity at a point in time.
@@ -352,23 +357,44 @@ type jarCandidate struct {
 	SHA256  string
 }
 
-// snapshotJars hashes every regular file matching glob under root.
+// snapshotJars hashes every regular file matching glob under root. The glob
+// is resolved inside the project only: absolute patterns, parent escapes and
+// malformed patterns are refused with structured errors instead of hashing
+// outside files or leaking their paths (#71).
 func snapshotJars(root, glob string) (map[string]jarCandidate, error) {
-	matches, err := filepath.Glob(filepath.Join(root, glob))
+	if strings.TrimSpace(glob) == "" {
+		return nil, auth.Coded("INVALID_REQUEST", "jar_glob is empty")
+	}
+	if filepath.IsAbs(glob) {
+		return nil, auth.Coded("FORBIDDEN_PATH", "jar_glob %q must be relative to the project root", glob)
+	}
+	canonRoot, err := fsutil.CanonicalPath(root)
 	if err != nil {
-		return nil, err
+		return nil, auth.Coded("FORBIDDEN_PATH", "resolve project root %s: %v", root, err)
+	}
+	matches, err := filepath.Glob(filepath.Join(canonRoot, glob))
+	if err != nil {
+		return nil, auth.Coded("INVALID_REQUEST", "invalid jar_glob %q: %v", glob, err)
 	}
 	out := make(map[string]jarCandidate, len(matches))
 	for _, m := range matches {
-		fi, err := os.Stat(m)
+		canon, err := fsutil.CanonicalPath(m)
+		if err != nil {
+			return nil, auth.Coded("FORBIDDEN_PATH", "resolve build output %s: %v", m, err)
+		}
+		if err := fsutil.CheckContained(canonRoot, canon); err != nil {
+			return nil, auth.Coded("FORBIDDEN_PATH", "jar_glob %q matches %s outside the project root", glob, m)
+		}
+		fi, err := os.Stat(canon)
 		if err != nil || fi.IsDir() {
 			continue
 		}
-		sum, err := fileSHA256(m)
+		sum, err := fileSHA256(canon)
 		if err != nil {
 			return nil, err
 		}
-		out[filepath.Clean(m)] = jarCandidate{Path: filepath.Clean(m), Size: fi.Size(), ModTime: fi.ModTime(), SHA256: sum}
+		clean := filepath.Clean(canon)
+		out[clean] = jarCandidate{Path: clean, Size: fi.Size(), ModTime: fi.ModTime(), SHA256: sum}
 	}
 	return out, nil
 }
@@ -451,17 +477,70 @@ var (
 	secretEnvKeyRe = regexp.MustCompile(`(?i)(TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|CREDENTIAL|AUTH)`)
 )
 
-// redactLog removes token-like values and secret-looking environment values.
-func redactLog(s string) string {
+// redactOverlap is the extra ring bytes kept past maxBuildLogBytes so a
+// secret split by the recorded-log truncation is redacted before the trim (#72).
+const redactOverlap = 4096
+
+// redactLog removes token-like values and secret-looking values from the
+// daemon environment and from the project's gradle.properties /
+// local.properties files. Redaction runs on the whole retained buffer before
+// it is trimmed to maxBuildLogBytes (#72).
+func redactLog(s, projectDir string) string {
 	s = tokenLikeRe.ReplaceAllString(s, "[REDACTED]")
-	for _, kv := range os.Environ() {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok || len(v) < 6 || !secretEnvKeyRe.MatchString(k) {
-			continue
-		}
+	for _, v := range secretValues(projectDir) {
 		s = strings.ReplaceAll(s, v, "[REDACTED]")
 	}
 	return s
+}
+
+// secretValues collects secret-looking values from the process environment
+// and the project's property files.
+func secretValues(projectDir string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(k, v string) {
+		v = strings.TrimSpace(v)
+		if len(v) < 6 || !secretEnvKeyRe.MatchString(k) || seen[v] {
+			return
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			add(k, v)
+		}
+	}
+	if projectDir != "" {
+		for _, name := range []string{"gradle.properties", "local.properties"} {
+			b, err := os.ReadFile(filepath.Join(projectDir, name))
+			if err != nil {
+				continue
+			}
+			for _, line := range strings.Split(string(b), "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "!") {
+					continue
+				}
+				cut := strings.IndexAny(line, "=:")
+				if cut <= 0 {
+					continue
+				}
+				key := strings.TrimSpace(line[:cut])
+				val := strings.Trim(strings.TrimSpace(line[cut+1:]), "\"'")
+				add(key, val)
+			}
+		}
+	}
+	return out
+}
+
+// trimLog keeps the last max bytes of an already-redacted log.
+func trimLog(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[len(s)-max:]
 }
 
 func tail(s string, n int) string {

@@ -249,6 +249,9 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 			Client:         httpClient,
 		})
 	})
+	if err := catalog.ValidateSeed(ctx); err != nil {
+		return err
+	}
 	opsIdentities := cfg.OpsIdentities
 	if opsIdentities == nil {
 		// Pre-existing configs only had allowed_player_identities; keep the
@@ -276,10 +279,10 @@ func daemonServe(ctx context.Context, dataRoot string, stdout io.Writer) error {
 		Whitelist:        cfg.WhitelistEnabled,
 		WhitelistPlayers: whitelistIdentities,
 		Eula:             eu.Status,
-		StartProcess:    startProcess,
-		JarCacheDir:     jarCacheDir,
-		ApprovedRoots:   cfg.ApprovedRoots,
-		CraftwireHubURL: craftwireHubURL,
+		StartProcess:     startProcess,
+		JarCacheDir:      jarCacheDir,
+		ApprovedRoots:    cfg.ApprovedRoots,
+		CraftwireHubURL:  craftwireHubURL,
 		Readiness: instance.ReadinessConfig{
 			StartupTimeout: time.Duration(cfg.StartupTimeoutSeconds) * time.Second,
 			Stabilization:  time.Duration(cfg.StabilizationSeconds) * time.Second,
@@ -836,6 +839,11 @@ func recoverBaselineDirs(ctx context.Context, b *baseline.Baselines) error {
 		return err
 	}
 	if err := b.DiscardStaging(); err != nil {
+		return err
+	}
+	// A kill between a capture's rename and its row transaction leaves an
+	// unregistered final baseline dir; sweep it before serving (#54).
+	if err := b.RecoverOrphanDirs(); err != nil {
 		return err
 	}
 	return b.ReconcileDeleting(ctx)

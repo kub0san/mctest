@@ -409,7 +409,6 @@ func (h *Hub) waitForCompatibleHub(ctx context.Context) (Status, error) {
 	}
 }
 
-
 // claimLocked decides whether pi is the hub this Hub spawned in the current
 // Ensure, and records it as owned when it is. The identity is captured only
 // once the port answers: before binding there is nothing to resolve.
@@ -511,6 +510,18 @@ func mcpHandshake(ctx context.Context, endpoint, token string) (Health, error) {
 	}
 	h.Instances = parseInstanceNames(text.String())
 	return h, nil
+}
+
+// ListInstances runs the exact MCP initialize + tools/call list_instances
+// handshake against endpoint and returns the reported instance names. It is
+// shared with readiness so the probe uses the same handshake as the hub
+// health check instead of a substring match (#77).
+func ListInstances(ctx context.Context, endpoint, token string) ([]string, error) {
+	h, err := mcpHandshake(ctx, endpoint, token)
+	if err != nil {
+		return nil, err
+	}
+	return h.Instances, nil
 }
 
 // RPCPost sends one MCP JSON-RPC message over HTTP and returns the result of

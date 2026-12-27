@@ -96,6 +96,10 @@ func TestStartupRecoversBaselineDirs(t *testing.T) {
 	write(filepath.Join(failed, "half"), "junk")
 	staging := filepath.Join(b.Root, ".staging", "capture-stale")
 	write(filepath.Join(staging, "partial"), "junk")
+	// A kill between a capture's rename and its row transaction leaves an
+	// unregistered final baseline dir (#54).
+	orphan := filepath.Join(b.Root, "unregistered-orphan")
+	write(filepath.Join(orphan, "junk"), "junk")
 
 	if err := recoverBaselineDirs(context.Background(), b); err != nil {
 		t.Fatal(err)
@@ -104,7 +108,7 @@ func TestStartupRecoversBaselineDirs(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(target, "level.dat")); err != nil || string(data) != "old data" {
 		t.Errorf("target not recovered from the aside dir: %q, %v", data, err)
 	}
-	for _, path := range []string{aside, failed, staging} {
+	for _, path := range []string{aside, failed, staging, orphan} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Errorf("%s was not cleaned up", path)
 		}
