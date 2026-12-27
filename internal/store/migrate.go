@@ -5,9 +5,13 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"sort"
+
+	sqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 //go:embed migrations/*.sql
@@ -22,14 +26,7 @@ var migrations fs.FS = embeddedMigrations
 // and re-checked on open: an edited migration that already ran is refused
 // instead of being silently ignored.
 func (s *Store) migrate() error {
-	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
-		version INTEGER PRIMARY KEY,
-		applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-		checksum TEXT
-	)`); err != nil {
-		return err
-	}
-	if err := s.ensureChecksumColumn(); err != nil {
+	if err := s.bootstrapSchemaMigrations(); err != nil {
 		return err
 	}
 	var current int
@@ -147,18 +144,57 @@ func (s *Store) applyMigration(version int, sum, body string) error {
 	return nil
 }
 
-// ensureChecksumColumn upgrades schema_migrations tables created before the
-// checksum column existed. No migration file is touched: this is metadata.
-func (s *Store) ensureChecksumColumn() error {
-	var has int
-	if err := s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('schema_migrations') WHERE name = 'checksum'").Scan(&has); err != nil {
+// bootstrapSchemaMigrations creates schema_migrations and adds the checksum
+// column inside one BEGIN IMMEDIATE transaction (#40). Running the bootstrap
+// DDL outside a write transaction let concurrent openers race the schema
+// itself.
+func (s *Store) bootstrapSchemaMigrations() error {
+	conn, err := s.db.Conn(context.Background())
+	if err != nil {
 		return err
 	}
-	if has > 0 {
-		return nil
+	defer conn.Close()
+	ctx := context.Background()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
 	}
-	_, err := s.db.Exec("ALTER TABLE schema_migrations ADD COLUMN checksum TEXT")
-	return err
+	rollback := func() { _, _ = conn.ExecContext(ctx, "ROLLBACK") }
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version INTEGER PRIMARY KEY,
+		applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+		checksum TEXT
+	)`); err != nil {
+		rollback()
+		return err
+	}
+	var has int
+	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info('schema_migrations') WHERE name = 'checksum'").Scan(&has); err != nil {
+		rollback()
+		return err
+	}
+	if has == 0 {
+		if _, err := conn.ExecContext(ctx, "ALTER TABLE schema_migrations ADD COLUMN checksum TEXT"); err != nil {
+			rollback()
+			return err
+		}
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		rollback()
+		return err
+	}
+	return nil
+}
+
+// isRetryableSQLiteError reports transient SQLite concurrency failures
+// (SQLITE_BUSY / SQLITE_READONLY) that resolve when the competing opener
+// finishes creating or recovering the WAL files.
+func isRetryableSQLiteError(err error) bool {
+	var se *sqlite.Error
+	if !errors.As(err, &se) {
+		return false
+	}
+	code := se.Code() & 0xff
+	return code == sqlite3.SQLITE_BUSY || code == sqlite3.SQLITE_READONLY
 }
 
 func migrationChecksum(body []byte) string {
