@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"mctest/internal/daemon/auth"
 	"mctest/internal/fsutil"
@@ -48,10 +50,21 @@ func (m *Migrator) DeleteOld(ctx context.Context, confirm bool) error {
 	if err := m.checkDeleteTarget(r); err != nil {
 		return err
 	}
+	// Refuse a target SafeDeleteTree can only reject before recording that
+	// deletion may have begun, so a refused delete cannot make rollback
+	// permanently unavailable (#47).
+	if err := m.checkDeleteContainment(r.OldRoot); err != nil {
+		return err
+	}
 	if err := s.setDeleteStarted(ctx, r); err != nil {
 		return err
 	}
 	if err := m.deleteOldFolder(ctx, s, r); err != nil {
+		if deleteRefusedBeforeTouching(err) {
+			if cerr := s.clearDeleteStarted(ctx, r); cerr != nil {
+				return errors.Join(err, cerr)
+			}
+		}
 		return err
 	}
 	// The irreversible boundary is durable before the saga is marked done.
@@ -96,6 +109,13 @@ func (d oldFolderDeleter) DeleteOld(ctx context.Context, root string) error {
 	return d.m.deleteOldFolder(ctx, s, r)
 }
 
+// CheckDeleteContainment exposes the containment preflight to the saga so it
+// can refuse a target that can never be deleted before it writes the
+// irreversible delete_started_at marker (#47).
+func (d oldFolderDeleter) CheckDeleteContainment(root string) error {
+	return d.m.checkDeleteContainment(root)
+}
+
 // latestSaga loads the newest saga row (any state).
 func (m *Migrator) latestSaga(ctx context.Context) (*Saga, *sagaRow, error) {
 	if m.cfg.DB == nil {
@@ -136,6 +156,52 @@ func (m *Migrator) checkDeleteTarget(r *sagaRow) error {
 		return auth.Coded("INVALID_STATE", "migration: old server folder %s cannot be deleted: %v", r.OldRoot, err)
 	}
 	return nil
+}
+
+// checkDeleteContainment runs the same path-containment rule SafeDeleteTree
+// enforces before the irreversible delete_started_at marker is written (#47).
+// A target that can only be refused (outside the trusted parent, a junction
+// resolving elsewhere, another volume) must fail BEFORE the saga records that
+// deletion may have begun: otherwise a permanently refused deletion would
+// also permanently refuse rollback. SafeDeleteTree still re-validates every
+// entry when it runs.
+func (m *Migrator) checkDeleteContainment(root string) error {
+	cr, err := fsutil.CanonicalPath(m.cfg.OldServerParent)
+	if err != nil {
+		return fmt.Errorf("PATH_ESCAPE: cannot resolve root %q: %w", m.cfg.OldServerParent, err)
+	}
+	ct, err := fsutil.CanonicalPath(root)
+	if err != nil {
+		return fmt.Errorf("PATH_ESCAPE: cannot resolve target %q: %w", root, err)
+	}
+	return fsutil.CheckContained(cr, ct)
+}
+
+// clearDeleteStarted undoes the durable marker when a deletion was refused
+// before any entry was removed, so the saga is not left permanently
+// irreversible after a delete that could never have started (#47).
+func (s *Saga) clearDeleteStarted(ctx context.Context, r *sagaRow) error {
+	if _, err := s.cfg.DB.ExecContext(ctx, `UPDATE migration_saga SET delete_started_at = NULL, updated_at = ? WHERE id = ?`,
+		sagaTS(), r.ID); err != nil {
+		return err
+	}
+	r.DeleteStartedAt = ""
+	return nil
+}
+
+// deleteRefusedBeforeTouching reports whether a SafeDeleteTree error happened
+// before anything was deleted: a containment refusal (PATH_ESCAPE) or a
+// partial delete that removed zero entries. Such a deletion never began, so
+// the irreversible marker must not stand.
+func deleteRefusedBeforeTouching(err error) bool {
+	if err == nil {
+		return false
+	}
+	if strings.HasPrefix(err.Error(), "PATH_ESCAPE") {
+		return true
+	}
+	var pe *fsutil.PartialDeleteError
+	return errors.As(err, &pe) && len(pe.Deleted) == 0
 }
 
 // deleteOldFolder is the one irreversible deletion: report the launcher family,

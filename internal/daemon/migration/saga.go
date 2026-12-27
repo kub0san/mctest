@@ -819,12 +819,27 @@ func (s *Saga) deleteOld(ctx context.Context, r *sagaRow) error {
 	if s.cfg.Deleter == nil {
 		return errors.New("migration: no old-folder deleter is configured")
 	}
+	// Refuse a target the deleter can only reject (outside the trusted parent,
+	// a junction resolving elsewhere, another volume) before the irreversible
+	// marker is written (#47).
+	if c, ok := s.cfg.Deleter.(interface{ CheckDeleteContainment(string) error }); ok {
+		if err := c.CheckDeleteContainment(r.OldRoot); err != nil {
+			return err
+		}
+	}
 	// Mark the attempt durably before touching the folder: once deletion may
 	// have begun there is nothing to roll back to.
 	if err := s.setDeleteStarted(ctx, r); err != nil {
 		return err
 	}
 	if err := s.cfg.Deleter.DeleteOld(ctx, r.OldRoot); err != nil {
+		// A refusal before any entry was removed must not leave the saga
+		// permanently irreversible (#47).
+		if deleteRefusedBeforeTouching(err) {
+			if cerr := s.clearDeleteStarted(ctx, r); cerr != nil {
+				return errors.Join(err, cerr)
+			}
+		}
 		return err
 	}
 	// The irreversible boundary is durable before anything can be reversed.

@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"mctest/internal/daemon/auth"
+	"mctest/internal/fsutil"
 )
 
 // deleteEnv is a temp mirror of the trusted parent C:\Tools: the target folder
@@ -333,4 +335,108 @@ func TestDeleteReportsRetiredLaunchers(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestDeleteEscapingTargetDoesNotSetDeleteStarted (#47): a containment refusal
+// happens before the irreversible marker is written, so rollback stays
+// available.
+func TestDeleteEscapingTargetDoesNotSetDeleteStarted(t *testing.T) {
+	e := newDeleteEnv(t)
+	e.seedSaga(t, StepChatBridge, verifiedBridge(), true)
+	m := New(Config{DB: e.db, OldServerDir: e.target, OldServerParent: e.sibling})
+	err := m.DeleteOld(context.Background(), true)
+	if err == nil || !strings.Contains(err.Error(), "PATH_ESCAPE") {
+		t.Fatalf("err = %v, want PATH_ESCAPE", err)
+	}
+	if e.started(t) != "" || e.committed(t) != "" {
+		t.Fatalf("a refused delete left the irreversible marker: started=%q committed=%q", e.started(t), e.committed(t))
+	}
+	if !e.exists(t, e.target) {
+		t.Fatal("target was deleted outside the trusted parent")
+	}
+}
+
+// TestSagaDeleteEscapingTargetDoesNotSetDeleteStarted (#47): the saga-driven
+// S10 runs the same containment preflight before setDeleteStarted.
+func TestSagaDeleteEscapingTargetDoesNotSetDeleteStarted(t *testing.T) {
+	e := newDeleteEnv(t)
+	e.seedSaga(t, StepChatBridge, verifiedBridge(), true)
+	m := New(Config{DB: e.db, OldServerDir: e.target, OldServerParent: e.sibling})
+	s := NewSaga(SagaConfig{DB: e.db, Deleter: m.OldFolder()})
+	err := s.Resume(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "PATH_ESCAPE") {
+		t.Fatalf("resume err = %v, want PATH_ESCAPE", err)
+	}
+	if e.started(t) != "" || e.committed(t) != "" {
+		t.Fatalf("a refused delete left the irreversible marker: started=%q committed=%q", e.started(t), e.committed(t))
+	}
+	if !e.exists(t, e.target) {
+		t.Fatal("target was deleted outside the trusted parent")
+	}
+}
+
+type refusingDeleter struct{ err error }
+
+func (d refusingDeleter) DeleteOld(ctx context.Context, root string) error { return d.err }
+
+// TestSagaDeleteRefusedBeforeTouchingClearsMarker (#47): a deleter failure
+// that removed zero entries clears delete_started_at, while a partial delete
+// that did remove entries keeps the irreversible marker.
+func TestSagaDeleteRefusedBeforeTouchingClearsMarker(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("zero entries deleted clears marker", func(t *testing.T) {
+		e := newDeleteEnv(t)
+		e.seedSaga(t, StepChatBridge, verifiedBridge(), true)
+		derr := &fsutil.PartialDeleteError{Remaining: []string{e.target}, Err: errors.New("access denied")}
+		s := NewSaga(SagaConfig{DB: e.db, Deleter: refusingDeleter{err: derr}})
+		if err := s.Resume(ctx); err == nil {
+			t.Fatal("want an error from the refusing deleter")
+		}
+		if e.started(t) != "" || e.committed(t) != "" {
+			t.Fatalf("a delete that touched nothing left the marker: started=%q committed=%q", e.started(t), e.committed(t))
+		}
+	})
+
+	t.Run("partial delete with entries keeps marker", func(t *testing.T) {
+		e := newDeleteEnv(t)
+		e.seedSaga(t, StepChatBridge, verifiedBridge(), true)
+		derr := &fsutil.PartialDeleteError{
+			Deleted:   []string{filepath.Join(e.target, "server.jar")},
+			Remaining: []string{e.target},
+			Err:       errors.New("locked"),
+		}
+		s := NewSaga(SagaConfig{DB: e.db, Deleter: refusingDeleter{err: derr}})
+		if err := s.Resume(ctx); err == nil {
+			t.Fatal("want an error from the partial deleter")
+		}
+		if e.started(t) == "" {
+			t.Fatal("a partial delete lost delete_started_at")
+		}
+		if e.committed(t) != "" {
+			t.Fatal("a partial delete committed")
+		}
+	})
+}
+
+func TestDeleteRefusedBeforeTouching(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"path escape", errors.New("PATH_ESCAPE: outside root"), true},
+		{"wrapped path escape", fmt.Errorf("delete: %w", errors.New("PATH_ESCAPE: outside root")), false},
+		{"zero-entry partial", &fsutil.PartialDeleteError{Remaining: []string{"a"}}, true},
+		{"non-empty partial", &fsutil.PartialDeleteError{Deleted: []string{"a"}, Remaining: []string{"b"}}, false},
+		{"other error", errors.New("boom"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := deleteRefusedBeforeTouching(tc.err); got != tc.want {
+				t.Fatalf("deleteRefusedBeforeTouching(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
 }
