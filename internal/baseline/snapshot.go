@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -144,7 +145,7 @@ type captureRequest struct {
 // every copied file against its source, sanitize the staged copy, describe the
 // result, move it into place atomically, then register the row. A failure at
 // any point leaves neither a row nor a final directory.
-func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, error) {
+func (b *Baselines) capture(ctx context.Context, req captureRequest) (bl Baseline, err error) {
 	if b.DB == nil || b.Root == "" {
 		return Baseline{}, errors.New("baselines are not configured")
 	}
@@ -187,10 +188,18 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 		if moved {
 			target = final
 		}
-		_ = fsutil.SafeDeleteTree(b.Root, target)
+		delErr := fsutil.SafeDeleteTree(b.Root, target)
 		// A failed capture releases its staging refs; the baseline refs
-		// rolled back with their transaction.
-		_, _ = b.DB.Exec(`DELETE FROM artifact_refs WHERE ref_type = 'staging' AND ref_id = ?`, id)
+		// rolled back with their transaction. Surface cleanup failures so a
+		// busy DB never silently pins artifacts (#54).
+		_, refErr := b.DB.Exec(`DELETE FROM artifact_refs WHERE ref_type = 'staging' AND ref_id = ?`, id)
+		if err == nil {
+			if delErr != nil {
+				err = delErr
+			} else if refErr != nil {
+				err = refErr
+			}
+		}
 	}()
 
 	// Refs exist before the jars are cached or the tree is copied: a GC
@@ -300,6 +309,10 @@ func (b *Baselines) capture(ctx context.Context, req captureRequest) (Baseline, 
 		return Baseline{}, err
 	}
 
+	// Flush directory entries before the atomic hand-over and row commit (#56).
+	if err := syncTree(staging); err != nil {
+		return Baseline{}, err
+	}
 	// Atomic hand-over: rename the finished staging dir, then register.
 	if _, err := os.Stat(final); err == nil {
 		return Baseline{}, fmt.Errorf("baseline %s already exists", id)
@@ -415,19 +428,77 @@ func (b *Baselines) list(ctx context.Context, owner, instanceID string) ([]Basel
 	return out, nil
 }
 
-// DiscardStaging removes staging dirs left by a killed capture. Run at daemon
-// startup: an interrupted capture is discarded, never half-registered.
+// DiscardStaging removes staging dirs left by a killed capture or restore and
+// the staging refs that pinned their artifacts. Run at daemon startup: an
+// interrupted capture/restore is discarded, never half-registered (#54).
 func (b *Baselines) DiscardStaging() error {
 	staging := filepath.Join(b.Root, ".staging")
 	entries, err := os.ReadDir(staging)
+	if errors.Is(err, os.ErrNotExist) {
+		return b.RecoverOrphanRefs()
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if err := fsutil.SafeDeleteTree(b.Root, filepath.Join(staging, name)); err != nil {
+			return err
+		}
+		refID := strings.TrimPrefix(name, "restore-")
+		if _, err := b.DB.Exec(`DELETE FROM artifact_refs WHERE ref_type = 'staging' AND ref_id = ?`, refID); err != nil {
+			return err
+		}
+	}
+	return b.RecoverOrphanRefs()
+}
+
+// RecoverOrphanRefs releases temporary artifact claims left behind by a crash
+// (#54). Startup runs before any capture or restore can be active, so every
+// staging/restore ref is orphaned.
+func (b *Baselines) RecoverOrphanRefs() error {
+	_, err := b.DB.Exec(`DELETE FROM artifact_refs WHERE ref_type IN ('staging', 'restore')`)
+	return err
+}
+
+// RecoverOrphanDirs removes unregistered final baseline directories left by a
+// kill between the staging rename and the row transaction (#54). Every READY
+// or DELETING baseline row has its own dir; anything else under Root is orphan
+// garbage.
+func (b *Baselines) RecoverOrphanDirs() error {
+	entries, err := os.ReadDir(b.Root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	known := map[string]bool{}
+	rows, err := b.DB.Query(`SELECT dir FROM baselines`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var dir string
+		if err := rows.Scan(&dir); err != nil {
+			rows.Close()
+			return err
+		}
+		known[filepath.Clean(dir)] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	for _, e := range entries {
-		if err := fsutil.SafeDeleteTree(b.Root, filepath.Join(staging, e.Name())); err != nil {
+		if !e.IsDir() || e.Name() == ".staging" {
+			continue
+		}
+		dir := filepath.Join(b.Root, e.Name())
+		if known[filepath.Clean(dir)] {
+			continue
+		}
+		if err := fsutil.SafeDeleteTree(b.Root, dir); err != nil {
 			return err
 		}
 	}
@@ -540,6 +611,12 @@ func copyAndVerify(src, dst string) (FileRecord, error) {
 		out.Close()
 		return FileRecord{}, err
 	}
+	// Fsync the file before it is named in a READY baseline: without it, a
+	// power loss can register a manifest pointing at truncated data (#56).
+	if err := out.Sync(); err != nil {
+		out.Close()
+		return FileRecord{}, err
+	}
 	if err := out.Close(); err != nil {
 		return FileRecord{}, err
 	}
@@ -552,6 +629,34 @@ func copyAndVerify(src, dst string) (FileRecord, error) {
 		return FileRecord{}, fmt.Errorf("capture hash mismatch: %s copied as %s, source is %s", src, got, want)
 	}
 	return FileRecord{Size: n, SHA256: want}, nil
+}
+
+// syncTree flushes every directory entry under root before a rename/commit so
+// a power loss cannot leave a READY baseline pointing at half-registered data
+// (#56). Windows has no flushable directory handles; file Sync in
+// copyAndVerify covers file contents there.
+func syncTree(root string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		syncErr := f.Sync()
+		closeErr := f.Close()
+		if syncErr != nil {
+			return syncErr
+		}
+		return closeErr
+	})
 }
 
 func hashFile(path string) (string, error) {
@@ -717,10 +822,14 @@ func readProperties(path string) (map[string]string, error) {
 // directories that exist inside serverRoot are included.
 func resolveWorldDirs(serverRoot string) ([]string, error) {
 	level := "world"
-	if props, err := readProperties(filepath.Join(serverRoot, "server.properties")); err == nil {
-		if v := props["level-name"]; v != "" {
-			level = v
-		}
+	props, err := readProperties(filepath.Join(serverRoot, "server.properties"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		// Never silently capture level-name=world when server.properties is
+		// unreadable: the next restore could wipe the real world (#61).
+		return nil, err
+	}
+	if v := props["level-name"]; v != "" {
+		level = v
 	}
 	if level == "." || level == ".." || strings.ContainsAny(level, `/\:`) {
 		return nil, auth.Coded("PATH_ESCAPE", "level-name %q is not a directory name", level)

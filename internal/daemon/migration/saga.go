@@ -33,6 +33,9 @@ type LifecycleOps interface {
 	Get(ctx context.Context, instanceID string) (instance.Instance, error)
 	Start(ctx context.Context, instanceID string) (instance.Operation, error)
 	Stop(ctx context.Context, instanceID string) (instance.Operation, error)
+	// Destroy tears a provisioned instance down (slot, reservation, disk) and
+	// is used to clean up a migration instance that never reached cutover.
+	Destroy(ctx context.Context, instanceID string) (instance.Operation, error)
 }
 
 // BaselineService is the baseline subset the saga uses. The real
@@ -160,7 +163,11 @@ func sagaID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// Run starts (or continues) the cutover.
+// Run starts (or continues) the cutover. Creating a new saga and claiming the
+// single active slot happen in one transaction: the partial unique index
+// idx_migration_saga_single_active makes the database refuse a second active
+// saga, so a concurrent driver fails closed instead of racing the same cutover
+// in parallel (#44).
 func (s *Saga) Run(ctx context.Context, opts RunOptions) error {
 	ctx = auth.WithInternalPrincipal(ctx, "migration")
 	r, err := s.activeRow(ctx)
@@ -171,6 +178,12 @@ func (s *Saga) Run(ctx context.Context, opts RunOptions) error {
 		return err
 	}
 	return s.drive(ctx, r)
+}
+
+// ensureSingleActive reports whether a concurrent driver already holds the
+// active slot (the unique index rejected our insert).
+func isSingleActiveViolation(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed: index 'idx_migration_saga_single_active'")
 }
 
 // Resume continues the persisted saga after a daemon restart.
@@ -237,6 +250,19 @@ func (s *Saga) drive(ctx context.Context, r *sagaRow) error {
 		}
 		if r.Direction == dirRollback {
 			return s.driveRollback(ctx, r)
+		}
+		// A pre-commit failure that could not finish its abort (disk busy,
+		// old server refusing to restart) is resumed as an abort, never as a
+		// fresh forward attempt: the saga already chose its outcome and its
+		// provisioned instance may still be half torn down (#35).
+		if r.OldStoppedAt == "" {
+			aborting, err := s.abortIntentRecorded(ctx, r)
+			if err != nil {
+				return err
+			}
+			if aborting {
+				return s.abortPreCommit(ctx, r, errAbortIncomplete)
+			}
 		}
 		step := nextForward(r.Step)
 		if step == "" {
@@ -313,9 +339,66 @@ func (s *Saga) failForward(ctx context.Context, r *sagaRow, step Step, cause err
 	}
 }
 
-// abortPreCommit is T18: the old server ends up running and untouched and the
-// migration slot is freed.
+// destroyMigrationInstance removes a provisioned instance that never reached
+// the commit point: its process is stopped (if any), its reservation and slot
+// are released and its directory is deleted through the lifecycle's durable
+// destroy path. It is a no-op when the instance is already gone.
+//
+// A destroy that ends FAILED (CLEANUP_FAILED, disk busy, ...) is reported as
+// an error even though the call itself returned nil: the caller must not
+// record the cleanup as done and lose the id of a still-live instance (#35).
+func (s *Saga) destroyMigrationInstance(ctx context.Context, instanceID string) error {
+	if instanceID == "" {
+		return nil
+	}
+	op, err := s.cfg.Lifecycle.Destroy(ctx, instanceID)
+	if err != nil {
+		if notFoundErr(err) {
+			return nil
+		}
+		return err
+	}
+	if op.State == instance.OpFailed {
+		if op.Error != nil {
+			return fmt.Errorf("%s: %s", op.Error.Code, op.Error.Message)
+		}
+		return fmt.Errorf("destroy operation ended %s", op.State)
+	}
+	return nil
+}
+
+// cleanupMigrationInstance destroys the new global only when it was created
+// by this saga's provisioning: an operator-supplied --instance is not ours to
+// delete. It reports whether a destroy was attempted.
+func (s *Saga) cleanupMigrationInstance(ctx context.Context, r *sagaRow) (bool, error) {
+	if r.NewInstanceID == "" || !r.Provisioned {
+		return false, nil
+	}
+	if err := s.destroyMigrationInstance(ctx, r.NewInstanceID); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// errAbortIncomplete is the cause reported when a resumed saga finishes an
+// abort that a previous run had chosen but could not complete.
+var errAbortIncomplete = errors.New("the abort started by an earlier run could not complete")
+
+// abortPreCommit is T18: the old server ends up running and untouched, the
+// provisioned instance is destroyed and the migration slot is freed. It is
+// idempotent: a run that fails before finishing (for example the destroy of
+// the provisioned instance fails) leaves the abort intent durable, so the
+// next Run or Resume retries the abort itself instead of re-driving the
+// failed step.
 func (s *Saga) abortPreCommit(ctx context.Context, r *sagaRow, cause error) error {
+	if r.State == sagaAborted {
+		return nil
+	}
+	// Persist the outcome before any side effect: a crash between this
+	// marker and the last cleanup step is resumed as an abort.
+	if err := s.recordAbortIntent(ctx, r); err != nil {
+		return fmt.Errorf("migration abort: record the abort intent: %w", err)
+	}
 	if s.cfg.OldServer != nil {
 		running, err := s.cfg.OldServer.Running(ctx)
 		if err != nil {
@@ -330,6 +413,13 @@ func (s *Saga) abortPreCommit(ctx context.Context, r *sagaRow, cause error) erro
 				return fmt.Errorf("migration abort: the old server did not come back: %w", cause)
 			}
 		}
+	}
+	// Tear down the instance this saga provisioned: it never reached cutover,
+	// so its reservation, slot and disk must not outlive the abort (#35).
+	if cleaned, err := s.cleanupMigrationInstance(ctx, r); err != nil {
+		return fmt.Errorf("migration abort: clean up the provisioned instance: %w", err)
+	} else if cleaned && r.NewInstanceID != "" {
+		_ = s.clearNewInstance(ctx, r)
 	}
 	if err := s.releaseMigrationSlot(ctx); err != nil {
 		return fmt.Errorf("migration abort: release the migration slot: %w", err)
@@ -376,18 +466,41 @@ func (s *Saga) preflight(ctx context.Context, r *sagaRow) error {
 	if !r.GatesOK {
 		return errors.New("migration: the §18 verification gates are not green")
 	}
-	if err := s.ensureNewInstance(ctx, r); err != nil {
-		return err
-	}
+	// Validate everything that does not need provisioning first: a preflight
+	// failure must not leave a provisioned instance, slot and disk behind
+	// (#35). Only once the old root and the slot are proven present does the
+	// new global get provisioned, and its id is persisted at the same moment
+	// as the saga row records it.
 	if fi, err := os.Stat(r.OldRoot); err != nil || !fi.IsDir() {
 		return fmt.Errorf("migration: old server root %s is not a directory: %v", r.OldRoot, err)
 	}
-	held, err := s.migrationSlotHeld(ctx)
-	if err != nil {
+	if r.NewInstanceID == "" {
+		held, err := s.migrationSlotHeld(ctx)
+		if err != nil {
+			return err
+		}
+		if !held {
+			return errors.New("migration: the migration slot is not held")
+		}
+	}
+	if err := s.ensureNewInstance(ctx, r); err != nil {
 		return err
 	}
-	if !held {
-		return errors.New("migration: the migration slot is not held")
+	// When the reservation was not adopted by the instance (#37), the separate
+	// lock row must still be held; the instance row itself must carry a
+	// non-global slot so S4 can move it to slot 0.
+	if r.NewInstanceID != "" {
+		if held, err := s.migrationSlotHeld(ctx); err != nil {
+			return err
+		} else if !held {
+			owned, err := s.migrationSlotHeldByInstance(ctx, r.NewInstanceID)
+			if err != nil {
+				return err
+			}
+			if !owned {
+				return errors.New("migration: the migration slot is not held")
+			}
+		}
 	}
 	if r.OldCraftwireName == "" {
 		name := instance.NewCraftwire(r.inst, s.cfg.DataRoot, "").InstanceName()
@@ -396,6 +509,17 @@ func (s *Saga) preflight(ctx context.Context, r *sagaRow) error {
 		}
 	}
 	return nil
+}
+
+// errSlotAdopted reports that the migration reservation was adopted by the
+// new global instance itself: the slot is no longer a separate lock row.
+func (s *Saga) migrationSlotHeldByInstance(ctx context.Context, instanceID string) (bool, error) {
+	var n int
+	if err := s.cfg.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM ports WHERE instance_id = ? AND slot <> 0`,
+		instanceID).Scan(&n); err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 func (s *Saga) ensureNewInstance(ctx context.Context, r *sagaRow) error {
@@ -410,14 +534,18 @@ func (s *Saga) ensureNewInstance(ctx context.Context, r *sagaRow) error {
 	if s.cfg.Provisioner == nil {
 		return errors.New("migration: no provisioned global instance and no provisioner")
 	}
-	// shortcut: a crash between provisioning and persisting the id can leave
-	// an orphan instance behind; the slot lock keeps it harmless, and P6.1's
-	// provisioning is reached again only by an explicit retry.
 	inst, err := s.cfg.Provisioner.ProvisionGlobal(ctx)
 	if err != nil {
 		return err
 	}
-	if err := s.setNewInstance(ctx, r, inst.ID); err != nil {
+	// The provisioned instance owns the migration slot (#37). Persist its id
+	// and ownership immediately: a failure after this point (including a later
+	// preflight check or an abort) must find and clean up this instance, not
+	// provision a second one on retry (#35).
+	if err := s.setProvisioned(ctx, r, inst.ID); err != nil {
+		// The instance exists but the saga cannot record it: destroy it so no
+		// orphan keeps the slot, then report the original failure.
+		_ = s.destroyInstance(ctx, inst.ID)
 		return err
 	}
 	r.inst = inst
@@ -559,20 +687,15 @@ func (s *Saga) reassignTx(ctx context.Context, r *sagaRow) (instance.Slot, error
 	already := newErr == nil && newSlot.Int64 == 0 && lockRows == 0
 	var global instance.Slot
 	if !already {
-		if newErr == nil {
-			global, err = s.cfg.Ports.ReassignGlobalTx(ctx, tx, r.NewInstanceID)
-			if err != nil {
-				return instance.Slot{}, err
-			}
-		} else {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM ports WHERE instance_id IN (?, 'global')`, r.NewInstanceID); err != nil {
-				return instance.Slot{}, err
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO ports(instance_id, slot, game, devmcp, paperws)
-				VALUES (?, 0, 25566, 25374, 25575)`, r.NewInstanceID); err != nil {
-				return instance.Slot{}, err
-			}
-			global = instance.Slot{Index: 0, InstanceID: r.NewInstanceID, Game: 25566, DevMCP: 25374, PaperWS: 25575}
+		// Slot 0 and its ports come from the pool allocator's formula (never
+		// literal numbers, #36). AssignGlobalTx replaces the instance's own
+		// row (on its migration slot, #37, or a legacy ephemeral row) and any
+		// previous global row. The migration-lock cleanup below only deletes
+		// the lock row itself: when the instance adopted the reserved slot
+		// (#37) there is no lock row left to free, and the call is a no-op.
+		global, err = s.cfg.Ports.AssignGlobalTx(ctx, tx, r.NewInstanceID)
+		if err != nil {
+			return instance.Slot{}, err
 		}
 		// Exactly-once release: ReleaseTx only deletes the migration-lock row,
 		// so a resume can never free a slot another create now holds.
@@ -580,7 +703,7 @@ func (s *Saga) reassignTx(ctx context.Context, r *sagaRow) (instance.Slot, error
 			return instance.Slot{}, err
 		}
 	} else {
-		global = instance.Slot{Index: int(newSlot.Int64), InstanceID: r.NewInstanceID, Game: 25566, DevMCP: 25374, PaperWS: 25575}
+		global = instance.GlobalSlot(r.NewInstanceID)
 	}
 	// ReassignGlobalTx never updates instances.slot: do it here so the row
 	// agrees with the ports table after the cutover.
@@ -833,11 +956,7 @@ func (s *Saga) reverseSlot(ctx context.Context, r *sagaRow) error {
 		return err
 	}
 	if globalRows == 0 {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM ports WHERE instance_id = 'global'`); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO ports(instance_id, slot, game, devmcp, paperws)
-			VALUES ('global', 0, 25566, 25374, 25575)`); err != nil {
+		if _, err := s.cfg.Ports.AssignGlobalTx(ctx, tx, "global"); err != nil {
 			return err
 		}
 	}
@@ -856,6 +975,32 @@ func (s *Saga) reverseSlot(ctx context.Context, r *sagaRow) error {
 		return err
 	}
 	r.inst.Slot = eph
+	// The new instance's configs must follow its reversed ephemeral port,
+	// not keep pointing at slot 0 the old server now owns (#45).
+	if err := s.rewriteConfigsForSlot(ctx, r, eph); err != nil {
+		return err
+	}
+	return nil
+}
+
+// rewriteConfigsForSlot rewrites the new instance's server.properties and
+// bridge configs for slot so they never disagree with the ports table after a
+// rollback (#45). It is a no-op when the slot has not changed.
+func (s *Saga) rewriteConfigsForSlot(ctx context.Context, r *sagaRow, slot instance.Slot) error {
+	inst := r.inst
+	inst.Slot = slot
+	if err := s.writeServerPortFor(ctx, inst); err != nil {
+		return err
+	}
+	c := CutoverConfig{Instance: inst, Slot: slot, OldCraftwireName: r.OldCraftwireName}
+	if s.cfg.Configs != nil {
+		if err := s.cfg.Configs.Apply(ctx, c); err != nil {
+			return err
+		}
+		if err := s.cfg.Configs.Verify(ctx, c); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -952,8 +1097,13 @@ func serverPropertiesPath(inst instance.Instance, dataRoot string) string {
 }
 
 func (s *Saga) writeServerPort(ctx context.Context, r *sagaRow) error {
-	path := serverPropertiesPath(r.inst, s.cfg.DataRoot)
-	return instance.SetServerProperty(path, "server-port", strconv.Itoa(r.inst.Slot.Game))
+	return s.writeServerPortFor(ctx, r.inst)
+}
+
+// writeServerPortFor writes server-port for inst's slot to server.properties.
+func (s *Saga) writeServerPortFor(ctx context.Context, inst instance.Instance) error {
+	path := serverPropertiesPath(inst, s.cfg.DataRoot)
+	return instance.SetServerProperty(path, "server-port", strconv.Itoa(inst.Slot.Game))
 }
 
 func (s *Saga) verifyServerPort(ctx context.Context, r *sagaRow) error {

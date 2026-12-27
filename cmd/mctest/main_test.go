@@ -164,7 +164,16 @@ func TestCLIServerCommands(t *testing.T) {
 	if out := d.run(t, append(append([]string{"server", "logs"}, base...), id)...); !strings.Contains(out, "cursor") {
 		t.Fatalf("logs output = %q", out)
 	}
-	if out := d.run(t, append(append([]string{"server", "destroy"}, base...), id)...); !strings.Contains(out, "operation") {
+	if out := d.run(t, append(append([]string{"server", "get"}, base...), id)...); !strings.Contains(out, "game_port") || !strings.Contains(out, "address") {
+		t.Fatalf("get output = %q, want game_port and address", out)
+	}
+	if out := d.run(t, append(append([]string{"server", "logs"}, base...), "--limit", "2", id)...); !strings.Contains(out, "cursor") {
+		t.Fatalf("logs with trailing flags output = %q", out)
+	}
+	if err := run(append(append([]string{"server", "destroy"}, base...), id), io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "--confirm") {
+		t.Fatalf("destroy without --confirm = %v, want confirmation error", err)
+	}
+	if out := d.run(t, append(append([]string{"server", "destroy", "--confirm"}, base...), id)...); !strings.Contains(out, "operation") {
 		t.Fatalf("destroy output = %q", out)
 	}
 }

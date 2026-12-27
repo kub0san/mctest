@@ -64,7 +64,7 @@ func (h *BaselinesAPI) restore(w http.ResponseWriter, r *http.Request) {
 	}
 	// The restore runs as a detached operation: a client timeout must not
 	// cancel it mid-swap.
-	op, err := h.Lifecycle.RunDetached(r.Context(), req.InstanceID, "baseline_restore", func(ctx context.Context) error {
+	op, err := h.Lifecycle.RunDetachedLocked(r.Context(), req.InstanceID, "baseline_restore", func(ctx context.Context) error {
 		return h.Baselines.RestoreTo(ctx, id, req.InstanceID)
 	})
 	if err != nil {
@@ -133,7 +133,7 @@ func (h *BaselinesAPI) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The copy runs as a detached operation: a client timeout must not cancel it.
-	op, err := h.Lifecycle.RunDetached(r.Context(), req.InstanceID, "baseline_capture", func(ctx context.Context) error {
+	op, err := h.Lifecycle.RunDetachedLocked(r.Context(), req.InstanceID, "baseline_capture", func(ctx context.Context) error {
 		_, err := h.Baselines.CaptureStoppedNamed(ctx, req.InstanceID, kind, req.Name)
 		return err
 	})

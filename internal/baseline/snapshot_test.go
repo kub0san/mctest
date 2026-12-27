@@ -496,3 +496,29 @@ func TestCaptureRefusesReparsePoint(t *testing.T) {
 		t.Fatalf("baselines=%d, a refused capture must not register", n)
 	}
 }
+
+// TestResolveWorldDirsPropagatesReadError (#61): an unreadable
+// server.properties must not silently fall back to level-name=world.
+func TestResolveWorldDirsPropagatesReadError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod-based unreadable file test is POSIX-only")
+	}
+	root := t.TempDir()
+	path := filepath.Join(root, "server.properties")
+	if err := os.WriteFile(path, []byte("level-name=custom\n"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveWorldDirs(root); err == nil {
+		t.Fatal("unreadable server.properties silently fell back to world")
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Missing properties are fine (default world), but no nonexistent dir is returned.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if dirs, err := resolveWorldDirs(root); err != nil || len(dirs) != 0 {
+		t.Fatalf("missing properties: dirs=%v err=%v", dirs, err)
+	}
+}

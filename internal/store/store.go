@@ -115,6 +115,13 @@ func open(path string, refuseMissing bool) (*Store, error) {
 		backupDir:       filepath.Join(filepath.Dir(path), "backups"),
 		backupRetention: 10,
 	}
+	// A verified backup is taken BEFORE any pending migration runs (#43): a
+	// bad migration is then recoverable from the pre-upgrade copy instead of
+	// leaving the database unrecoverable by design.
+	if err := s.backupBeforeMigrations(path); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err

@@ -206,6 +206,56 @@ func TestPartialFailureReportsProgress(t *testing.T) {
 	}
 }
 
+// TestAncestorSwappedForJunctionDuringWalk (#74): a directory swapped for a
+// junction between Lstat and ReadDir must abort the walk, never traverse it.
+func TestAncestorSwappedForJunctionDuringWalk(t *testing.T) {
+	base := t.TempDir()
+	outer := filepath.Join(base, "outer")
+	victim := filepath.Join(outer, "victim")
+	mustMkdir(t, victim)
+	mustWrite(t, filepath.Join(victim, "f.txt"), "x")
+	outside := filepath.Join(base, "outside")
+	mustMkdir(t, outside)
+	mustWrite(t, filepath.Join(outside, "precious.txt"), "keep me")
+
+	cvictim, err := canonical(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	SetPreWalkHookForTest(func(path string) {
+		if strings.EqualFold(path, cvictim) {
+			realVictim := victim + "-real"
+			if err := os.Rename(victim, realVictim); err != nil {
+				t.Errorf("rename: %v", err)
+				return
+			}
+			mklinkJunction(t, victim, outside)
+		}
+	})
+	defer SetPreWalkHookForTest(nil)
+
+	err = SafeDeleteTree(base, outer)
+	if err == nil || !strings.Contains(err.Error(), "PATH_ESCAPE") {
+		t.Fatalf("err = %v, want PATH_ESCAPE for ancestor swap", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "precious.txt")); err != nil {
+		t.Fatal("junction target must survive")
+	}
+}
+
+// TestCanonicalFailsClosedOnUnresolvableComponent (#74): an existing component
+// whose final path cannot be resolved (e.g. a dangling junction) must be an
+// error, not a lexical fallback that could approve a crossing remainder.
+func TestCanonicalFailsClosedOnUnresolvableComponent(t *testing.T) {
+	base := t.TempDir()
+	link := filepath.Join(base, "dangling")
+	mklinkJunction(t, link, filepath.Join(base, "does-not-exist"))
+
+	if _, err := canonical(filepath.Join(link, "child")); err == nil {
+		t.Fatal("canonical must fail closed on an unresolvable existing component")
+	}
+}
+
 func TestOldServerDeletionUnderTrustedParent(t *testing.T) {
 	base := t.TempDir()
 	tools := filepath.Join(base, "Tools")

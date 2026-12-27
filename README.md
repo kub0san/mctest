@@ -48,7 +48,7 @@ All state lives under `%LOCALAPPDATA%\mctest\` (configurable via `--data-root` o
 - The daemon API is loopback only (`127.0.0.1`), protected by bearer tokens.
 - Admin credentials (`ui.token`, `cli.token`) live under `<data-root>\credentials\` and are re-derived from the files at startup — never in browser storage, never hardcoded, never logged.
 - Agent credentials are minted via `mctest auth create-agent`, expire after `agent_credential_ttl_days` (default: never), and can be revoked/rotated. Revoking also terminates the credential's live WS streams.
-- Destructive actions (stop, destroy, delete-old migration) require explicit confirmation in the UI; the CLI mirrors this with `--confirm` / `--force`.
+- Destructive actions (destroy, delete-old migration) require explicit confirmation: the UI uses a confirm dialog and the CLI requires `--confirm` / `--force`.
 
 ## Quick start (desktop)
 
@@ -63,7 +63,7 @@ All state lives under `%LOCALAPPDATA%\mctest\` (configurable via `--data-root` o
 
 ```
 mctest daemon run|start|stop|status [--data-root <dir>] [--server <url>] [--token <token>]
-mctest server create|list|start|stop|restart|logs|console|destroy [--data-root <dir>] [--server <url>] [--token <token>] [flags]
+mctest server create|list|get|start|stop|restart|deploy|logs|console|destroy [flags]
 mctest auth create-agent|revoke|rotate [--data-root <dir>] [--server <url>] [--token <token>] [flags]
 mctest eula show|accept [--data-root <dir>]
 mctest migrate provision|abort|gates|cutover|delete-old [--data-root <dir>] [--instance <id>] [--confirm] [--dry-run] [--resume] [--decide forward|rollback]
@@ -73,7 +73,7 @@ mctest mcp --credential-file <agent token file> [--data-root <dir>]
 mctest version|help
 ```
 
-Global flags: `--data-root <dir>` (default `%LOCALAPPDATA%\mctest`), `--server <url>` (daemon base URL), `--token <token>` (default: `MCTEST_TOKEN` env, then `<data-root>\credentials\cli.token`).
+Global flags: `--data-root <dir>` (or `MCTEST_DATA_ROOT`, default `%LOCALAPPDATA%\mctest`), `--server <url>` (or `MCTEST_DAEMON_URL`, daemon base URL), `--token <token>` (or `MCTEST_TOKEN`, then `<data-root>\credentials\cli.token`). For `mcp`, `MCTEST_CREDENTIAL_FILE` is an alternative to `--credential-file`. Flags may appear before or after positional arguments; for `console`, put global flags before `<id>` so trailing tokens remain command text.
 
 ### Daemon
 
@@ -86,11 +86,14 @@ Global flags: `--data-root <dir>` (default `%LOCALAPPDATA%\mctest`), `--server <
 
 Every mutating call returns an `operation { id, state, instance_id }`; poll `/api/v1/operations/<id>` (desktop follows these automatically).
 
-- `server create --software paper|leaf --version <ver> --build latest|<id> --channel <c> --heap <MB> --autostart|--no-autostart --category persistent|temporary` — detached create (202 + operation id).
-- `server list` — `id	state	category	owner` per instance.
-- `server start|stop|restart|destroy <id>` — lifecycle ops (destroy needs confirmation in the UI).
-- `server logs <id> [--limit 200] [--cursor N]` — log chunk + cursor.
-- `server console <id> <command>…` — send a console command, print output.
+- `server create --software paper|leaf --version <ver> --build latest|<id> --channel <c> --heap <MB> --autostart|--no-autostart --category persistent|temporary [--op <name>] [--whitelist] [--whitelist-player <name>]` — detached create (202 + operation id). `--op` / `--whitelist` override the daemon's `ops_identities` / `whitelist_enabled` config for this instance.
+- `server list` — `id	state	category	owner	game_port` per instance (`127.0.0.1:<game_port>` is the Minecraft connect address).
+- `server get <id>` — instance details including `game_port` and `address`.
+- `server start|stop|restart <id>` — lifecycle ops.
+- `server destroy <id> --confirm` — irreversible delete; `--confirm` is required.
+- `server deploy <id> <path-to-plugin.jar>` — import a local jar into `<data-root>\imports` and deploy it through the verified deploy API (bytecode check, atomic replace, restart, enablement verification, rollback).
+- `server logs <id> [--limit 200] [--cursor N]` — log chunk + cursor (flags work before or after `<id>`).
+- `server console <id> <command>…` — send a console command and print the server's response lines captured from `latest.log` (with a `cursor` for asynchronous follow-up).
 
 ### Auth (agent credentials)
 
@@ -151,7 +154,10 @@ The daemon's sole settings source is `<data-root>\config.toml` (no settings tabl
 | min_heap_mb | 512 | min server heap |
 | retention_max_baselines | 12 | max baselines kept |
 | retention_max_project_builds | 20 | max build records per project |
-| allowed_player_identities | ["AgentView","qcart"] | console `list` identity filter |
+| allowed_player_identities | ["AgentView","qcart"] | baseline-capture identity filter (does not grant op; used as default for ops/whitelist when unset) |
+| ops_identities | (unset = allowed_player_identities) | level-4 operators written into `ops.json` on create; `[]` grants none |
+| whitelist_enabled | false | set `white-list=true` and generate `whitelist.json` |
+| whitelist_identities | (unset = allowed_player_identities when enabled) | identities in `whitelist.json` |
 | approved_roots | ["C:\Projects"] | project/build roots |
 | project_registry | ["C:\Projects\pvp-core","C:\Projects\login-core","C:\Projects\battlegrounds-core"] | project roots |
 | fill_paper_base_url | https://fill.papermc.io/v3 | Paper jar source |

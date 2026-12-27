@@ -112,6 +112,85 @@ func (pm *PortManager) AllocateTx(ctx context.Context, tx *sql.Tx, instanceID st
 	return s, nil
 }
 
+// ReserveTx reserves one specific slot index for instanceID inside the
+// caller's transaction. It is the migration's path onto its reserved slot
+// (#37): the slot must already be held by holderID (the migration lock row),
+// which is renamed to instanceID in place so the new global keeps a single
+// pool slot instead of taking a second one. Idempotent: an existing
+// reservation for instanceID is returned as-is. Any other occupant of the
+// slot, or a holder that does not own it, is refused.
+func (pm *PortManager) ReserveTx(ctx context.Context, tx *sql.Tx, instanceID string, index int, holderID string) (Slot, error) {
+	if instanceID == "" || holderID == "" || instanceID == holderID {
+		return Slot{}, fmt.Errorf("INVALID_STATE: ReserveTx needs a distinct holder and instance id")
+	}
+	var existing Slot
+	err := tx.QueryRowContext(ctx,
+		`SELECT slot, game, devmcp, paperws FROM ports WHERE instance_id = ?`, instanceID).
+		Scan(&existing.Index, &existing.Game, &existing.DevMCP, &existing.PaperWS)
+	if err == nil {
+		existing.InstanceID = instanceID
+		return existing, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Slot{}, err
+	}
+
+	var holderSlot int
+	err = tx.QueryRowContext(ctx, `SELECT slot FROM ports WHERE instance_id = ?`, holderID).Scan(&holderSlot)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Slot{}, fmt.Errorf("PORT_UNAVAILABLE: slot %d is not reserved by %s", index, holderID)
+	}
+	if err != nil {
+		return Slot{}, err
+	}
+	if holderSlot != index {
+		return Slot{}, fmt.Errorf("PORT_UNAVAILABLE: %s holds slot %d, not the reserved slot %d", holderID, holderSlot, index)
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE ports SET instance_id = ? WHERE instance_id = ? AND slot = ?`,
+		instanceID, holderID, index)
+	if err != nil {
+		return Slot{}, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return Slot{}, err
+	} else if n != 1 {
+		return Slot{}, fmt.Errorf("PORT_UNAVAILABLE: slot %d is no longer reserved by %s", index, holderID)
+	}
+	var s Slot
+	if err := tx.QueryRowContext(ctx,
+		`SELECT slot, game, devmcp, paperws FROM ports WHERE instance_id = ?`, instanceID).
+		Scan(&s.Index, &s.Game, &s.DevMCP, &s.PaperWS); err != nil {
+		return Slot{}, err
+	}
+	s.InstanceID = instanceID
+	return s, nil
+}
+
+// GlobalSlot returns the slot-0 (global) port tuple from the single source of
+// truth for the port formula. Migration cutover uses it instead of literal
+// port numbers (#36).
+func GlobalSlot(instanceID string) Slot {
+	return Slot{Index: 0, InstanceID: instanceID, Game: gameBase, DevMCP: devMCPBase, PaperWS: paperWSBase}
+}
+
+// AssignGlobalTx puts instanceID on slot 0 inside the caller's transaction,
+// replacing any row currently holding slot 0 (either the previous global or a
+// migration placeholder) and any previous row for instanceID. Unlike
+// ReassignGlobalTx it does not require instanceID to already hold a slot.
+func (pm *PortManager) AssignGlobalTx(ctx context.Context, tx *sql.Tx, instanceID string) (Slot, error) {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM ports WHERE slot = 0 OR instance_id = ?`, instanceID); err != nil {
+		return Slot{}, err
+	}
+	s := GlobalSlot(instanceID)
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO ports(instance_id, slot, game, devmcp, paperws) VALUES (?,?,?,?,?)`,
+		s.InstanceID, s.Index, s.Game, s.DevMCP, s.PaperWS); err != nil {
+		return Slot{}, err
+	}
+	return s, nil
+}
+
 // ReleaseTx frees the reservation. Called only on confirmed instance deletion.
 func (pm *PortManager) ReleaseTx(ctx context.Context, tx *sql.Tx, instanceID string) error {
 	_, err := tx.ExecContext(ctx, `DELETE FROM ports WHERE instance_id = ?`, instanceID)

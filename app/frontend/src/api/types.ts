@@ -93,6 +93,8 @@ export interface Instance {
   SessionID: string;
   TerminalIntent: string;
   ProtectedPersistent: boolean;
+  game_port?: number;
+  address?: string;
 }
 
 /** WorldSource names where an instance's world comes from (empty = fresh). */
@@ -123,6 +125,7 @@ export interface CreateRequest {
 export interface LogChunk {
   lines: string[];
   cursor: number;
+  file_id?: string;
 }
 
 /** FileEntry is one row of a file listing (api/files.go). */
@@ -213,14 +216,12 @@ export interface PluginStatus {
   detail?: string;
 }
 
-/** Build is one server build (provision/channel.go). */
+/** Build is one server build from GET /provisioning/builds (api/provisioning.go). */
 export interface Build {
   id: number;
   channel: string;
-  Name: string;
-  URL: string;
-  SHA256: string;
-  Size: number;
+  sha256: string;
+  size: number;
 }
 
 /** JavaRuntime is one registered JDK (provision/java.go). */

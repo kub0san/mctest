@@ -116,6 +116,38 @@ func TestTouchNeverRevivesExpiredSession(t *testing.T) {
 	}
 }
 
+// TestSweeperDoesNotCloseRenewedSession (#160): a lease renewed after the
+// sweeper's SELECT must not be closed by the stale expiry check.
+func TestSweeperDoesNotCloseRenewedSession(t *testing.T) {
+	db := newTestDB(t)
+	_, cred, _ := newAgent(t, db)
+	m := NewSessionManager(db, 10)
+	sess, err := m.Register(cred, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.Now().Add(-time.Millisecond)
+	if _, err := db.Exec(`UPDATE sessions SET lease_expires_at=? WHERE id=?`,
+		cutoff.Add(-time.Second).UTC().Format(tsFormat), sess.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Renew the lease after the sweep selected the row but before its close.
+	if _, err := db.Exec(`UPDATE sessions SET lease_expires_at=? WHERE id=?`,
+		time.Now().Add(10*time.Minute).UTC().Format(tsFormat), sess.ID); err != nil {
+		t.Fatal(err)
+	}
+	closed, err := m.closeExpired(sess.ID, cutoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closed {
+		t.Fatal("stale sweeper close killed a renewed session")
+	}
+	if _, err := m.Validate(sess.ID); err != nil {
+		t.Fatalf("renewed session invalid: %v", err)
+	}
+}
+
 func TestRevokeAndRotateInvalidateSessions(t *testing.T) {
 	db := newTestDB(t)
 	m := NewSessionManager(db, 10)

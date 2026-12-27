@@ -445,14 +445,15 @@ export function CreateWizard({
                 {builds.map((b) => (
                   <option key={b.id} value={String(b.id)}>
                     #{b.id} · {b.channel}
-                    {b.Name ? ` · ${b.Name}` : ""}
+                    {b.sha256 ? ` · ${b.sha256.slice(0, 12)}` : ""}
                   </option>
                 ))}
               </select>
             </label>
             {selectedBuild && (
               <p data-testid="selected-build">
-                Selected build {selectedBuild.Name || selectedBuild.id} ({selectedBuild.channel}).
+                Selected build #{selectedBuild.id} ({selectedBuild.channel}
+                {selectedBuild.sha256 ? `, sha256 ${selectedBuild.sha256.slice(0, 12)}` : ""}).
               </p>
             )}
           </div>

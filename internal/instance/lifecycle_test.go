@@ -989,16 +989,24 @@ func TestWatchProcessStartFailsBeforeReady(t *testing.T) {
 	seedOperation(t, db, "op-1", "start", "inst-1", OpRunning, "none")
 	proc := &gatedProcess{done: make(chan struct{})}
 	proc.exit()
-	l := testLifecycle(t, db, LifecycleConfig{})
+	l := testLifecycle(t, db, LifecycleConfig{DataRoot: root})
 	l.procs["inst-1"] = proc
 
-	l.watchProcessStart("inst-1", proc, Operation{ID: "op-1"})
+	l.watchProcess("inst-1", proc, Operation{ID: "op-1"})
 
 	if got := instanceState(t, db, "inst-1"); got != FAILED {
 		t.Fatalf("state = %s, want FAILED", got)
 	}
 	if got := operationState(t, db, "op-1"); got != OpFailed {
 		t.Fatalf("operation = %s, want failed", got)
+	}
+	// The on-disk mirror must reflect the watcher-driven failure (#99).
+	data, err := os.ReadFile(filepath.Join(dir, MirrorName))
+	if err != nil {
+		t.Fatalf("read mirror: %v", err)
+	}
+	if !strings.Contains(string(data), `"state": "FAILED"`) {
+		t.Fatalf("mirror did not reflect FAILED: %s", data)
 	}
 }
 

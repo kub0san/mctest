@@ -107,6 +107,30 @@ func TestConfigGenerationIsIdempotentAndSecretFree(t *testing.T) {
 	}
 }
 
+func TestWhitelistJSONAndProfile(t *testing.T) {
+	data, err := GenerateWhitelistJSON([]string{"qcart", "AgentView", "qcart", " "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []whitelistEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || entries[0].Name != "AgentView" || entries[1].Name != "qcart" {
+		t.Fatalf("whitelist entries = %+v", entries)
+	}
+	for _, e := range entries {
+		if !strings.Contains(e.UUID, "-") || e.UUID != offlineUUID(e.Name) {
+			t.Fatalf("uuid for %s = %q, want offline UUID", e.Name, e.UUID)
+		}
+	}
+	p := DefaultProfile()
+	p.Whitelist = true
+	if !strings.Contains(GenerateServerProperties(p), "white-list=true\n") {
+		t.Fatalf("expected whitelist enabled in server.properties")
+	}
+}
+
 func TestCreateBlockedByEulaGate(t *testing.T) {
 	db := newTestStore(t)
 	pm, _ := NewPorts(8)

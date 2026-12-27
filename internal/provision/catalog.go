@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -121,14 +122,29 @@ func (c *Catalog) PutEntry(ctx context.Context, e Entry) error {
 		compat = nil
 		verified = nil
 	}
-	_, err = c.db.ExecContext(ctx, `INSERT INTO plugin_catalog(name, version, source_url, sha256, plugin_set, compatibility, depends, softdepends, verified_at, notes)
-		VALUES (?,?,?,?,?,?,?,?,?,?)
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `INSERT INTO plugin_catalog(name, version, source_url, sha256, plugin_set, compatibility, depends, softdepends, verified_at, notes, is_default)
+		VALUES (?,?,?,?,?,?,?,?,?,?,1)
 		ON CONFLICT(name, version) DO UPDATE SET source_url=excluded.source_url, sha256=excluded.sha256,
 		plugin_set=excluded.plugin_set, compatibility=excluded.compatibility, depends=excluded.depends,
-		softdepends=excluded.softdepends, verified_at=excluded.verified_at, notes=excluded.notes`,
+		softdepends=excluded.softdepends, verified_at=excluded.verified_at, notes=excluded.notes,
+		is_default=1`,
 		e.Name, e.Version, e.SourceURL, e.SHA256, e.PluginSet, marshalMap(compat),
 		marshalList(e.Depends), marshalList(e.SoftDepends), verified, e.Notes)
-	return err
+	if err != nil {
+		return err
+	}
+	// Inserting/updating a version makes it the single default for that name;
+	// older versions stay queryable but are never resolved by Entry (#199).
+	if _, err := tx.ExecContext(ctx, `UPDATE plugin_catalog SET is_default=0
+		WHERE name=? COLLATE NOCASE AND version<>? AND is_default=1`, e.Name, e.Version); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func scanEntry(row interface{ Scan(...any) error }) (Entry, error) {
@@ -155,14 +171,66 @@ const entryCols = `name, version, source_url, sha256, plugin_set, compatibility,
 
 // Entry returns the default catalog row for name. The match is
 // case-insensitive: jar filenames fold to lowercase (worldedit) while catalog
-// names keep upstream casing (WorldEdit, DeveloperMCP).
+// names keep upstream casing (WorldEdit, DeveloperMCP). When multiple defaults
+// exist (e.g. a hand-edited seed), the newest version wins.
 func (c *Catalog) Entry(ctx context.Context, name string) (Entry, error) {
-	row := c.db.QueryRowContext(ctx, `SELECT `+entryCols+` FROM plugin_catalog WHERE name=? COLLATE NOCASE AND is_default=1 ORDER BY version LIMIT 1`, name)
-	e, err := scanEntry(row)
-	if errors.Is(err, sql.ErrNoRows) {
+	rows, err := c.db.QueryContext(ctx, `SELECT `+entryCols+` FROM plugin_catalog WHERE name=? COLLATE NOCASE AND is_default=1`, name)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer rows.Close()
+	var best Entry
+	found := false
+	for rows.Next() {
+		e, err := scanEntry(rows)
+		if err != nil {
+			return Entry{}, err
+		}
+		if !found || compareVersion(e.Version, best.Version) > 0 {
+			best, found = e, true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return Entry{}, err
+	}
+	if !found {
 		return Entry{}, fmt.Errorf("INCOMPATIBLE_PLUGIN: %s is not in the catalog", name)
 	}
-	return e, err
+	return best, nil
+}
+
+// compareVersion compares dotted numeric version strings (1.10 > 1.9),
+// falling back to lexical order for non-numeric suffixes.
+func compareVersion(a, b string) int {
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(pa) || i < len(pb); i++ {
+		var sa, sb string
+		if i < len(pa) {
+			sa = pa[i]
+		}
+		if i < len(pb) {
+			sb = pb[i]
+		}
+		na, ea := strconv.Atoi(sa)
+		nb, eb := strconv.Atoi(sb)
+		switch {
+		case ea == nil && eb == nil:
+			if na != nb {
+				if na < nb {
+					return -1
+				}
+				return 1
+			}
+		default:
+			if sa != sb {
+				if sa < sb {
+					return -1
+				}
+				return 1
+			}
+		}
+	}
+	return 0
 }
 
 // ResolveSet resolves named sets plus explicit includes/excludes for one MC
@@ -189,7 +257,7 @@ func (c *Catalog) ResolveSet(ctx context.Context, mcVersion string, setIDs, incl
 				rows.Close()
 				return rs, err
 			}
-			selected[e.Name] = e
+			selected[catalogKey(e.Name)] = e
 		}
 		rows.Close()
 	}
@@ -198,15 +266,15 @@ func (c *Catalog) ResolveSet(ctx context.Context, mcVersion string, setIDs, incl
 		if err != nil {
 			return rs, err
 		}
-		selected[name] = e
+		selected[catalogKey(e.Name)] = e
 	}
 	for _, name := range exclude {
-		delete(selected, name)
+		delete(selected, catalogKey(name))
 	}
 
 	explicit := map[string]bool{}
 	for _, n := range include {
-		explicit[n] = true
+		explicit[catalogKey(n)] = true
 	}
 	for name, e := range selected {
 		state := e.CompatibilityFor(mcVersion)
@@ -236,7 +304,8 @@ func (c *Catalog) ResolveSet(ctx context.Context, mcVersion string, setIDs, incl
 		n := queue[0]
 		queue = queue[1:]
 		for _, dep := range selected[n].Depends {
-			if _, ok := selected[dep]; ok {
+			key := catalogKey(dep)
+			if _, ok := selected[key]; ok {
 				continue
 			}
 			e, err := c.Entry(ctx, dep)
@@ -250,8 +319,8 @@ func (c *Catalog) ResolveSet(ctx context.Context, mcVersion string, setIDs, incl
 			if state == CompatUnverified {
 				rs.Warnings = append(rs.Warnings, fmt.Sprintf("required dependency %s is UNVERIFIED on %s", dep, mcVersion))
 			}
-			selected[dep] = e
-			queue = append(queue, dep)
+			selected[key] = e
+			queue = append(queue, key)
 		}
 	}
 
@@ -263,9 +332,14 @@ func (c *Catalog) ResolveSet(ctx context.Context, mcVersion string, setIDs, incl
 	return rs, nil
 }
 
-// ValidateSeed rejects malformed or conflicting catalog rows.
+func catalogKey(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// ValidateSeed rejects malformed rows and conflicting default entries. Older
+// non-default versions are allowed so catalog updates can retain history.
 func (c *Catalog) ValidateSeed(ctx context.Context) error {
-	rows, err := c.db.QueryContext(ctx, `SELECT `+entryCols+` FROM plugin_catalog ORDER BY name, version`)
+	rows, err := c.db.QueryContext(ctx, `SELECT `+entryCols+` FROM plugin_catalog WHERE is_default=1 ORDER BY name, version`)
 	if err != nil {
 		return err
 	}
@@ -279,7 +353,7 @@ func (c *Catalog) ValidateSeed(ctx context.Context) error {
 		if e.Name == "" || e.Version == "" {
 			return fmt.Errorf("INCOMPATIBLE_PLUGIN: catalog entry %q %q is missing a name or version", e.Name, e.Version)
 		}
-		seen[e.Name] = append(seen[e.Name], e.Version)
+		seen[catalogKey(e.Name)] = append(seen[catalogKey(e.Name)], e.Version)
 	}
 	for name, versions := range seen {
 		if len(versions) > 1 {

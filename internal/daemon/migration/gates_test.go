@@ -500,3 +500,23 @@ func TestCleanBootAndJavaGates(t *testing.T) {
 		t.Fatalf("java gate asked for %d, want %d", j.asked, RequiredJavaMajor)
 	}
 }
+
+// TestPluginNamesDoNotMatchByPrefix (#191): shorter plugin names must not
+// satisfy longer expected ones.
+func TestPluginNamesDoNotMatchByPrefix(t *testing.T) {
+	outcomes := []instance.Outcome{
+		{Check: "plugin:login", Category: instance.Required, Status: instance.StatusPass},
+	}
+	if _, ok := pluginOutcome(outcomes, "login-core"); ok {
+		t.Fatal("plugin:login falsely satisfied login-core")
+	}
+	g := &Gates{cfg: GateConfig{Jars: []string{`C:\plugins\login-1.0.jar`}}}
+	if g.jarExpected("login-core") {
+		t.Fatal("jar login-1.0.jar falsely satisfied login-core")
+	}
+	if _, ok := pluginOutcome([]instance.Outcome{
+		{Check: "plugin:login-core-1.2.3", Status: instance.StatusPass},
+	}, "login-core"); !ok {
+		t.Fatal("versioned enabled outcome should still match canonical name")
+	}
+}

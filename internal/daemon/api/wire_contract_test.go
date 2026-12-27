@@ -14,7 +14,6 @@ import (
 	"mctest/internal/daemon/ws"
 	"mctest/internal/instance"
 	"mctest/internal/project"
-	"mctest/internal/provision"
 )
 
 // updateWire rewrites the frontend fixtures from the Go structs:
@@ -51,7 +50,7 @@ func wireSamples() map[string]any {
 			Error:          &instance.OpError{Code: "PORT_UNAVAILABLE", Message: "port busy", Retryable: true, Diagnostics: "slot 3"},
 			TerminalIntent: "destroy",
 		},
-		"instance": instance.Instance{
+		"instance": instanceView(instance.Instance{
 			ID:                  "i-1",
 			State:               instance.READY,
 			Category:            instance.Temporary,
@@ -67,7 +66,7 @@ func wireSamples() map[string]any {
 			SessionID:           "s-1",
 			TerminalIntent:      "",
 			ProtectedPersistent: false,
-		},
+		}),
 		"baseline": baseline.Baseline{
 			ID:         "bl-1",
 			Kind:       baseline.KindSnapshot,
@@ -109,11 +108,9 @@ func wireSamples() map[string]any {
 			Log:       "BUILD SUCCESSFUL",
 			CreatedAt: at,
 		},
-		"build": provision.Build{
+		"build": provisioningBuild{
 			ID:      42,
 			Channel: "STABLE",
-			Name:    "paper-1.21.4-42",
-			URL:     "https://example.invalid/paper-42.jar",
 			SHA256:  "ff",
 			Size:    4096,
 		},

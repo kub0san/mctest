@@ -80,10 +80,8 @@
   "build": {
     "id": 42,
     "channel": "STABLE",
-    "Name": "paper-1.21.4-42",
-    "URL": "https://example.invalid/paper-42.jar",
-    "SHA256": "ff",
-    "Size": 4096
+    "sha256": "ff",
+    "size": 4096
   },
   "build_artifact": {
     "id": "art-1",
@@ -151,7 +149,9 @@
     "CredentialID": "agent-builder",
     "SessionID": "s-1",
     "TerminalIntent": "",
-    "ProtectedPersistent": false
+    "ProtectedPersistent": false,
+    "game_port": 25569,
+    "address": "127.0.0.1:25569"
   },
   "log_chunk": {
     "lines": [

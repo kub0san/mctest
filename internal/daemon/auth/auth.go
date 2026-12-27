@@ -174,9 +174,24 @@ func (a *Authenticator) insertCredential(id, class, name string, allowBuild bool
 	}
 	if _, err := a.db.Exec(`INSERT INTO credentials(id, class, name, allow_build, token_sha256, expires_at)
 		VALUES (?,?,?,?,?,?)`, id, class, name, allowBuild, HashToken(token), exp); err != nil {
+		if isUniqueViolation(err) {
+			return "", Coded("CONFLICT", "%s %q already exists", class, name)
+		}
 		return "", err
 	}
 	return token, nil
+}
+
+// isUniqueViolation recognizes the SQLite driver's duplicate-key errors so
+// callers can answer 409 CONFLICT instead of a bare 500 INTERNAL (#182).
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint") ||
+		strings.Contains(msg, "sqlite_constraint_unique") ||
+		strings.Contains(msg, "primary key must be unique")
 }
 
 // validAgentName keeps credential names out of the filesystem and out of

@@ -156,6 +156,17 @@ func portCount(t *testing.T, db *sql.DB, instanceID string) int {
 	return n
 }
 
+// countPoolSlots is the number of non-global (migration/ephemeral) slots
+// currently held in the pool.
+func countPoolSlots(t *testing.T, db *sql.DB) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM ports WHERE slot <> 0`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
 func parseProperties(t *testing.T, path string) map[string]string {
 	t.Helper()
 	b, err := os.ReadFile(path)
@@ -288,13 +299,19 @@ func TestMigrationSlotNeverHardcoded(t *testing.T) {
 		t.Fatalf("provision global: %v", err)
 	}
 
-	lock := slotOf(t, env.db, MigrationLockID)
-	if lock.Index == 0 {
-		t.Fatalf("migration lock took slot 0 (the global slot): %+v", lock)
+	// The new global runs on the reserved migration slot: one pool slot is
+	// held for it (#37), never two. The instance itself now owns the row.
+	if lockRows := portCount(t, env.db, MigrationLockID); lockRows != 0 {
+		t.Fatalf("migration lock rows after provisioning = %d, want 0 (the instance adopted the slot)", lockRows)
 	}
-	if inst.Slot.Index == 0 || inst.Slot.Index == lock.Index {
-		t.Fatalf("new global slot = %d, must be a normal pool slot distinct from 0 and the migration lock %d",
-			inst.Slot.Index, lock.Index)
+	if inst.Slot.Index == 0 {
+		t.Fatalf("new global slot = %d, must be a normal pool slot", inst.Slot.Index)
+	}
+	if got := slotOf(t, env.db, inst.ID); got != inst.Slot {
+		t.Fatalf("ports row for %s = %+v, want the instance's slot %+v", inst.ID, got, inst.Slot)
+	}
+	if n := countPoolSlots(t, env.db); n != 1 {
+		t.Fatalf("pool slots held for the new global = %d, want exactly 1", n)
 	}
 	if inst.Slot.Game != 25566+inst.Slot.Index || inst.Slot.DevMCP != 25374+inst.Slot.Index || inst.Slot.PaperWS != 25575+inst.Slot.Index {
 		t.Fatalf("slot ports %+v are not base+slot", inst.Slot)
@@ -302,6 +319,9 @@ func TestMigrationSlotNeverHardcoded(t *testing.T) {
 	// The old server keeps 25566 untouched.
 	if old := slotOf(t, env.db, "global"); old.Game != 25566 {
 		t.Fatalf("old global port changed: %+v", old)
+	}
+	if inst.Slot.Game == 25566 {
+		t.Fatalf("new global took the old server's game port: %+v", inst.Slot)
 	}
 
 	serverDir := inst.WorkingDir(env.dataRoot)

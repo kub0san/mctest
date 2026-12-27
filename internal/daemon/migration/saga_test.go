@@ -21,14 +21,16 @@ import (
 // ---------------------------------------------------------------------------
 
 type fakeLifecycleOps struct {
-	mu       sync.Mutex
-	inst     map[string]instance.Instance
-	running  map[string]bool
-	starts   []string
-	stops    []string
-	startErr error
-	stopErr  error
-	calls    *[]string
+	mu         sync.Mutex
+	inst       map[string]instance.Instance
+	running    map[string]bool
+	starts     []string
+	stops      []string
+	destroys   []string
+	startErr   error
+	stopErr    error
+	destroyErr error
+	calls      *[]string
 }
 
 func (f *fakeLifecycleOps) Get(ctx context.Context, id string) (instance.Instance, error) {
@@ -80,6 +82,25 @@ func (f *fakeLifecycleOps) Stop(ctx context.Context, id string) (instance.Operat
 	inst.State = instance.STOPPED
 	f.inst[id] = inst
 	return instance.Operation{ID: "op-stop", State: instance.OpSucceeded}, nil
+}
+
+func (f *fakeLifecycleOps) Destroy(ctx context.Context, id string) (instance.Operation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.destroys = append(f.destroys, id)
+	if f.calls != nil {
+		*f.calls = append(*f.calls, "destroy:"+id)
+	}
+	if f.destroyErr != nil {
+		return instance.Operation{ID: "op-destroy", State: instance.OpFailed,
+			Error: &instance.OpError{Code: "CLEANUP_FAILED", Message: f.destroyErr.Error()}}, nil
+	}
+	if _, ok := f.inst[id]; !ok {
+		return instance.Operation{}, auth.Coded("NOT_FOUND", "instance %s not found", id)
+	}
+	delete(f.inst, id)
+	f.running[id] = false
+	return instance.Operation{ID: "op-destroy", State: instance.OpSucceeded}, nil
 }
 
 type fakeOldServer struct {
@@ -312,6 +333,11 @@ type sagaEnv struct {
 	oldRoot  string
 	inst     instance.Instance
 	newSlot  instance.Slot
+	// Provisioning sagas (saga_slot_test.go): the real lifecycle, the
+	// migration provisioner stand-in and an optional Destroy failure.
+	realLC     *instance.Lifecycle
+	prov       *fakeSlotHolder
+	destroyErr error
 }
 
 func newSagaEnv(t *testing.T) *sagaEnv {

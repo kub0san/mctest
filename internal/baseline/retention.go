@@ -179,13 +179,15 @@ func (r *Retention) Purge(ctx context.Context, opts PurgeOptions) error {
 		selected = append(selected, row)
 	}
 	// Check every target before deleting any: a refused purge is a no-op.
+	// Manual purge honours the same persistent-instance protection as
+	// automatic pruning (#57).
 	for _, row := range selected {
-		live, err := r.Baselines.instanceLive(ctx, row.instID)
+		protected, err := r.Baselines.instanceProtects(ctx, row.instID)
 		if err != nil {
 			return err
 		}
-		if live {
-			return auth.Coded("INVALID_STATE", "baseline %s belongs to a running instance", row.id)
+		if protected {
+			return auth.Coded("INVALID_STATE", "baseline %s belongs to a running or persistent instance", row.id)
 		}
 	}
 	for _, row := range selected {
@@ -211,15 +213,6 @@ func (b *Baselines) instanceProtects(ctx context.Context, instID string) (bool, 
 		return false, err
 	}
 	return !terminalInstanceState(state) || category == string(instance.Persistent), nil
-}
-
-// instanceLive reports whether instID has a live server process.
-func (b *Baselines) instanceLive(ctx context.Context, instID string) (bool, error) {
-	state, _, found, err := b.instanceRow(ctx, instID)
-	if err != nil || !found {
-		return false, err
-	}
-	return !terminalInstanceState(state), nil
 }
 
 func (b *Baselines) instanceRow(ctx context.Context, instID string) (state, category string, found bool, err error) {

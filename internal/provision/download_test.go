@@ -230,6 +230,31 @@ func TestRetriesBounded(t *testing.T) {
 	}
 }
 
+// TestHeaderTimeoutBoundsStalledHeaders (#53): a server that never sends
+// response headers must be bounded by HeaderTimeout, much shorter than Timeout.
+func TestHeaderTimeoutBoundsStalledHeaders(t *testing.T) {
+	content := []byte("never delivered")
+	release := make(chan struct{})
+	ts, client := tlsServer(t, func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		w.Write(content)
+	})
+	t.Cleanup(func() { close(release) })
+	o := baseOpts(t, ts.URL+"/jar", content)
+	o.Client = client
+	o.HeaderTimeout = 100 * time.Millisecond
+	o.Timeout = 5 * time.Second
+	o.MaxRetries = 0
+	start := time.Now()
+	_, err := DownloadFile(context.Background(), o)
+	if err == nil {
+		t.Fatal("stalled headers should fail")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("HeaderTimeout did not bound the header wait: %v", time.Since(start))
+	}
+}
+
 func TestDiskPreflightBeforeWrite(t *testing.T) {
 	content := []byte("needs space")
 	ts, client := tlsServer(t, func(w http.ResponseWriter, r *http.Request) { w.Write(content) })

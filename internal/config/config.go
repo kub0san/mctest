@@ -30,8 +30,19 @@ type Config struct {
 	// RetentionMaxProjectBuilds keeps the latest N build records per project;
 	// 0 disables pruning.
 	RetentionMaxProjectBuilds int      `toml:"retention_max_project_builds" json:"retention_max_project_builds"`
-	AllowedPlayerIdentities   []string `toml:"allowed_player_identities" json:"allowed_player_identities"`
-	ApprovedRoots             []string `toml:"approved_roots" json:"approved_roots"`
+	// AllowedPlayerIdentities is the baseline-capture identity filter. It does
+	// not grant operator rights by itself: OpsIdentities does (and defaults to
+	// this list when unset for compatibility).
+	AllowedPlayerIdentities []string `toml:"allowed_player_identities" json:"allowed_player_identities"`
+	// OpsIdentities are level-4 operators written into each new instance's
+	// ops.json. An empty list (with OpsIdentities explicitly []) grants no ops.
+	OpsIdentities []string `toml:"ops_identities" json:"ops_identities"`
+	// WhitelistEnabled turns on white-list in server.properties and generates
+	// whitelist.json from WhitelistIdentities (defaulting to the allowed
+	// identities when enabled and no explicit list is given).
+	WhitelistEnabled    bool     `toml:"whitelist_enabled" json:"whitelist_enabled"`
+	WhitelistIdentities []string `toml:"whitelist_identities" json:"whitelist_identities"`
+	ApprovedRoots       []string `toml:"approved_roots" json:"approved_roots"`
 	ProjectRegistry           []string `toml:"project_registry" json:"project_registry"`
 	// ProjectOverrides customizes individual project_registry entries, keyed
 	// by directory: task ("clean build" for stale-output projects), jar_glob

@@ -411,6 +411,12 @@ func normalizeCreate(req CreateRequest, p auth.Principal) (CreateRequest, error)
 	if req.Migration && !p.Internal {
 		return req, auth.Coded("FORBIDDEN_SCOPE", "migration requires the internal migration principal")
 	}
+	if req.SlotHolder != "" && !p.Internal {
+		return req, auth.Coded("FORBIDDEN_SCOPE", "adopting a reserved slot requires the internal migration principal")
+	}
+	if req.SlotHolder != "" && !req.Migration {
+		return req, auth.Coded("INVALID_REQUEST", "slot_holder is only valid on a migration create")
+	}
 	if req.Category == "" {
 		req.Category = Temporary
 	}
@@ -751,6 +757,18 @@ func (l *Lifecycle) Poll(ctx context.Context, opID string) (Operation, error) {
 // authorized before the operation is created, and the one-mutating-operation
 // index keeps a lifecycle action from running beside it.
 func (l *Lifecycle) RunDetached(ctx context.Context, instanceID, kind string, fn func(context.Context) error) (Operation, error) {
+	return l.runDetached(ctx, instanceID, kind, false, fn)
+}
+
+// RunDetachedLocked is RunDetached with the instance lifecycle mutex held for
+// the entire duration of fn. Baseline capture and restore use it so a Start,
+// Destroy or Reset cannot race a long copy/swap while the instance is only
+// momentarily STOPPED (#55).
+func (l *Lifecycle) RunDetachedLocked(ctx context.Context, instanceID, kind string, fn func(context.Context) error) (Operation, error) {
+	return l.runDetached(ctx, instanceID, kind, true, fn)
+}
+
+func (l *Lifecycle) runDetached(ctx context.Context, instanceID, kind string, holdLock bool, fn func(context.Context) error) (Operation, error) {
 	l.mu.Lock()
 	inst, _, err := l.authorizeInstance(ctx, instanceID)
 	if err != nil {
@@ -764,6 +782,10 @@ func (l *Lifecycle) RunDetached(ctx context.Context, instanceID, kind string, fn
 	}
 	bg := context.WithoutCancel(ctx)
 	go func() {
+		if holdLock {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+		}
 		if err := fn(bg); err != nil {
 			code := auth.CodeOf(err)
 			if code == "" {
@@ -1041,9 +1063,11 @@ func (l *Lifecycle) finishStopLocked(ctx context.Context, instanceID string, op 
 	return setOpState(ctx, l.db, op.ID, OpSucceeded, nil)
 }
 
-// watchProcess waits for a READY instance's process to exit and records the
-// crash. A STOPPING instance is left to the stop path, which owns the handle.
-func (l *Lifecycle) watchProcess(instanceID string, proc Process) {
+// watchProcess watches one tracked process from launch until exit. op is the
+// start operation (used when a STARTING instance dies before readiness); pass
+// an empty Operation for a READY instance's crash watcher. A STOPPING instance
+// is left to the stop path, which owns the handle.
+func (l *Lifecycle) watchProcess(instanceID string, proc Process, op Operation) {
 	if err := proc.WaitExit(-1); err != nil {
 		return
 	}
@@ -1054,12 +1078,29 @@ func (l *Lifecycle) watchProcess(instanceID string, proc Process) {
 	}
 	ctx := context.Background()
 	inst, err := loadInstance(ctx, l.db, instanceID)
-	if err != nil || inst.State != READY {
+	if err != nil {
+		return
+	}
+	switch inst.State {
+	case STARTING, READY:
+	default:
+		// STOPPING is left to the stop path: reaping it here would turn a
+		// failed stop into a false success.
 		return
 	}
 	delete(l.procs, instanceID)
 	proc.Close()
-	_ = l.transitionLocked(ctx, instanceID, READY, EvCrash)
+	switch inst.State {
+	case STARTING:
+		if op.ID != "" {
+			_ = setOpState(ctx, l.db, op.ID, OpFailed, opError("START_FAILED", errors.New("process exited before startup completed")))
+		}
+		_ = l.transitionLocked(ctx, instanceID, STARTING, EvExit)
+	case READY:
+		_ = l.transitionLocked(ctx, instanceID, READY, EvCrash)
+	}
+	// Keep instance.json in step with watcher-driven failures (#99).
+	l.writeMirrorLocked(ctx, instanceID)
 }
 
 func (l *Lifecycle) stopTrackedProcess(ctx context.Context, instanceID string) error {
@@ -1111,36 +1152,29 @@ func (l *Lifecycle) cleanupLocked(ctx context.Context, instanceID string, op Ope
 		}
 	}
 
-	tx, err := l.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Operation{}, err
-	}
-	defer tx.Rollback()
-
-	if err := l.ports.ReleaseTx(ctx, tx, instanceID); err != nil {
-		return Operation{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE reservations SET state = 'released', released_at = ?
-		WHERE instance_id = ? AND released_at IS NULL`, nowTS(), instanceID); err != nil {
-		return Operation{}, err
-	}
+	// Release quota outside the transaction and delete the directory without
+	// holding a write transaction across it: os.RemoveAll of a whole server
+	// tree can take minutes (worlds are GBs), and holding the single SQLite
+	// writer connection across it stalls every other daemon query and CLI
+	// write (#33). Release is its own short idempotent transaction; a failed
+	// delete still transitions to CLEANUP_FAILED with the error on the
+	// operation so the destroy stays retryable.
 	remove := l.cfg.RemoveInstanceDir
 	if remove == nil {
 		remove = os.RemoveAll
 	}
+	if err := l.releaseQuota(ctx, instanceID); err != nil {
+		return Operation{}, err
+	}
 	if inst.Dir != "" {
 		if err := remove(inst.Dir); err != nil {
-			tx.Rollback()
 			return l.failCleanup(ctx, instanceID, op, err)
 		}
 	}
-	if err := setStateFrom(ctx, tx, instanceID, CLEANUP, DELETED); err != nil {
+	if err := setStateFrom(ctx, l.db, instanceID, CLEANUP, DELETED); err != nil {
 		return Operation{}, err
 	}
-	if err := setOpState(ctx, tx, op.ID, OpSucceeded, nil); err != nil {
-		return Operation{}, err
-	}
-	if err := tx.Commit(); err != nil {
+	if err := setOpState(ctx, l.db, op.ID, OpSucceeded, nil); err != nil {
 		return Operation{}, err
 	}
 	return l.loadOp(ctx, op.ID)
@@ -1159,6 +1193,33 @@ func (l *Lifecycle) failCleanup(ctx context.Context, instanceID string, op Opera
 		return Operation{}, err
 	}
 	return l.loadOp(ctx, op.ID)
+}
+
+// ReleaseQuota frees the instance's port slot and marks its reservation
+// released (#42). Exported for startup reconciliation, which must release
+// quota for instances left PROVISIONING when the daemon died.
+func (l *Lifecycle) ReleaseQuota(ctx context.Context, instanceID string) error {
+	return l.releaseQuota(ctx, instanceID)
+}
+
+// releaseQuota frees the instance's port slot and marks its reservation
+// released. It is idempotent: cleanup, failProvision and startup
+// reconciliation all route through it, so a retried or failed release never
+// double-frees (#42).
+func (l *Lifecycle) releaseQuota(ctx context.Context, instanceID string) error {
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := l.ports.ReleaseTx(ctx, tx, instanceID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE reservations SET state = 'released', released_at = ?
+		WHERE instance_id = ? AND released_at IS NULL`, nowTS(), instanceID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // checkNotResettingLocked refuses lifecycle operations on an instance whose
@@ -1269,48 +1330,12 @@ func (l *Lifecycle) startForOperation(ctx context.Context, inst Instance, op Ope
 	// Watch the process from the moment it is tracked. An exit before the READY
 	// transition must fail the operation and the instance instead of leaving
 	// STARTING stale; a later exit is the normal READY->CRASHED path.
-	go l.watchProcessStart(inst.ID, proc, op)
+	go l.watchProcess(inst.ID, proc, op)
 	l.recordStartupRun(ctx, inst.ID, startedAt, "ready")
 	if err := setOpState(ctx, l.db, op.ID, OpSucceeded, nil); err != nil {
 		return Operation{}, err
 	}
 	return l.loadOp(ctx, op.ID)
-}
-
-// watchProcessStart waits for a process launched by startForOperation. A death
-// before the READY transition fails the operation and the instance (the
-// operation would otherwise poll as running against a dead server); a death
-// after READY is the normal crash path.
-func (l *Lifecycle) watchProcessStart(instanceID string, proc Process, op Operation) {
-	if err := proc.WaitExit(-1); err != nil {
-		return
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if cur, ok := l.procs[instanceID]; !ok || cur != proc {
-		return
-	}
-	ctx := context.Background()
-	inst, err := loadInstance(ctx, l.db, instanceID)
-	if err != nil {
-		return
-	}
-	switch inst.State {
-	case STARTING, READY:
-	default:
-		// STOPPING is left to the stop path, which owns the handle: reaping it
-		// here would turn a failed stop into a false success.
-		return
-	}
-	delete(l.procs, instanceID)
-	proc.Close()
-	switch inst.State {
-	case STARTING:
-		_ = setOpState(ctx, l.db, op.ID, OpFailed, opError("START_FAILED", errors.New("process exited before startup completed")))
-		_ = l.transitionLocked(ctx, instanceID, STARTING, EvExit)
-	case READY:
-		_ = l.transitionLocked(ctx, instanceID, READY, EvCrash)
-	}
 }
 
 func (l *Lifecycle) failStarting(ctx context.Context, instanceID string, op Operation, cause error, startedAt time.Time) (Operation, error) {
